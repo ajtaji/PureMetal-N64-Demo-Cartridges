@@ -1,0 +1,14 @@
+; sc_p00_intro.n64rsp - plan scene 0's own RSP program (scene id 15, cartridge file 18): the intro: the lit logo (lpm_t3d) and its impact sound (the mixer, linear).
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 15
+#SC_PROG_OPTS = #SC_O_T3D | #SC_O_MIX | #SC_O_SYN
+; lpm_t3d's parts: lit, and TEXTURED for the forge act's head and anvil (sc_s00_forge.n64); never skinned, and a
+; triangle crossing the near plane (a shard passing the camera) is dropped, not clipped
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED
+; the mixer's: 16-bit PCM alone (the impact sound), the impact plus eleven sequenced musical lanes
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

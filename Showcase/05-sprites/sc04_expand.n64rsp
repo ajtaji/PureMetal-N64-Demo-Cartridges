@@ -1,0 +1,83 @@
+; Scene4 sprite command expansion.
+; src: physical8-aligned header [RGBA16 atlas address, reserved0], followed
+; by count eight-byte big-endian records [u16 x,y,frame,flags]. Atlas64x32
+; holds32 eight-by-eight frames in eight columns and four rows. Coordinates must fit320x240; flags bit0 mirrors S.
+; dst: physical8-aligned disjoint space for72+16*count bytes. The caller
+; owns both spans until the following queue fence and keeps the atlas alive
+; until the RDP finishes. Count1..4096. Invalid input leaves dst untouched.
+; Two bounded passes validate every record before emitting anything. Each
+; batch uses256 input/512 output DMEM bytes, including an exact short tail.
+; The RSP emits one TMEM load for the entire batch, then tile0 one-cycle
+; texture rectangles. Caller supplies one-cycle RGBA16 texture mode and
+; queues this list between CPU RDP flushes, invalidating CPU TMEM state.
+; THE FRAME'S CLEAR EDGE LEFT OUT (2026-12-13): the flags' bits 4-6 the rows
+; of the frame not drawn at its top, 8-10 at its bottom, 12-14 the columns not
+; drawn at its right; every other bit but bit 0 stays refused.
+; A texel of alpha 0 blended over the picture writes back what was there, so
+; a frame whose outer rows and columns are clear gives the same picture
+; without them, and the RDP reads and writes a block of the picture less for
+; every row left out. A frame keeps at least one row and one column. The
+; columns are the sheet's: mirrored, they are left out at the left. Flags of
+; 0 and 1 give the whole 8 x 8 rectangle, as before.
+#RSP_SEGMENT_S04Expand = 14
+Global Dim s04_in.l[64]
+Global Dim s04_out.l[128]
+Global s04_at.l, s04_n.l, s04_i.l, s04_j.l, s04_a.l, s04_b.l
+Global s04_x.l, s04_y.l, s04_s.l, s04_t.l, s04_ds.l, s04_tex.l
+Global s04_w.l, s04_h.l, s04_k.l
+Procedure S04Expand(src.l, dst.l, count.l)
+  If (src & 7) Or (dst & 7) : ProcedureReturn : EndIf
+  If src < 0 Or dst < 0 Or count < 1 Or count > 4096 : ProcedureReturn : EndIf
+  If src > $800000 - 8 - count * 8 Or dst > $800000 - 72 - count * 16 : ProcedureReturn : EndIf
+  If src < dst + 72 + count * 16 And dst < src + 8 + count * 8 : ProcedureReturn : EndIf
+  rsp_dma_in(@s04_in(0), src, 8)
+  s04_tex = s04_in(0)
+  If s04_in(1) <> 0 Or s04_tex < 0 Or s04_tex > $7FF000 Or (s04_tex & 7) : ProcedureReturn : EndIf
+  If s04_tex < dst + 72 + count * 16 And dst < s04_tex + 4096 : ProcedureReturn : EndIf
+  s04_at = 0
+  While s04_at < count
+    s04_n = count - s04_at : If s04_n > 32 : s04_n = 32 : EndIf
+    rsp_dma_in(@s04_in(0), src + 8 + s04_at * 8, s04_n * 8)
+    For s04_i = 0 To s04_n - 1
+      s04_a = s04_in(s04_i * 2) : s04_b = s04_in(s04_i * 2 + 1)
+      If ((s04_a >> 16) & 65535) > 312 Or (s04_a & 65535) > 232 : ProcedureReturn : EndIf
+      If ((s04_b >> 16) & 65535) > 31 Or (s04_b & $888E) : ProcedureReturn : EndIf
+      If ((s04_b >> 4) & 7) + ((s04_b >> 8) & 7) > 7 : ProcedureReturn : EndIf
+    Next
+    s04_at = s04_at + s04_n
+  Wend
+  ; A single4096-byte sheet load serves all records, independent of order.
+  s04_out(0) = $27000000 : s04_out(1) = 0
+  s04_out(2) = $3D10003F : s04_out(3) = s04_tex
+  s04_out(4) = $28000000 : s04_out(5) = 0
+  s04_out(6) = $35102000 : s04_out(7) = $07000000
+  s04_out(8) = $26000000 : s04_out(9) = 0
+  s04_out(10) = $34000000 : s04_out(11) = $070FC07C
+  s04_out(12) = $27000000 : s04_out(13) = 0
+  s04_out(14) = $35102000 : s04_out(15) = 0
+  s04_out(16) = $32000000 : s04_out(17) = $000FC07C
+  rsp_dma_out(@s04_out(0), dst, 72)
+  s04_at = 0
+  While s04_at < count
+    s04_n = count - s04_at : If s04_n > 32 : s04_n = 32 : EndIf
+    rsp_dma_in(@s04_in(0), src + 8 + s04_at * 8, s04_n * 8)
+    For s04_i = 0 To s04_n - 1
+      s04_a = s04_in(s04_i * 2) : s04_b = s04_in(s04_i * 2 + 1)
+      s04_x = (s04_a >> 16) & 65535 : s04_y = s04_a & 65535
+      s04_s = ((s04_b >> 16) & 7) * 256 : s04_t = ((s04_b >> 19) & 3) * 256 : s04_ds = 1024
+      s04_k = (s04_b >> 4) & 7 : s04_h = 8 - s04_k - ((s04_b >> 8) & 7)     ; the rows drawn, from row s04_k
+      s04_y = s04_y + s04_k : s04_t = s04_t + (s04_k << 5)
+      s04_k = (s04_b >> 12) & 7 : s04_w = 8 - s04_k                         ; the columns drawn: the sheet's 0 .. 7 - s04_k
+      If s04_b & 1                                 ; (mirrored: from column 7 - s04_k down, the left-out ones at the left)
+        s04_x = s04_x + s04_k : s04_s = s04_s + 224 - (s04_k << 5) : s04_ds = 64512
+      EndIf
+      s04_j = s04_i * 4
+      s04_out(s04_j) = $24000000 | ((s04_x + s04_w) << 14) | ((s04_y + s04_h) << 2)
+      s04_out(s04_j + 1) = (s04_x << 14) | (s04_y << 2)
+      s04_out(s04_j + 2) = (s04_s << 16) | s04_t
+      s04_out(s04_j + 3) = (s04_ds << 16) | 1024
+    Next
+    rsp_dma_out(@s04_out(0), dst + 72 + s04_at * 16, s04_n * 16)
+    s04_at = s04_at + s04_n
+  Wend
+EndProcedure

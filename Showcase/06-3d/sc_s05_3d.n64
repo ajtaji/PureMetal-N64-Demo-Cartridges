@@ -1,0 +1,936 @@
+; sc_s05_3d.n64 - plan scene 5 (id 4), 3D AGAINST TINY3D: the flagship. A plaza at dusk, in five shots,
+; each shot built round one of the jobs tiny3d's twin measures (
+; t3d_twin.c and t3d_skin_twin.c, tiny3d f2eccc3 and libdragon both -O3 -flto), that job timed LIVE in every
+; frame and shown beside the twin's figure - a CONSTANT, sc_libdragon_ref.pmi's #LDREF_T3D_* (ruling
+; 2026-11-10: nothing of tiny3d's or libdragon's runs in this ROM; the twin is measured outside it):
+;   shot 1  THE CAROUSEL: twelve lit tori turning over the plaza, 2 directional lights - the twin's case 6 is the
+;           same tori (a torus a draw, its 32 draws / 32) under 1 directional and 1 point light
+;   shot 2  SEVEN LIGHTS: a chain of four tori lit by 2 directional and 5 point lights (the twin's case 3),
+;           the twin's job exactly: no specular (2026-11-09 - before, ours added Blinn specular, a bigger job
+;           than the twin's, and the scoreboard compared the two as if they were one)
+;   shot 3  TEXTURED: eight copper tori, 32 x 32 RGBA16 bilinear, one directional light (the twin's case 8)
+;   shot 4  SKINNED: six walkers (13 bones, the rig of tiny3d's skin twin)
+;           walking round, one waving (two animations blended), each lit by ONE directional light, the
+;           twin's (2026-11-09: they had two, a bigger job than the twin's; the sculpture they circle keeps
+;           the key and the rim - it is not timed); and the
+;           CPU's part a walker against tiny3d's: the animation update (each advancing 1/60 s, as the
+;           twin's: two a 30 fps frame) and the bone matrices
+;   shot 5  EVERYTHING: the camera cranes down from above the plaza to skim it, the plaza clipped where it
+;           passes under the camera: the RSP cycles of the whole frame and the triangles it drew and clipped
+; TWO PIPELINES (2026-12-13), each shot drawn by the one that can draw all of it, its plaza included; the program on the
+; RSP changes between shots only, in the black between them (S05Prog), never inside a picture:
+;   lpm_t3dx (sc_p05x_3d.n64rsp)  shots 1 and 3: one or two directional lights, textured or not, clipped
+;   lpm_t3d  (sc_p05_3d.n64rsp)   shots 2 (point lights), 4 and 5 (skins), and the island (its ocean's specular)
+; The pictures are the same pixel for pixel whichever draws them.
+; THE SCOREBOARD'S FOUR FIGURES ARE MEASURED IN THE SET-UP (2026-12-13, S05Bench), on every run, as the twin measures
+; its own: the RSP ALONE - an empty scissor, so the RDP draws nothing and never holds the RSP back; the RSP and the RDP
+; idle at the start of every sample; the twin's objects, camera, lights and number of samples (20; the walker's 60);
+; the median. Each job on the pipeline its shot uses. Until then the board had the figure below, taken inside a picture
+; being drawn - with the RDP busy on the plaza and the memory shared with it - beside the twin's from an idle machine.
+; WHAT A JOB COSTS IN ITS PICTURE is still timed live in every frame and shown during the shot, named as that:
+; the queue run out (LpmRspqSync), the CPU's
+; count read, the job's draws queued, the RSP's fence after them reached (LpmRspqWait: an event wait - it wakes
+; on the RSP's break or reads the fence word again every 2.7 us), the count read: (t1 - t0) x 4 / 3 RSP cycles
+; (the count runs at 46.875 MHz, the RSP at 62.5), over the job's draws. The HUD's 2 kHz sampler
+; is left running while the RSP is timed: it costs the RSP nothing, and at worst it delays the CPU's notice
+; that the fence was reached by a few microseconds - against us. (It is off - ScQuiet - while the CPU's own
+; work is timed: it would evict that code from the caches, and the twin runs none.) The twin queues 16 or
+; 32 draws; a shot here queues 4 to 12.
+; A PICTURE'S ORDER (2026-11-18, the scene rewritten to hold its 30 fps): the plaza and the untimed company are
+; queued FIRST, and the CPU makes the job's objects (the tori's places, the walkers' strides and bones) while the
+; RSP draws them; then the bench's sync, t0, the job; and while the RSP runs the job the CPU writes the picture's
+; overlays (the glows, the motes, the dip) into its own list - handed over after the job, at the picture's end,
+; through the queue (the kick hook: the CPU never waits for the RSP to end its picture). Until then every part
+; waited for the one before: the plaza's RSP time, the job, a third sync for the second dump, the CPU's own kick.
+; THE PLAZA is drawn in 16 tiles (4 x 4), and only the tiles the camera can see (the CPU tests each tile's
+; corners against the view): a triangle that crosses the plane of the camera is the clipper's dearest
+; case, and a tile behind the camera is never sent at all.
+; T3D_DUMP's counts (drawn, culled, clipped) round the job say what it drew: every timed object stays whole
+; on screen and in front of the near plane (an object partly off screen would be cheaper - not the job).
+; MOVIE QUALITY (the checklist, 2026-11-06): every position, angle, light and the camera a function of
+; the scene's time (VI fields), eased; the camera on cubic Bezier paths with eased dolly, orbit, push-in and
+; crane moves without handheld drift; a warm key, a cool rim and a violet fill (the ambient); the sky a dusk
+; gradient with the first stars; the plaza fogged into the horizon; fireflies drifting; the walkers'
+; strides streamed from the cartridge; shots joined through black (eased); 30 fps, paced by the display.
+; ITS OWN RSP PROGRAMS: sc_p05_3d.n64rsp - lpm_t3d with every part (lit, textured, clipped, skinned) and
+; its counts - and sc_p05x_3d.n64rsp, lpm_t3dx's textured build with its counts; the scene's music (the mixer and the FM
+; synthesiser) is in both, so no buffer waits for a change of program. Both stay in RAM: a change is a copy into the RSP.
+; THE FRAME'S CPU (in the scene's own memory, #S05_DIAG = $A07DF000), the most of any frame of shot j (us), at + 16 j: the whole draw (S05Draw), its part
+; before the RDP (the camera, the objects, the walkers), the wait for the queue before the job, the job
+; (its draws queued and run). After them, at + 80: what each shot's job cost in its picture, RSP cycles a draw (the
+; average of the frames from the shot's 20th field to its 20th from the end), shots
+; 1-4; at + 96 the set-up's: the microseconds of the four measurements together, of loading the second program and its
+; meshes, and the most microseconds a change of program took in a picture (its wait for the picture before included).
+#S05_SHOT = 420                                     ; fields a shot (7 s)
+#S05_SHOTS = 5
+Global s05_cap.s
+XIncludeFile "sc_water.n64"
+#S05_FRAMES = #S05_SHOT * #S05_SHOTS + #WATER_FIELDS
+#S05_FIELDS = 2                                     ; 30 fps
+#S05_DIP = 8                                        ; fields of each half of a dip through black between shots
+; tiny3d's figures: sc_libdragon_ref.pmi (#LDREF_T3D_LIT2, _LIT7, _TEX, _SKIN, _ANIM_US10, _SKEL_US10), each
+; with its build, machine and date; printed through its variables there (ldref_t3d_*)
+#S05_CF_WALKER = 19                                 ; walker.lpma, a cartridge file (showcase.n64's .cartfile)
+; THE MEMORY (#SC_SCENE_RAM, 640 KB): meshes and textures loaded cached and used uncached (the RSP reads
+; them); the walkers' animation data cached. WHERE IT LIES IN THE DATA CACHE (8 KB, direct-mapped): a walker's frame
+; reads and writes its player ($0000-$13CF of an 8 KB window), its pose ($13D0), its skeleton ($15F0), the world matrices
+; every walker shares ($1680, LpmAnimSkeletonShared: nothing here asks for one walker's bones after the next is done) and
+; its skin's bone blocks ($19A0-$1E7F). Each is at the same place in its own window, so nothing a walker uses throws
+; another part of it out, and what the next walker finds in its way is the last one's, already written back
+#S05_U = #SC_SCENE_RAM | $A0000000
+#S05_GOLD = 0 : #S05_RUBY = $2000 : #S05_BLUE = $4000 : #S05_COPPER = $6000 : #S05_GROUND = $8000
+#S05_WALKER = $A000                                 ; 11,928 bytes
+#S05_TEXC = $E000 : #S05_TEXS = $F000               ; the two textures
+#S05_WORK = $10000                                  ; the work buffer, 32 KB (1,600 lanes; the walker takes 400)
+#S05_ST = $18000                                    ; two sets ($2000 each): frame blocks, then 32 object blocks at + $1000
+#S05_WORLD = $87680                                 ; the walkers' world matrices, one area (LpmAnimWorldBytes(13) = 784), after the skins
+#S05_ANIMF = $1DC00                                 ; walker.lpma's header, skeleton and table (cached)
+#S05_DUMPS = $1E000                                 ; T3D_DUMP's counts: two a set
+#S05_SKINS = $6F940                                 ; 2 sets x 6 walkers, $2000 apart (LpmT3dSkinBytes(13) = 4,672), to $86B80
+#S05_ANIM = $32000                                  ; 7 windows of $2000: the six walkers, then walker 0's wave
+#S05_ZB = $40000                                    ; the Z buffer, 320 x 240 x 2
+#S05_TILES = $66000                                 ; the plaza's 16 tiles, $800 each
+#S05_LPMX = $20000                                  ; the tori and the tiles as lpm_t3dx's meshes, one file
+#S05_LPMX_ROOM = $12000
+#S05_DUMPX = $1E100                                 ; T3DX_DUMP's counts: two a set, 64 bytes each
+#S05_CF_T3DX = 510                                  ; sc_p05x_3d.n64rsp's place on the cartridge (added after the build)
+#S05_PROGX = #SC_PROG + $8000                       ; and in RAM: behind the first program (29 KB and its table), to the room's end
+#S05_F_FOG = 0 : #S05_F_LIT = $300 : #S05_F_HERO = $600   ; the frame blocks: the plaza; 2 lights; 7 lights
+#S05_F_ONE = $900                                   ; the walkers' in shot 4: one light, the skin twin's (the fourth $300)
+#S05_P = 3 : #S05_V = 4 : #S05_M = 5                ; matrix slots
+#S05_NW = 6                                         ; walkers
+Global s05_ok.i, s05_rq.i, s05_gold.i, s05_ruby.i, s05_blue.i, s05_copper.i, s05_ground.i, s05_walker.i
+Global s05_anim.i, s05_texc.i, s05_texs.i, s05_refused.i, s05_us.i
+Global s05_label.s, s05_ld.s, s05_ld_src.i      ; s05_ld_src: the source flags of the figure in s05_ld (0: none)
+Global s05_shot.i, s05_job.i, s05_jobn.i, s05_drawn.i, s05_clip.i, s05_cyc.i, s05_tris.i
+Global s05_wu10.i, s05_wk10.i, s05_wsum.i, s05_wksum.i, s05_wn.i, s05_tiles.i
+Global Dim s05_tile.i(16)
+Global s05_tq.i, s05_xq.i, s05_onx.i             ; lpm_t3d's program, lpm_t3dx's; 1 while the second is the one in use
+Global Dim s05_xm.i(20)                          ; lpm_t3dx's meshes: gold, ruby, blue, copper, the tiles 0 - 15
+Global Dim s05_smp.i(60)                         ; a measurement's samples (S05Bench)
+Global Dim s05_fence.i(2)
+Global Dim s05_sum.i(5)
+Global Dim s05_n.i(5)
+Global Dim s05_srt.f(9)
+Global Dim s05_lx.d(4)
+Global Dim s05_ly.d(4)
+Global s05_px.d, s05_py.d, s05_pw.d
+Global Dim s05_q.d(4)
+Global Dim s05_e.d(4)
+Global s05_sky_top.i = $0B1238, s05_sky_hor.i = $D27A50, s05_sky_bot.i = $281418, s05_fog.i = $C07050
+; THE TABLES A PICTURE FILLS (2026-11-18; Globals of the program, read by the library only during its call):
+; the stars' fill records (x0, y0, x1, y1, colour - LpmRdpFillRects), the plaza's tiles in view, which of the far
+; carousel's tori are drawn (shot 2); the caption's shot and the numbers it was last made from (it is made again
+; only when one changes); the pictures whose job ended before the CPU came to its wait (not averaged: S05Draw)
+Global Dim s05_star.i(96 * 5)
+Global Dim s05_vis.i(16)
+Global Dim s05_far.i(6)
+Global s05_capshot.i, s05_capkey.i, s05_late.i
+
+Procedure.i S05Ap(i.i)                              ; walker i's player (i = 6: walker 0's wave)
+  ProcedureReturn #SC_SCENE_RAM + #S05_ANIM + i * $2000
+EndProcedure
+Procedure.i S05Pose(i.i)
+  ProcedureReturn #SC_SCENE_RAM + #S05_ANIM + i * $2000 + $13D0
+EndProcedure
+Procedure.i S05Si(i.i)
+  ProcedureReturn #SC_SCENE_RAM + #S05_ANIM + i * $2000 + $15F0
+EndProcedure
+Procedure.i S05Skin(k.i, i.i)
+  ProcedureReturn #S05_U + #S05_SKINS + (k * #S05_NW + i) * $2000
+EndProcedure
+Procedure.i S05Ob(k.i, n.i)                         ; object block n of set k
+  ProcedureReturn #S05_U + #S05_ST + k * $2000 + $1000 + n * 96
+EndProcedure
+Procedure.i S05Fr(k.i, which.i)
+  ProcedureReturn #S05_U + #S05_ST + k * $2000 + which
+EndProcedure
+
+; A mesh from the image into the scene's memory: its handle, or 0
+Procedure.i S05Mesh(path.s, off.i, room.i)
+  If LpmFsLoad(path, #SC_SCENE_RAM + off, room) > 64 : ProcedureReturn LpmT3dMeshAt(#S05_U + off) : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+; THE PROGRAM IN USE CHANGED TO p (s05_tq or s05_xq; nothing when it is on already). Both are in RAM as they were first
+; loaded: LpmRspqProgramBack stops the RSP between two commands, copies p's code and data in and starts it. p must be
+; the library's `lpm_rq_program` for that - it names ONE program, the last loaded, and this scene has two.
+; BEFORE IT the RSP has run everything queued and the RDP has drawn it (LpmRdpFinish): a program starts with its RDP
+; buffers as if nothing had used them. AFTER IT the music goes on with the new program (lpm_mx_rq): its records, rings and
+; buffers are in RDRAM, both programs hold the same mixer, and a buffer queued before has been mixed.
+Procedure S05Prog(p.i)
+  If p = 0 Or lpm_rq_cur = p : ProcedureReturn : EndIf
+  LpmRspqSync()
+  LpmRdpFinish()
+  lpm_rq_program = p
+  If LpmRspqProgramBack(p) = 0 : s05_refused = s05_refused + 1 : EndIf
+  sc_rq = p : s05_rq = p : s05_onx = Bool(p = s05_xq)
+  If lpm_mx_on : lpm_mx_rq = p : EndIf
+EndProcedure
+
+; lpm_t3dx's meshes: models/s05_lpmx.bin, each checked (LpmT3dxMeshAt). 1, or 0.
+Procedure.i S05Meshx()
+  Protected i.i, at.i = #S05_U + #S05_LPMX
+  If LpmFsLoad("models/s05_lpmx.bin", #SC_SCENE_RAM + #S05_LPMX, #S05_LPMX_ROOM) <= 96 : ProcedureReturn 0 : EndIf
+  If PeekL(at) <> $53303558 Or PeekL(at + 4) <> 20 : ProcedureReturn 0 : EndIf          ; "S05X"
+  For i = 0 To 19
+    s05_xm(i) = LpmT3dxMeshAt(at + PeekL(at + 16 + i * 4))
+    If s05_xm(i) = 0 : ProcedureReturn 0 : EndIf
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; ---- THE SCOREBOARD'S MEASUREMENT (see THE SCOREBOARD'S FOUR FIGURES, above) ----
+; The twin's camera and lights (t3d_twin.c, t3d_skin_twin.c): the torus's lights by
+; number - 0 and 1 directional when dir2, else 0 directional, 1 a point, 2 directional, 3 - 6 points.
+Procedure S05BenchLights(n.i, dir2.i)
+  LpmT3dAmbient(0.12, 0.12, 0.16)
+  LpmT3dLightDir(0, 0.6, 1.0, 0.8, 0.6, 0.6, 0.55, 0.0, 0.0, 0.0)
+  If dir2
+    LpmT3dLightDir(1, -0.6, 0.2, 0.5, 0.1, 0.2, 0.4, 0.0, 0.0, 0.0)
+  Else
+    LpmT3dLightPoint(1, -2.5, 0.5, 2.0, 0.5, 0.3, 0.2, 0.0, 0.0, 0.0, 1.0, 0.00001)
+    LpmT3dLightDir(2, -0.6, 0.2, 0.5, 0.1, 0.2, 0.4, 0.0, 0.0, 0.0)
+    LpmT3dLightPoint(3, 2.5, -0.5, 2.0, 0.2, 0.5, 0.2, 0.0, 0.0, 0.0, 1.0, 0.00001)
+    LpmT3dLightPoint(4, 0.0, 2.5, 1.0, 0.3, 0.3, 0.5, 0.0, 0.0, 0.0, 1.0, 0.00001)
+    LpmT3dLightPoint(5, 0.0, 0.0, 4.0, 0.3, 0.3, 0.5, 0.0, 0.0, 0.0, 1.0, 0.00001)
+    LpmT3dLightPoint(6, 2.0, 2.0, 3.0, 0.5, 0.3, 0.2, 0.0, 0.0, 0.0, 1.0, 0.00001)
+  EndIf
+  LpmT3dLights(n)
+EndProcedure
+
+; One draw of job c (0 the torus under two lights, 1 seven lights, 2 the textured torus, 3 the walker), its i-th
+Procedure S05BenchDraw(c.i, i.i)
+  Protected ok.i, fr.i = #S05_U + #S05_ST, ob.i = #S05_U + #S05_ST + $1000
+  Select c
+    Case 0 : ok = LpmT3dxDrawObject(s05_xq, fr, ob + (i & 31) * 96, s05_xm(0))
+    Case 1 : ok = LpmT3dDrawObject(s05_tq, fr, ob, s05_gold)
+    Case 2 : ok = LpmT3dxDrawObject(s05_xq, fr, ob, s05_xm(3))
+    Default : ok = LpmT3dDrawObject(s05_tq, fr, #S05_U + #S05_SKINS, s05_walker)
+  EndSelect
+  If ok = 0 : s05_refused = s05_refused + 1 : EndIf
+EndProcedure
+
+; JOB c MEASURED: n samples of d draws, the median in RSP cycles a draw.
+; A SAMPLE, from the twin's: the RSP and the RDP idle; the Count; its draws queued; their end waited for
+; (LpmRspqSync); the Count. The twin queues nt draws (16, or the 32 tori); d is less - the set-up has a quarter of a
+; second for all four jobs - so a sample is taken apart: from the moment the first draw is queued and the RSP at work, the
+; time is d draws'; the time before it - the CPU making the first draw, the RSP still idle - is in the twin's sample once
+; for its nt draws, and so it is added divided by nt. The figure is what nt draws would give, divided by nt.
+Procedure S05Bench(c.i, n.i, d.i, nt.i)
+  Protected i.i, j.i, t0.i, t1.i, t2.i, v.i, us.i = 16667
+  For i = 0 To n - 1
+    If c = 3                                        ; the walk 1/60 s on and its bones (untimed here, as the twin's rsp)
+      LpmAnimUpdate(#SC_SCENE_RAM + #S05_ANIM, us, #SC_SCENE_RAM + #S05_ANIM + $1400)
+      LpmAnimSkin(#SC_SCENE_RAM + #S05_ANIM + $1700, #SC_SCENE_RAM + #S05_ANIM + $1400, #S05_U + #S05_SKINS)
+    EndIf
+    LpmRspqSync()
+    LpmRdpFinish()
+    t0 = LpmCpuCount()
+    S05BenchDraw(c, i * d)
+    LpmRspqFlush()                                  ; (lpm_t3d's draw leaves the RSP asleep; lpm_t3dx's has woken it)
+    t1 = LpmCpuCount()
+    For j = 1 To d - 1 : S05BenchDraw(c, i * d + j) : Next
+    LpmRspqSync()
+    t2 = LpmCpuCount()
+    v = ((((t2 - t1) & $FFFFFFFF) * 4) / 3) / d + ((((t1 - t0) & $FFFFFFFF) * 4) / 3) / nt
+    j = i                                           ; kept in order: the median is the middle one
+    While j > 0
+      If s05_smp(j - 1) <= v : Break : EndIf
+      s05_smp(j) = s05_smp(j - 1) : j = j - 1
+    Wend
+    s05_smp(j) = v
+  Next
+  If sc_ram_ok
+    PokeL(#SC_REPORT + $5A0 + c * 12, (s05_smp((n - 1) / 2) + s05_smp(n / 2)) / 2)
+  EndIf
+EndProcedure
+
+; THE FOUR JOBS, under the black picture, before the music starts: the two on lpm_t3d (the program the switch put on),
+; then lpm_t3dx's program loaded and its two; it stays on for shot 1. The colour image is the scene's own Z buffer: with
+; an empty scissor nothing is written to it. 1, or 0 (the second program is not on the cartridge or did not start).
+Procedure.i S05BenchAll()
+  Protected i.i, fr.i = #S05_U + #S05_ST, ob.i = #S05_U + #S05_ST + $1000, t0.i, t1.i, t2.i
+  t0 = LpmCpuCount()
+  LpmRdpAttach(#S05_U + #S05_ZB)
+  LpmRdpZBuffer(#S05_U + #S05_ZB)
+  LpmRdpMode3D(0, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpScissor(0, 0, 0, 0)
+  LpmT3dTexture(0)
+  LpmT3dFog(0, 0.0, 0.0)
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT)
+  ; the walker: the twin's 50 degrees, its eye, one directional light, turned -25 degrees
+  If LpmAnimPlay(#SC_SCENE_RAM + #S05_ANIM, s05_anim, 0, LpmCartFile(#S05_CF_WALKER), 1) = 0 : ProcedureReturn 0 : EndIf
+  LpmAnimRest(s05_anim, #SC_SCENE_RAM + #S05_ANIM + $1400)
+  LpmAnimSkeleton(#SC_SCENE_RAM + #S05_ANIM + $1700, s05_anim)
+  If LpmT3dSkin(#S05_U + #S05_SKINS, s05_walker, LpmAnimBones(s05_anim)) = 0 : ProcedureReturn 0 : EndIf
+  For i = 0 To 8 : s05_srt(i) = 0.0 : Next
+  s05_srt(0) = 1.0 : s05_srt(1) = 1.0 : s05_srt(2) = 1.0 : s05_srt(4) = LpmT3dRad(-25.0)
+  LpmAnimPlaceSRT(#SC_SCENE_RAM + #S05_ANIM + $1700, @s05_srt(0))
+  LpmT3dPerspective(#S05_P, 50.0, 320.0 / 240.0, 1.0, 100.0)
+  LpmT3dLookAt(#S05_V, 2.2, 1.5, 3.2, 0.0, 0.9, 0.0, 0.0, 1.0, 0.0)
+  LpmT3dAmbient(0.25, 0.25, 0.30)
+  LpmT3dLightDir(0, 0.5, 1.0, 0.8, 0.8, 0.8, 0.75, 0.0, 0.0, 0.0)
+  LpmT3dLights(1)
+  LpmT3dFrame(fr, #S05_P, #S05_V)
+  S05Bench(3, 60, 1, 16)
+  ; the torus: 55 degrees, (0, 1.2, 3.6); one, turned a little
+  LpmT3dPerspective(#S05_P, 55.0, 320.0 / 240.0, 1.0, 100.0)
+  LpmT3dLookAt(#S05_V, 0.0, 1.2, 3.6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+  s05_srt(3) = LpmT3dRad(3.0) : s05_srt(4) = LpmT3dRad(10.0) : s05_srt(5) = LpmT3dRad(2.0)
+  LpmT3dObjectSRT(ob, @s05_srt(0))
+  S05BenchLights(7, 0)
+  LpmT3dFrame(fr, #S05_P, #S05_V)
+  S05Bench(1, 20, 1, 16)
+  t1 = LpmCpuCount()
+  s05_xq = LpmRspqProgram(LpmCartFile(#S05_CF_T3DX), #S05_PROGX)
+  If s05_xq = 0 : ProcedureReturn 0 : EndIf
+  sc_rq = s05_xq : s05_rq = s05_xq : s05_onx = 1
+  If S05Meshx() = 0 : ProcedureReturn 0 : EndIf
+  t2 = LpmCpuCount()
+  S05BenchLights(1, 1)
+  LpmT3dFrame(fr, #S05_P, #S05_V)
+  i = LpmRdpLoadTexture(#SC_SCENE_RAM + #S05_TEXC + PeekL(#SC_SCENE_RAM + #S05_TEXC + 16), PeekL(#SC_SCENE_RAM + #S05_TEXC + 8), PeekL(#SC_SCENE_RAM + #S05_TEXC + 12), PeekL(#SC_SCENE_RAM + #S05_TEXC + 4) | #LPM_TEX_WRAP)
+  LpmRdpMode3D(1, 1, 0)
+  LpmT3dTexture(i)
+  S05Bench(2, 20, 2, 16)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 1, 0)
+  ; the 32 tori: 8 x 4, small, each turned its own way
+  For i = 0 To 31
+    s05_srt(0) = 0.35 : s05_srt(1) = 0.35 : s05_srt(2) = 0.35
+    s05_srt(3) = LpmT3dRad(3.0 + i * 3.3) : s05_srt(4) = LpmT3dRad(10.0 + i * 11.0) : s05_srt(5) = LpmT3dRad(2.0 + i * 2.2)
+    s05_srt(6) = (i & 7) * 0.9 - 3.15 : s05_srt(7) = (i >> 3) * 0.9 - 1.35 : s05_srt(8) = -2.0
+    LpmT3dObjectSRT(ob + i * 96, @s05_srt(0))
+  Next
+  S05BenchLights(2, 1)
+  LpmT3dFrame(fr, #S05_P, #S05_V)
+  S05Bench(0, 20, 2, 32)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpFinish()
+  PokeL(#S05_U + $9F060, (((LpmCpuCount() - t2) & $FFFFFFFF) + ((t1 - t0) & $FFFFFFFF)) * 64 / 3000)
+  PokeL(#S05_U + $9F064, ((t2 - t1) & $FFFFFFFF) * 64 / 3000)
+  ProcedureReturn 1
+EndProcedure
+
+Procedure S05Setup()
+  Protected i.i, n.i, ok.i, a.i
+  LpmRspqKickHookSet()                              ; (a picture ends through the queue: S05Teardown clears it)
+  WaterSetup()
+  s05_ok = 0 : s05_refused = 0 : s05_wsum = 0 : s05_wksum = 0 : s05_wn = 0 : s05_wu10 = 0 : s05_wk10 = 0
+  s05_capshot = -1 : s05_capkey = -1 : s05_late = 0
+  For i = 0 To 4 : s05_sum(i) = 0 : s05_n(i) = 0 : Next
+  For i = 0 To 3 : s05_lx(i) = -1.0 : Next
+  For i = 0 To 27 : PokeL(#S05_U + $9F000 + i * 4, 0) : Next      ; (the frame's CPU, the most a shot: S05Max)
+  s05_rq = sc_rq : s05_tq = sc_rq                   ; this scene's first program, sc_p05_3d (lpm_t3d, every part)
+  s05_xq = 0 : s05_onx = 0
+  s05_gold = S05Mesh("models/s05_gold.lpmm", #S05_GOLD, $2000)
+  s05_ruby = S05Mesh("models/s05_ruby.lpmm", #S05_RUBY, $2000)
+  s05_blue = S05Mesh("models/s05_blue.lpmm", #S05_BLUE, $2000)
+  s05_copper = S05Mesh("models/s05_copper.lpmm", #S05_COPPER, $2000)
+  s05_ground = 1
+  For i = 0 To 15
+    s05_tile(i) = S05Mesh("models/s05_g" + Str(i) + ".lpmm", #S05_TILES + i * $800, $800)
+    If s05_tile(i) = 0 : s05_ground = 0 : EndIf
+  Next
+  s05_walker = S05Mesh("models/s05_walker.lpmm", #S05_WALKER, $4000)
+  s05_texc = Bool(LpmFsLoad("textures/s05_copper.lpmt", #SC_SCENE_RAM + #S05_TEXC, $1000) > 32)
+  s05_texs = Bool(LpmFsLoad("textures/s05_stone.lpmt", #SC_SCENE_RAM + #S05_TEXS, $1000) > 32)
+  s05_anim = LpmAnimLoad(LpmCartFile(#S05_CF_WALKER), #SC_SCENE_RAM + #S05_ANIMF)
+  ok = Bool(s05_rq And s05_gold And s05_ruby And s05_blue And s05_copper And s05_ground And s05_walker And s05_texc And s05_texs And s05_anim)
+  If ok = 0 : ProcedureReturn : EndIf
+  LpmT3dWork(#S05_U + #S05_WORK, $8000)
+  If S05BenchAll() = 0 : ProcedureReturn : EndIf    ; (the board's figures; the second program left on for shot 1)
+  ; the walkers: each its own player (the walk, looping), pose and skeleton, started at its own phase
+  ; of the stride; walker 0 has a second player (the wave), blended in during the walkers' shot
+  For i = 0 To #S05_NW
+    a = 0 : If i = #S05_NW : a = 1 : EndIf
+    If LpmAnimPlay(S05Ap(i), s05_anim, a, LpmCartFile(#S05_CF_WALKER), 1) = 0 : ProcedureReturn : EndIf
+    LpmAnimRest(s05_anim, S05Pose(i))
+    If i < #S05_NW
+      LpmAnimSkeletonShared(S05Si(i), s05_anim, #SC_SCENE_RAM + #S05_WORLD)
+      LpmAnimUpdate(S05Ap(i), (i * 173000) % 1000000, S05Pose(i))
+    EndIf
+  Next
+  For n = 0 To 1
+    For i = 0 To #S05_NW - 1
+      If LpmT3dSkin(S05Skin(n, i), s05_walker, LpmAnimBones(s05_anim)) = 0 : ProcedureReturn : EndIf
+    Next
+  Next
+  ScStarsInit(5151)
+  s05_fence(0) = 0 : s05_fence(1) = 0
+  s05_ok = 1
+EndProcedure
+
+Procedure S05Update()
+EndProcedure
+
+; ---- the look ----
+; a cubic Bezier through a b c d at t (0 .. 1: the caller eases it)
+Procedure.d S05Bez(a.d, b.d, c.d, d.d, t.d)
+  Protected s.d = 1.0 - t
+  ProcedureReturn s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d
+EndProcedure
+
+; A world point on the screen by this frame's P x V: s05_px, s05_py (pixels), s05_pw (its depth)
+Procedure S05Project(x.d, y.d, z.d)
+  Protected r.i, w.d
+  For r = 0 To 3 : s05_e(r) = LpmT3dM(#S05_V, r, 0) * x + LpmT3dM(#S05_V, r, 1) * y + LpmT3dM(#S05_V, r, 2) * z + LpmT3dM(#S05_V, r, 3) : Next
+  For r = 0 To 3 : s05_q(r) = LpmT3dM(#S05_P, r, 0) * s05_e(0) + LpmT3dM(#S05_P, r, 1) * s05_e(1) + LpmT3dM(#S05_P, r, 2) * s05_e(2) + LpmT3dM(#S05_P, r, 3) * s05_e(3) : Next
+  w = s05_q(3) : s05_pw = w : If w < 0.01 : w = 0.01 : EndIf
+  s05_px = (s05_q(0) / w * 0.5 + 0.5) * LpmDisplayWidth()
+  s05_py = (0.5 - s05_q(1) / w * 0.5) * LpmDisplayHeight()
+EndProcedure
+
+; THE MOTION STEP: subject point j's move on the screen since the last frame (pixels), into sc_step
+Procedure S05Step(j.i, x.d, y.d, z.d, cut.i)
+  Protected d2.d, s.i
+  S05Project(x, y, z)
+  If s05_lx(j) >= 0.0 And cut = 0
+    d2 = (s05_px - s05_lx(j)) * (s05_px - s05_lx(j)) + (s05_py - s05_ly(j)) * (s05_py - s05_ly(j))
+    s = 0 : While s * s < d2 And s < 4000 : s = s + 1 : Wend
+    If s > sc_step : sc_step = s : EndIf
+  EndIf
+  s05_lx(j) = s05_px : s05_ly(j) = s05_py
+EndProcedure
+
+; A light's glow on the screen (a point light's place in shot 2): two soft blended squares
+Procedure S05Glow(x.d, y.d, z.d, rgb.i, a.d)
+  Protected px.i, py.i
+  S05Project(x, y, z)
+  If s05_pw < 0.5 : ProcedureReturn : EndIf
+  px = LpmT3dTrunc(s05_px) : py = LpmT3dTrunc(s05_py)
+  If px < 4 Or py < 18 Or px > LpmDisplayWidth() - 5 Or py > LpmDisplayHeight() - 50 : ProcedureReturn : EndIf
+  LpmRdpModeFlat((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, LpmT3dTrunc(70.0 * a))
+  LpmRdpFillRect(px - 3, py - 3, px + 4, py + 4)
+  LpmRdpModeFlat(255, 255, 255, LpmT3dTrunc(220.0 * a))
+  LpmRdpFillRect(px - 1, py - 1, px + 2, py + 2)
+EndProcedure
+
+; The 3D modes with the fog (the scarecrow's): the RSP's fog in the shade alpha, the blender mixing in the
+; fog colour on every pixel
+#S05_FOG_BLEND = $0AF04000
+Procedure S05ModeFog(textured.i)
+  LpmRdpMode3D(textured, 1, 0)
+  LpmRdpOtherModes(lpm_rdp_om_hi, (lpm_rdp_om_lo & ~$FFFF4000) | #S05_FOG_BLEND)
+EndProcedure
+
+; A texture (the scene's copy at off) into TMEM, wrapping: its handle (0 refused)
+Procedure.i S05Tex(off.i)
+  Protected ram.i = #SC_SCENE_RAM + off
+  ProcedureReturn LpmRdpLoadTexture(ram + PeekL(ram + 16), PeekL(ram + 8), PeekL(ram + 12), PeekL(ram + 4) | #LPM_TEX_WRAP)
+EndProcedure
+
+; One object drawn by the pipeline in use: m its lpm_t3d mesh, x its place among lpm_t3dx's (s05_xm; a skin has none,
+; and no shot with one is lpm_t3dx's)
+Procedure S05Draw1(fr.i, ob.i, m.i, x.i)
+  Protected ok.i
+  If s05_onx : ok = LpmT3dxDrawObject(s05_rq, fr, ob, s05_xm(x)) : Else : ok = LpmT3dDrawObject(s05_rq, fr, ob, m) : EndIf
+  If ok = 0 : s05_refused = s05_refused + 1 : EndIf
+EndProcedure
+
+; The counts of the pipeline in use into dump slot j of set k: T3D_DUMP's (at + 640: drawn, culled, clipped) or
+; T3DX_DUMP's 64 bytes (#T3DX_K_DRAWN, #T3DX_K_CLIPPED)
+Procedure.i S05DumpAt(k.i, j.i)
+  If s05_onx : ProcedureReturn #S05_U + #S05_DUMPX + k * $80 + j * $40 : EndIf
+  ProcedureReturn #S05_U + #S05_DUMPS + k * $40 + j * $20
+EndProcedure
+Procedure S05Dump(k.i, j.i)
+  If s05_onx
+    LpmRspqCmd(s05_rq, #T3DX_DUMP, S05DumpAt(k, j) & $FFFFFF, 0, 0)
+  Else
+    LpmRspqCmd(s05_rq, #T3D_DUMP, (S05DumpAt(k, j) - 640) & $FFFFFF, 0, 0)
+  EndIf
+EndProcedure
+
+; ---- the world: where everything is at field f ----
+; Object block ob placed by LpmT3dObjectSRT (the assembly path: scale 1, then x, y and z rotations in
+; radians - R = Rz Ry Rx - then the position): rx ry rz, x y z
+Procedure S05Place(ob.i, rx.d, ry.d, rz.d, x.d, y.d, z.d)
+  s05_srt(0) = 1.0 : s05_srt(1) = 1.0 : s05_srt(2) = 1.0
+  s05_srt(3) = rx : s05_srt(4) = ry : s05_srt(5) = rz
+  s05_srt(6) = x : s05_srt(7) = y : s05_srt(8) = z
+  LpmT3dObjectSRT(ob, @s05_srt(0))
+EndProcedure
+
+; carousel torus i (0-11) on a ring of radius rr at height hh: its centre, and its object block made -
+; tilted (the tilt breathing), tumbling about the vertical, a slow wobble
+Global s05_cx.d, s05_cy.d, s05_cz.d
+Procedure S05Carousel(ob.i, i.i, f.i, rr.d, hh.d)
+  Protected a.d = LpmT3dRad(i * 30.0 + f * 0.045)
+  s05_cx = rr * LpmT3dCos(a) : s05_cz = rr * LpmT3dSin(a)
+  s05_cy = hh + 0.32 * LpmT3dSin(f * 0.021 + i * 0.9)
+  S05Place(ob, 1.08 + 0.24 * LpmT3dSin(f * 0.013 + i * 1.7), f * 0.0096 + i * 0.4 - a, 0.15 * LpmT3dSin(f * 0.017 + i), s05_cx, s05_cy, s05_cz)
+EndProcedure
+
+; chain link j (0-3) of shot 2: interlocked (every other link stood up through the next), the chain
+; turning slowly, each link swaying
+Procedure S05Link(ob.i, j.i, f.i)
+  Protected th.d = LpmT3dRad(f * 0.11 - 20.0), dx.d = (j - 1.5) * 1.32, rx.d = 0.105 * LpmT3dSin(f * 0.017 + j * 0.8)
+  If (j & 1) = 0 : rx = rx + 1.5708 : EndIf
+  S05Place(ob, rx, th, 0.0, dx * LpmT3dCos(th), 2.3 + 0.12 * LpmT3dSin(f * 0.025), -dx * LpmT3dSin(th))
+EndProcedure
+
+; copper torus j (0-7) of shot 3: an arc in front of the camera, standing, each turning on its own
+Procedure S05Copper(ob.i, j.i, f.i)
+  Protected a.d = LpmT3dRad(-62.0 + j * 17.7)
+  s05_cx = 5.2 * LpmT3dSin(a) : s05_cz = -5.2 * LpmT3dCos(a) + 1.0
+  s05_cy = 1.55 + 0.2 * LpmT3dSin(f * 0.024 + j * 1.1)
+  S05Place(ob, 1.5708, f * 0.0061 + j * 0.716, 0.0, s05_cx, s05_cy, s05_cz)
+EndProcedure
+
+; walker i: its place on the ring at field f (walking counter-clockwise, seen from above, facing its way)
+Global s05_wx.d, s05_wz.d
+Procedure S05WalkerPlace(i.i, f.i)
+  Protected th.d = i * 1.0472 + f * 0.0057            ; 1.1 units a second on a ring of 3.2
+  s05_wx = 3.2 * LpmT3dCos(th) : s05_wz = 3.2 * LpmT3dSin(th)
+  s05_srt(0) = 1.0 : s05_srt(1) = 1.0 : s05_srt(2) = 1.0
+  s05_srt(3) = 0.0 : s05_srt(4) = -th : s05_srt(5) = 0.0
+  s05_srt(6) = s05_wx : s05_srt(7) = 0.0 : s05_srt(8) = s05_wz
+  LpmAnimPlaceSRT(S05Si(i), @s05_srt(0))
+EndProcedure
+
+; The walkers' frame: each walker's stride advanced a frame - in two updates of 1/60 s each, the step the
+; twin's update takes (the pose drawn is the same: the time is continuous) - walker 0's wave blended in by
+; w (0 .. 1), placed, its bones made into skin set k. The updates and the bones are timed apart (the
+; twin's t3d_anim_update and t3d_skeleton_update), with the sampler off.
+Procedure S05Walkers(n.i, k.i, f.i, w.d)
+  Protected i.i, j.i, t0.i, t1.i, tu.i, tk.i, us.i = 16683
+  ScQuiet()
+  For i = 0 To n - 1
+    For j = 1 To sc_div
+      t0 = LpmCpuCount()
+      LpmAnimUpdate(S05Ap(i), us, S05Pose(i))
+      t1 = LpmCpuCount() : tu = tu + ((t1 - t0) & $FFFFFFFF)
+    Next
+    If i = 0
+      For j = 1 To sc_div : LpmAnimUpdate(S05Ap(#S05_NW), us, S05Pose(#S05_NW)) : Next
+      If w > 0.001 : LpmAnimBlend(S05Pose(0), S05Pose(0), S05Pose(#S05_NW), LpmT3dTrunc(w * 65536.0)) : EndIf
+    EndIf
+    S05WalkerPlace(i, f)
+    t0 = LpmCpuCount()
+    LpmAnimSkin(S05Si(i), S05Pose(i), S05Skin(k, i))
+    t1 = LpmCpuCount() : tk = tk + ((t1 - t0) & $FFFFFFFF)
+  Next
+  ScLoud()
+  s05_wu10 = (tu * 640) / (3000 * n * sc_div)         ; x 10 us an update (46.875 ticks a us)
+  s05_wk10 = (tk * 640) / (3000 * n)                  ; x 10 us a walker's bones
+EndProcedure
+
+; Plaza tile i (4 x 4 of them, 20 x 20 units each) in view: 1, or 0 when all four corners lie behind the
+; camera's near plane or past one side of the view (clip space, this frame's P x V)
+Procedure.i S05TileSeen(i.i)
+  Protected c.i, x.d, z.d, r.i, out.i, w.d, all.i = 63
+  For c = 0 To 3
+    x = -40.0 + ((i & 3) + (c & 1)) * 20.0 : z = -40.0 + ((i >> 2) + (c >> 1)) * 20.0
+    For r = 0 To 3 : s05_e(r) = LpmT3dM(#S05_V, r, 0) * x + LpmT3dM(#S05_V, r, 2) * z + LpmT3dM(#S05_V, r, 3) : Next
+    For r = 0 To 3 : s05_q(r) = LpmT3dM(#S05_P, r, 0) * s05_e(0) + LpmT3dM(#S05_P, r, 1) * s05_e(1) + LpmT3dM(#S05_P, r, 2) * s05_e(2) + LpmT3dM(#S05_P, r, 3) * s05_e(3) : Next
+    w = s05_q(3) : out = 0
+    If w < 0.3 : out = out | 1 : EndIf
+    If s05_q(0) < -w : out = out | 2 : EndIf
+    If s05_q(0) > w : out = out | 4 : EndIf
+    If s05_q(1) < -w : out = out | 8 : EndIf
+    If s05_q(1) > w : out = out | 16 : EndIf
+    If s05_q(2) > w : out = out | 32 : EndIf
+    all = all & out
+  Next
+  ProcedureReturn Bool(all = 0)
+EndProcedure
+
+Global s05_t00.i
+Procedure S05Max(off.i, v.i)
+  If v > PeekL(#S05_U + $9F000 + off) : PokeL(#S05_U + $9F000 + off, v) : EndIf
+EndProcedure
+
+; THE STARS (the runtime's ScStars, the same stars: the same places, twinkle and colours) as ONE batch: each star a
+; fill record with its own colour (as each star's LpmRdpModeFill was) into s05_star, then one LpmRdpFillRects -
+; 192 library calls to 1. The pan's wrap: one `%` a picture and a correction a star (a star's x is 0 .. w - 1 and
+; sx % w lies between -w and w, so one add or subtract of w lands it where (x + sx) % w, made positive, did);
+; (v * 9) / 8 as a shift (v is at least 12).
+Procedure S05Stars(w.i, sx.i, f.i, fade.d)
+  Protected k.i, x.i, y.i, v.i, a.d, big.i, n.i, r.i, sxm.i
+  sxm = sx % w
+  For k = 0 To 95
+    a = LpmT3dSin(f * (0.021 + (k & 7) * 0.004) + k * 1.7)
+    v = LpmT3dTrunc(sc_star_b(k) * (0.62 + 0.38 * a) * fade)
+    If v < 12 : Continue : EndIf
+    x = sc_star_x(k) + sxm
+    If x < 0 : x = x + w : EndIf
+    If x >= w : x = x - w : EndIf
+    y = sc_star_y(k)
+    big = (k & 1) * Bool(v > 150)
+    r = n * 5
+    s05_star(r) = x : s05_star(r + 1) = y : s05_star(r + 2) = x + 1 + big : s05_star(r + 3) = y + 1 + big
+    s05_star(r + 4) = LpmRgb16(v, v, ((v * 9) >> 3) + 16)
+    n = n + 1
+  Next
+  If n > 0
+    LpmRdpModeFill(s05_star(4))                     ; (fill mode first: each record's colour then goes in place)
+    LpmRdpFillRects(@s05_star(0), n)
+  EndIf
+EndProcedure
+
+Procedure S05Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), f.i = sc_scene_frame, k.i, i.i, j.i, t0.i, t1.i
+  Protected lt.i, u.d, e.d, ex.d, ey.d, ez.d, tx.d, ty.d, tz.d, hy.i, yaw.d, dip.d, cut.i, wave.d, a.d, fv.d
+  Protected d0.i, d1.i, th.i, cyc.i, nob.i, ok.i, tp.i, tw.i, fj.i, fd.i, late.i, nv.i
+  s05_t00 = LpmCpuCount()
+  ; THE SHOT'S PROGRAM: lpm_t3dx for shots 1 and 3, lpm_t3d for the others and the island (TWO PIPELINES, above); it
+  ; changes at a shot's first picture, which is black (the dip), and nothing of the picture is queued yet
+  i = s05_tq : If f < #S05_SHOT Or (f >= 2 * #S05_SHOT And f < 3 * #S05_SHOT) : i = s05_xq : EndIf
+  If s05_ok And lpm_rq_cur <> i
+    S05Prog(i)
+    j = ((LpmCpuCount() - s05_t00) & $FFFFFFFF) * 64 / 3000
+    If j > PeekL(#S05_U + $9F068) : PokeL(#S05_U + $9F068, j) : EndIf
+  EndIf
+  If f >= #S05_SHOT * #S05_SHOTS
+    WaterDraw(f - #S05_SHOT * #S05_SHOTS)
+    If s05_capshot <> #S05_SHOTS                    ; (the island's labels: once)
+      s05_capshot = #S05_SHOTS
+      s05_label = "Island frame, CPU us" : s05_ld = "30 fps budget: 33333 us" : s05_ld_src = 0
+    EndIf
+    ProcedureReturn
+  EndIf
+  If s05_ok = 0
+    LpmRdpModeFill(LpmRgb16(10, 12, 30)) : LpmRdpFillRect(0, 0, w, h)
+    ScTextMode()
+    ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "scene 5 could not start (its RSP program, models or textures)", $FF8080)
+    sc_metric = 0
+    ProcedureReturn
+  EndIf
+  s05_shot = f / #S05_SHOT : If s05_shot >= #S05_SHOTS : s05_shot = #S05_SHOTS - 1 : EndIf
+  lt = f - s05_shot * #S05_SHOT
+  u = lt / (#S05_SHOT * 1.0)
+  cut = Bool(lt < sc_div)
+  k = (f / #S05_FIELDS) & 1
+  If s05_fence(k) : LpmRspqWait(s05_fence(k)) : EndIf           ; this set's last frame is done with
+  ; ---- THE CAMERA: each shot a Bezier for the eye and one for the target, eased ----
+  e = ScEase(u)
+  Select s05_shot
+    Case 0       ; the carousel: a slow orbit outside the ring, pushing in, craning down a little
+      a = LpmT3dRad(205.0 + 48.0 * e)
+      fv = S05Bez(19.0, 18.0, 17.0, 16.2, e)
+      ex = fv * LpmT3dCos(a) : ez = fv * LpmT3dSin(a) : ey = S05Bez(7.2, 6.4, 5.4, 4.8, e)
+      tx = S05Bez(1.2, 0.8, 0.2, -0.6, e) : ty = 1.7 : tz = S05Bez(0.4, 0.2, 0.0, -0.3, e)
+    Case 1       ; seven lights: a push-in on the chain, orbiting a few degrees
+      a = LpmT3dRad(68.0 + 22.0 * e)
+      fv = S05Bez(11.5, 10.6, 9.4, 8.6, e)
+      ex = fv * LpmT3dCos(a) : ez = fv * LpmT3dSin(a) : ey = S05Bez(4.6, 4.1, 3.5, 3.2, e)
+      tx = 0.0 : ty = 2.3 : tz = 0.0
+    Case 2       ; textured: a dolly across the arc, low, the target leading the move
+      ex = S05Bez(-5.5, -2.0, 2.0, 5.0, e) : ey = S05Bez(2.0, 2.4, 2.7, 3.0, e) : ez = S05Bez(12.5, 12.0, 11.6, 11.2, e)
+      tx = S05Bez(-1.2, -0.3, 0.6, 1.3, e) : ty = 1.5 : tz = -1.2
+    Case 3       ; skinned: low, tracking round against the walkers' way
+      a = LpmT3dRad(80.0 - 40.0 * e)
+      fv = S05Bez(10.5, 10.0, 9.6, 9.2, e)
+      ex = fv * LpmT3dCos(a) : ez = fv * LpmT3dSin(a) : ey = S05Bez(1.9, 1.6, 1.45, 1.35, e)
+      tx = 0.0 : ty = 0.95 : tz = 0.0
+    Default      ; everything: the crane from high above the plaza down to skim it (the plaza clipped), ending
+      ; outside the carousel's ring, so no torus passes through the camera
+      ex = S05Bez(0.0, 2.0, 5.5, 6.5, e) : ey = S05Bez(15.0, 11.0, 3.0, 0.45, e) : ez = S05Bez(19.0, 15.0, 9.5, 7.0, e)
+      tx = S05Bez(0.0, 0.0, -0.3, -0.8, e) : ty = S05Bez(0.0, 0.4, 1.0, 1.3, e) : tz = S05Bez(0.0, 0.0, 0.0, -0.4, e)
+  EndSelect
+  ; Keep the eye and target on the eased path. Independent handheld sine
+  ; offsets made the stationary plaza rock vertically (especially at the
+  ; low camera angles); this scene demonstrates geometry, not camera shake.
+  LpmT3dViewport(0, 0, w, h)
+  LpmT3dPerspective(#S05_P, 50.0, w / (h * 1.0), 0.3, 60.0)
+  LpmT3dLookAt(#S05_V, ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+  ; THE SKY: the horizon where the plaza's far edge meets it (the camera's pitch), the stars against its yaw
+  fv = LpmT3dSqrt((tx - ex) * (tx - ex) + (tz - ez) * (tz - ez))
+  hy = h / 2 - LpmT3dTrunc((h / 2) * ((ey - ty) / fv) / 0.46631)     ; tan 25 degrees: half the field of view
+  If hy < 16 : hy = 16 : EndIf
+  If hy > h - 8 : hy = h - 8 : EndIf
+  yaw = 0.0 : If fv > 0.01 : yaw = (ex - tx) / fv : EndIf
+  ScSky(w, h, hy, s05_sky_top, s05_sky_hor, s05_sky_bot)
+  S05Stars(w, LpmT3dTrunc(yaw * 60.0), f, 0.55)
+  ; THE LIGHT: a warm key low in the west, a cool rim from behind, a violet fill (the ambient)
+  LpmT3dAmbient(0.24, 0.20, 0.32)
+  LpmT3dLightDir(0, -0.62, 0.48, 0.42, 1.0, 0.76, 0.52, 0.0, 0.0, 0.0)
+  LpmT3dLightDir(1, 0.45, 0.35, -0.82, 0.30, 0.46, 0.86, 0.0, 0.0, 0.0)
+  LpmT3dLights(2)
+  LpmT3dFog(#T3D_FOG_LINEAR, 14.0, 34.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_FOG)
+  LpmT3dFrame(S05Fr(k, #S05_F_FOG), #S05_P, #S05_V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT)   ; the twin's flags: no fog on a timed job
+  If s05_shot = 2                                   ; the textured job: one light, the twin's (case 8)
+    LpmT3dAmbient(0.40, 0.34, 0.42)
+    LpmT3dLightDir(0, -0.62, 0.48, 0.42, 1.25, 0.98, 0.72, 0.0, 0.0, 0.0)
+    LpmT3dLights(1)
+  EndIf
+  LpmT3dFrame(S05Fr(k, #S05_F_LIT), #S05_P, #S05_V)
+  If s05_shot = 3                                   ; the walkers' job: one light, the skin twin's
+    LpmT3dAmbient(0.34, 0.30, 0.40)
+    LpmT3dLightDir(0, -0.62, 0.48, 0.42, 1.15, 0.90, 0.64, 0.0, 0.0, 0.0)
+    LpmT3dLights(1)
+    LpmT3dFrame(S05Fr(k, #S05_F_ONE), #S05_P, #S05_V)
+  EndIf
+  If s05_shot = 1
+    ; seven: the key and the rim, and five coloured point lights circling the chain (the twin's kinds and
+    ; its job: 2 directional + 5 point, no specular)
+    LpmT3dAmbient(0.16, 0.14, 0.22)
+    LpmT3dLightDir(0, -0.62, 0.48, 0.42, 0.42, 0.32, 0.22, 0.5, 0.45, 0.4)
+    LpmT3dLightDir(1, 0.45, 0.35, -0.82, 0.18, 0.28, 0.52, 0.3, 0.4, 0.6)
+    For j = 0 To 4
+      a = f * 0.012 * (1.0 + j * 0.13) + j * 1.2566
+      Select j
+        Case 0 : i = $FF40C0
+        Case 1 : i = $40E0FF
+        Case 2 : i = $FFB030
+        Case 3 : i = $60FF70
+        Default : i = $A070FF
+      EndSelect
+      LpmT3dLightPoint(2 + j, 2.6 * LpmT3dCos(a), 2.3 + 1.1 * LpmT3dSin(a * 1.7), 2.6 * LpmT3dSin(a), ((i >> 16) & 255) / 255.0, ((i >> 8) & 255) / 255.0, (i & 255) / 255.0, 0.6, 0.6, 0.6, 1.0, 0.08)
+    Next
+    LpmT3dLights(7)
+    LpmT3dFrame(S05Fr(k, #S05_F_HERO), #S05_P, #S05_V)
+  EndIf
+  ; ---- WHAT THE PLAZA AND THE COMPANY NEED (the rest of the objects are made while the RSP draws them) ----
+  LpmT3dIdentity(#S05_M) : LpmT3dObject(S05Ob(k, 0), #S05_M)        ; the plaza
+  nv = 0                                            ; its tiles in view (S05TileSeen: the camera's P x V)
+  For i = 0 To 15
+    If S05TileSeen(i) : s05_vis(nv) = i : nv = nv + 1 : EndIf
+  Next
+  Select s05_shot
+    Case 1                                          ; the far carousel behind the chain: only the tori in front of the camera
+      For i = 0 To 5
+        S05Carousel(S05Ob(k, 1 + i), i * 2, f, 15.0, 3.6)
+        S05Project(s05_cx, s05_cy, s05_cz)
+        s05_far(i) = Bool(s05_pw > 4.0)
+      Next
+    Case 3
+      For i = 0 To 2                                        ; the sculpture the walkers circle: three tori stacked
+        S05Place(S05Ob(k, 1 + i), 0.31 * LpmT3dSin(f * 0.011 + i * 2.0), f * (0.0052 + 0.0021 * i) + i * 0.7, 0.0, 0.0, 1.0 + i * 1.05 + 0.08 * LpmT3dSin(f * 0.03 + i), 0.0)
+      Next
+    Case 4                                          ; the finale times the whole frame: its objects before its timing
+      For i = 0 To 5 : S05Carousel(S05Ob(k, 1 + i), i * 2, f, 6.0, 2.1) : Next
+      S05Walkers(4, k, f, 0.0)
+      S05WalkerPlace(0, f) : S05Step(0, s05_wx, 1.0, s05_wz, cut)
+  EndSelect
+  ; ---- THE RDP AND THE RSP: the plaza (textured, fogged; clipped when the camera is over it), the company,
+  ; then the shot's job, timed ----
+  tp = LpmCpuCount()
+  LpmRdpZBuffer(#S05_U + #S05_ZB)
+  LpmRdpZClear()
+  LpmRdpDepth(#LPM_Z_ON)
+  th = S05Tex(#S05_TEXS)
+  S05ModeFog(1)
+  lpm_rdp_pipe = 1
+  LpmRdpSyncPipe()
+  LpmRdpCmd($38000000, (s05_fog << 8) | 255)                         ; the fog's colour: the horizon's
+  If s05_shot = 4                                                     ; the finale times the whole frame
+    LpmRspqRdpFlush(s05_rq)
+    S05Dump(k, 0)
+    tw = LpmCpuCount()
+    LpmRspqSync()
+    t0 = LpmCpuCount()
+  Else
+    LpmRspqRdpFlush(s05_rq)
+  EndIf
+  If LpmT3dTexture(th) = 0 : s05_refused = s05_refused + 1 : EndIf
+  s05_tris = nv * 18 : s05_tiles = nv
+  For j = 0 To nv - 1 : S05Draw1(S05Fr(k, #S05_F_FOG), S05Ob(k, 0), s05_tile(s05_vis(j)), 4 + s05_vis(j)) : Next
+  LpmT3dTexture(0)
+  ; the untimed company of shots 2 and 4 (the carousel behind the chain, the sculpture the walkers circle)
+  LpmRdpMode3D(0, 1, 0)
+  LpmRspqRdpFlush(s05_rq)
+  If s05_shot = 1
+    For i = 0 To 5
+      If s05_far(i) : S05Draw1(S05Fr(k, #S05_F_LIT), S05Ob(k, 1 + i), s05_ruby, 1) : s05_tris = s05_tris + 384 : EndIf
+    Next
+  EndIf
+  If s05_shot = 3 : For i = 0 To 2 : S05Draw1(S05Fr(k, #S05_F_LIT), S05Ob(k, 1 + i), s05_gold, 0) : Next : s05_tris = s05_tris + 3 * 384 : EndIf
+  ; THE JOB: the queue run out, the count, its draws, the RSP's fence after them reached, the count (the bench's
+  ; method). Shots 1-4: the job's own RDP state queued after the company, then the RSP set going on everything
+  ; queued (the plaza, the company) - and WHILE IT DRAWS THEM the CPU makes the job's objects; only then the sync.
+  ; (The queue the sync runs out holds exactly what it held before: the plaza, the company, the textured job's
+  ; mode, the first dump - so t0 finds the RSP and the RDP as the bench's method always found them.)
+  If s05_shot < 4
+    If s05_shot = 2
+      i = S05Tex(#S05_TEXC)
+      LpmRdpMode3D(1, 1, 0)
+      LpmRspqRdpFlush(s05_rq)
+      If LpmT3dTexture(i) = 0 : s05_refused = s05_refused + 1 : EndIf
+    EndIf
+    S05Dump(k, 0)
+    LpmRspqFlush()                                  ; (the RSP on the plaza now)
+    Select s05_shot                                 ; ---- THE JOB'S OBJECTS, made while the RSP draws the plaza ----
+      Case 0
+        For i = 0 To 11 : S05Carousel(S05Ob(k, 1 + i), i, f, 6.0, 2.1) : If i = 0 Or i = 6 : S05Step(i / 6, s05_cx, s05_cy, s05_cz, cut) : EndIf : Next
+      Case 1
+        For j = 0 To 3 : S05Link(S05Ob(k, 13 + j), j, f) : Next
+        S05Step(0, -2.0 * LpmT3dCos(LpmT3dRad(f * 0.11 - 20.0)), 2.3, 2.0 * LpmT3dSin(LpmT3dRad(f * 0.11 - 20.0)), cut)
+      Case 2
+        For j = 0 To 7 : S05Copper(S05Ob(k, 17 + j), j, f) : If j = 0 Or j = 7 : S05Step(j / 7, s05_cx, s05_cy, s05_cz, cut) : EndIf : Next
+      Default
+        wave = ScEase((lt - 110) / 70.0) * (1.0 - ScEase((lt - 300) / 70.0)) * 0.7
+        S05Walkers(#S05_NW, k, f, wave)                    ; (the walkers' CPU parts, timed inside: ScQuiet)
+        S05WalkerPlace(0, f) : S05Step(0, s05_wx, 1.0, s05_wz, cut)
+        S05WalkerPlace(3, f) : S05Step(1, s05_wx, 1.0, s05_wz, cut)
+    EndSelect
+    tw = LpmCpuCount()
+    LpmRspqSync()
+    t0 = LpmCpuCount()
+  EndIf
+  Select s05_shot
+    Case 0
+      For i = 0 To 11
+        j = s05_gold : If i % 3 = 1 : j = s05_ruby : EndIf : If i % 3 = 2 : j = s05_blue : EndIf
+        S05Draw1(S05Fr(k, #S05_F_LIT), S05Ob(k, 1 + i), j, i % 3)
+      Next
+      nob = 12
+    Case 1
+      For j = 0 To 3 : S05Draw1(S05Fr(k, #S05_F_HERO), S05Ob(k, 13 + j), s05_gold, 0) : Next
+      nob = 4
+    Case 2
+      For j = 0 To 7 : S05Draw1(S05Fr(k, #S05_F_LIT), S05Ob(k, 17 + j), s05_copper, 3) : Next
+      nob = 8
+    Case 3
+      For i = 0 To #S05_NW - 1 : S05Draw1(S05Fr(k, #S05_F_ONE), S05Skin(k, i), s05_walker, 0) : Next
+      nob = #S05_NW
+    Default
+      For i = 0 To 5
+        j = s05_blue : If i & 1 : j = s05_gold : EndIf
+        S05Draw1(S05Fr(k, #S05_F_LIT), S05Ob(k, 1 + i), j, 0)
+      Next
+      For i = 0 To 3 : S05Draw1(S05Fr(k, #S05_F_LIT), S05Skin(k, i), s05_walker, 0) : Next
+      nob = 10
+  EndSelect
+  ; the job's end: a fence right after its draws (LpmRspqFence: never a block of the CPU's list before it, so the
+  ; job's end is its draws' and nothing else's), then the second dump and its own fence (LpmRspqRdpFlush: the RSP
+  ; set going on all of it). The RSP is set going on the draws first (LpmRspqFlush), so the fence's own queueing
+  ; (compiled, tens of microseconds) is not inside the job - before, the sync's fence was queued before the wake.
+  LpmRspqFlush()
+  fj = LpmRspqFence()
+  S05Dump(k, 1)
+  fd = LpmRspqRdpFlush(s05_rq)
+  ; ---- WHILE THE RSP RUNS THE JOB: the light's glows, the fireflies, the dip between shots, into the CPU's
+  ; own list (it goes to the RDP after the job's triangles: at the picture's end, through the queue) ----
+  lpm_rdp_pipe = 1 : lpm_rdp_cycle = -1
+  LpmRdpDepth(#LPM_Z_OFF)
+  If s05_shot = 1
+    For j = 0 To 4
+      a = f * 0.012 * (1.0 + j * 0.13) + j * 1.2566
+      Select j
+        Case 0 : i = $FF40C0
+        Case 1 : i = $40E0FF
+        Case 2 : i = $FFB030
+        Case 3 : i = $60FF70
+        Default : i = $A070FF
+      EndSelect
+      S05Glow(2.6 * LpmT3dCos(a), 2.3 + 1.1 * LpmT3dSin(a * 1.7), 2.6 * LpmT3dSin(a), i, 1.0)
+    Next
+  EndIf
+  ScMotes(w, h - 46, 24, f, $FFD890, 0.8)
+  dip = 0.0
+  If s05_shot > 0 And lt < #S05_DIP : dip = 1.0 - ScEase(lt / (#S05_DIP * 1.0)) : EndIf
+  If lt >= #S05_SHOT - #S05_DIP - 2 : dip = ScEase((lt - (#S05_SHOT - #S05_DIP - 2)) / (#S05_DIP * 1.0)) : EndIf
+  If dip > 0.0 : LpmRdpModeFlat(0, 0, 0, LpmT3dTrunc(255.0 * dip)) : LpmRdpFillRect(0, 0, w, h) : EndIf
+  LpmRdpSyncPipe()
+  ; ---- THE JOB'S END: its fence reached, the count. If it was reached before the CPU came here (the overlays took
+  ; longer than the job - they are ~0.5 ms, a job 7 ms and more), the count would be late: that picture's number is
+  ; not averaged, nor shown (s05_late counts them) ----
+  late = LpmRspqFenceDone(fj)
+  LpmRspqWait(fj)
+  t1 = LpmCpuCount()
+  LpmRspqWait(fd)                                   ; (the second dump: written microseconds after the job's end)
+  LpmT3dTexture(0)
+  s05_fence(k) = fd                                 ; (this set's last use by the RSP: its blocks free once fd is reached)
+  cyc = (((t1 - t0) & $FFFFFFFF) * 4) / 3
+  d0 = S05DumpAt(k, 0) : d1 = S05DumpAt(k, 1)                         ; (the counts: S05DumpAt)
+  If s05_onx : i = 4 * #T3DX_K_DRAWN : j = 4 * #T3DX_K_CLIPPED : Else : i = 0 : j = 8 : EndIf
+  s05_drawn = PeekL(d1 + i) - PeekL(d0 + i) : s05_clip = PeekL(d1 + j) - PeekL(d0 + j)
+  If s05_shot < 4
+    If late = 0 : s05_job = cyc / nob : EndIf
+    s05_jobn = nob
+    s05_tris = s05_tris + nob * PeekL(s05_walker + 24) * Bool(s05_shot = 3) + nob * 384 * Bool(s05_shot <> 3)
+  Else
+    If late = 0 : s05_job = cyc : EndIf
+    s05_jobn = 1
+    s05_tris = s05_tris + 6 * 384 + 4 * PeekL(s05_walker + 24)
+  EndIf
+  If late : s05_late = s05_late + 1 : EndIf
+  ; the averages of what the job cost in its picture (#S05_DIAG + 80): the frames away from
+  ; the shot's ends
+  If lt >= 20 And lt < #S05_SHOT - 20 And late = 0
+    s05_sum(s05_shot) = s05_sum(s05_shot) + s05_job : s05_n(s05_shot) = s05_n(s05_shot) + 1
+  EndIf
+  If lt >= 20 And lt < #S05_SHOT - 20 And s05_shot >= 3
+    s05_wsum = s05_wsum + s05_wu10 : s05_wksum = s05_wksum + s05_wk10 : s05_wn = s05_wn + 1
+  EndIf
+  ; ---- THE NUMBERS on the caption band: the labels once a shot, the caption made again only when a number in it
+  ; changed (the shot's own key). The live number is the job's RSP cycles a draw IN THIS PICTURE and is named so; the
+  ; twin's beside it, taken with the RSP alone, is named as that (the like for like pair is the credits' board) ----
+  sc_fixed = 1
+  If s05_shot <> s05_capshot
+    s05_capshot = s05_shot : s05_capkey = -1
+    Select s05_shot
+      Case 0
+        s05_label = "RSP in picture, 2 lights" : s05_ld = "tiny3d, alone: " + ldref_n_t3d_lit2
+        s05_ld_src = #LDREF_T3D_LIT2_SRC
+      Case 1
+        s05_cap = "Shot 2: 7 lights, 2 directional + 5 point (as tiny3d's)"
+        s05_label = "RSP in picture, 7 lights" : s05_ld = "tiny3d, alone: " + ldref_n_t3d_lit7
+        s05_ld_src = #LDREF_T3D_LIT7_SRC
+      Case 2
+        s05_cap = "Shot 3: textured, 32x32 RGBA16 bilinear, 1 light"
+        s05_label = "RSP in picture, textured" : s05_ld = "tiny3d, alone: " + ldref_n_t3d_tex
+        s05_ld_src = #LDREF_T3D_TEX_SRC
+      Case 3
+        s05_label = "RSP in picture, walker" : s05_ld = "tiny3d, alone: " + ldref_n_t3d_skin
+        s05_ld_src = #LDREF_T3D_SKIN_SRC | #LDREF_T3D_ANIM_US10_SRC | #LDREF_T3D_SKEL_US10_SRC
+      Default
+        s05_label = "RSP cycles this frame" : s05_ld = "of 2083333" : s05_ld_src = 0
+    EndSelect
+  EndIf
+  Select s05_shot
+    Case 0
+      i = s05_drawn / 12
+      If i <> s05_capkey : s05_capkey = i : s05_cap = "Shot 1: twelve lit tori - " + Str(i) + " of 384 triangles drawn each" : EndIf
+    Case 3
+      i = (s05_wu10 << 32) | (s05_wk10 & $FFFFFFFF)
+      If i <> s05_capkey
+        s05_capkey = i
+        s05_cap = "CPU: update " + Str(s05_wu10 / 10) + "." + Str(s05_wu10 % 10) + " us (tiny3d " + ldref_n_t3d_anim + "), bones " + Str(s05_wk10 / 10) + "." + Str(s05_wk10 % 10) + " (" + ldref_n_t3d_skel + ")"
+      EndIf
+    Case 4
+      i = (s05_drawn << 40) | ((s05_clip & $FFFFFF) << 16) | (s05_tiles & $FFFF)
+      If i <> s05_capkey
+        s05_capkey = i
+        s05_cap = "Shot 5: " + Str(s05_drawn) + " triangles drawn, " + Str(s05_clip) + " clipped, " + Str(s05_tiles) + " tiles"
+      EndIf
+  EndSelect
+  sc_metric = s05_job : sc_metric2 = s05_drawn
+  If s05_refused Or LpmAnimErrors(S05Si(0)) : sc_metric = 0 : EndIf
+  If sc_ram_ok
+    For i = 0 To 3
+      If s05_n(i) > 0 : PokeL(#S05_U + $9F050 + i * 4, s05_sum(i) / s05_n(i)) : PokeL(#SC_REPORT + $5A4 + i * 12, s05_n(i)) : EndIf     ; (the board's figure is S05Bench's)
+    Next
+    If s05_shot < 4 And lt >= 20 : PokeL(#SC_REPORT + $5A8 + s05_shot * 12, s05_drawn / nob) : EndIf
+    If s05_n(4) > 0 : PokeL(#SC_REPORT + $5D0, s05_sum(4) / s05_n(4)) : PokeL(#SC_REPORT + $5D4, s05_n(4)) : EndIf
+    If s05_shot = 4 And lt >= 20
+      If s05_drawn > PeekL(#SC_REPORT + $5D8) : PokeL(#SC_REPORT + $5D8, s05_drawn) : EndIf
+      If s05_clip > PeekL(#SC_REPORT + $5DC) : PokeL(#SC_REPORT + $5DC, s05_clip) : EndIf
+    EndIf
+    If s05_wn > 0 : PokeL(#SC_REPORT + $5E0, s05_wsum / s05_wn) : PokeL(#SC_REPORT + $5E4, s05_wksum / s05_wn) : PokeL(#SC_REPORT + $5E8, s05_wn) : EndIf
+    PokeL(#SC_REPORT + $5EC, s05_refused) : PokeL(#SC_REPORT + $5F0, LpmAnimErrors(S05Si(0)))
+  EndIf
+  s05_us = ((LpmCpuCount() - s05_t00) & $FFFFFFFF) * 64 / 3000
+  If sc_ram_ok
+    S05Max($0 + s05_shot * 16, s05_us)
+    S05Max($4 + s05_shot * 16, ((tp - s05_t00) & $FFFFFFFF) * 64 / 3000)
+    S05Max($8 + s05_shot * 16, ((t0 - tw) & $FFFFFFFF) * 64 / 3000)
+    S05Max($C + s05_shot * 16, ((t1 - t0) & $FFFFFFFF) * 64 / 3000)
+  EndIf
+EndProcedure
+
+Procedure S05Teardown()
+  S05Prog(s05_tq)                                   ; (left in a shot of lpm_t3dx's: the program the switch put on, again)
+  WaterEnd()                                        ; (its LpmRspqSync, then the island's cached lines written back and dropped)
+  LpmRspqSync()                                     ; (every block and list queued has reached the RDP)
+  While LpmRdpFramesDone() < lpm_rdp_frames_sent : Wend
+  lpm_rdp_kickhook = 0                              ; (the CPU's own kick again, as every other scene)
+  LpmT3dWorkDefault()  ; lpm_t3d's own work buffer again (ours goes with the scene)
+EndProcedure

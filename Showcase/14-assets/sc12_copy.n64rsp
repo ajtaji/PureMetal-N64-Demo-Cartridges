@@ -1,0 +1,22 @@
+; Scene12's decoded-page mover. Inputs are physical, eight-byte-aligned,
+; disjoint RDRAM spans, length1..65536 and a multiple of8. Invalid commands
+; touch nothing. A128-byte DMEM window bounds scratch use independently of
+; the page size; DMA intrinsics wait for their transfer before reusing it.
+; The command's following queue fence retires the source and destination.
+#RSP_SEGMENT_S12Copy = 14
+Global Dim s12_copy_buf.v[8]
+Global s12_copy_at.l, s12_copy_n.l
+Procedure S12Copy(src.l, dst.l, bytes.l)
+  If (src & 7) Or (dst & 7) Or (bytes & 7) : ProcedureReturn : EndIf
+  If src < 0 Or dst < 0 Or bytes < 8 Or bytes > 65536 : ProcedureReturn : EndIf
+  If src > $800000 - bytes Or dst > $800000 - bytes : ProcedureReturn : EndIf
+  If src < dst + bytes And dst < src + bytes : ProcedureReturn : EndIf
+  s12_copy_at = 0
+  While s12_copy_at < bytes
+    s12_copy_n = bytes - s12_copy_at
+    If s12_copy_n > 128 : s12_copy_n = 128 : EndIf
+    rsp_dma_in(@s12_copy_buf(0), src + s12_copy_at, s12_copy_n)
+    rsp_dma_out(@s12_copy_buf(0), dst + s12_copy_at, s12_copy_n)
+    s12_copy_at = s12_copy_at + s12_copy_n
+  Wend
+EndProcedure

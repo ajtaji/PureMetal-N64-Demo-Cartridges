@@ -1,0 +1,9 @@
+; sc_p13_robust.n64rsp - plan scene 13's own RSP program (scene id 12, cartridge file 15): robustness: no RSP work (the kernel alone).
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 12
+#SC_PROG_OPTS = 0 | #SC_O_MIX | #SC_O_SYN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

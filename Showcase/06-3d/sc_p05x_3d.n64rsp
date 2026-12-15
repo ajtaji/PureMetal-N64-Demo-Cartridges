@@ -1,0 +1,43 @@
+; sc_p05x_3d.n64rsp - plan scene 5's SECOND RSP program (scene id 4, cartridge file 510: #S05_CF_T3DX): 3D AGAINST TINY3D's
+; shots that lpm_t3dx can draw - the twelve tori under two directional lights, the textured tori, and the plaza of both
+; shots (textured, two lights, fogged, clipped) - with the mixer of the scene's music in the same program, so the
+; music goes on through every change between this program and sc_p05_3d.n64rsp (S05Prog, sc_s05_3d.n64).
+; NOT from sc_prog.pmi: that is lpm_t3d's layout (its segments start at 1,536). lpm_t3dx's resident code ends past
+; 2,048, its segments' window is 1,944 bytes from #T3DX_SEGMENT_BASE, and the mixer, which is bigger than that in one
+; piece, is divided over the window by lpm_mixer_t3dx.n64rsp.
+; The mixer's options are sc_p05_3d's: 16-bit PCM rings and the FM synthesiser.
+; The set-up draws with this one
+; and reads its counts (S05Bench) before a shot uses it.
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3dx_ids.pmi"
+#RSP_SEGMENT_BASE = #T3DX_SEGMENT_BASE
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+#LPM_T3DX_TEX = 1
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3dx.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_t3dx.n64rsp"
+
+; THE COMMANDS. IN: a0 the command's number (the kernel's call), ra the kernel's: every command returns there itself.
+; OUT: nothing. CLOBBERS what the command it runs does. Naked and in assembly: 44 bytes of resident code for six
+; commands, where a compiled Select takes about 250 and the textured pipeline leaves 16 + 44 below the window
+; (the dispatcher, with the textured draw's number).
+ProcedureNaked RspqCommand()
+  ASM
+    addiu t0, zero, #T3DX_DRAW_TEX
+    beq a0, t0, T3dxDraw                  ; the draw
+    addiu t0, zero, #T3DX_DUMP            ; (delay slot)
+    beq a0, t0, T3dxDump                  ; the draws' counts out
+    addiu a0, a0, -64                     ; (delay slot) #MIX_RUN, _DEC, _SYN, _REV (64 - 67): 0 - 3
+    sltiu at, a0, 4
+    addu v1, zero, zero                   ; v1 = 0: a command's start (MixRunEdge)
+    bne at, zero, tx_seg                  ; the mixer's: its segment, 1 - 4, by lpm_t3dx's loader
+    addiu a0, a0, 1                       ; (delay slot)
+    jr ra                                 ; any other number: nothing
+    nop
+  EndASM
+EndProcedure
+
+LpmRspqKernel()

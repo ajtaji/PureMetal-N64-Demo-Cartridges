@@ -1,0 +1,141 @@
+; sc_s11_saves.n64 - scene 11, saves: the cartridge's EEPROM through lpm_eeprom's cache, the Controller Pak's
+; notes, the cartridge's clock, and what happens where libdragon stops the program.
+; THE JOB (libdragon's twin, save_twin.c, does the same, each once):
+;   at the scene's start - the probe; the whole EEPROM read cold; the show's visit counter (bytes 0..7)
+;   written (the first time the show plays after power-on only - an EEPROM wears); read straight back; the
+;   whole EEPROM read warm; the write until the chip acknowledged it; LpmEepromFlush (until the chip's write
+;   cycle is over: the save is safe).
+;   every frame - the whole EEPROM read: the scene's number, IN A BUSY FRAME (the frame's drawing and the
+;   interrupts between two reads leave its code and the cache's lines cold: ~40
+;   I-line and ~43 D-line fills a read, a third of the D-lines the hot block's, the I-lines LpmEepromReadBytes,
+;   LpmEepCopyOut, S11Us against the joybus and interrupt code). The second number is a write's return.
+;   THE SCOREBOARD'S warm read is s11_us[4], the twin's own protocol (save_twin.c: the read right after the
+;   write, the code just run) - not the per-frame number.
+; WHY IT IS BETTER, beyond the numbers: a read right after a write is the cache's (libdragon waits for its
+; flush to finish first); a missing EEPROM, a block past the end or a failed write is a result the game
+; handles - libdragon asserts (src/joybus/eeprom.c:354, 356, 373, 375) and the program stops.
+Global s11_bytes.i, s11_visits.i, s11_flush.i, s11_cpak.i, s11_cpak_free.i, s11_cpak_notes.i, s11_rtc.i
+Global s11_range.i
+Global Dim s11_us.i[8]                    ; probe, cold, write, after, warm, acked, durable
+Global Dim s11_buf.q[260]
+Global Dim s11_cnt.q[1]
+
+Procedure.i S11Us(t0.i)
+  ProcedureReturn ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+Procedure S11Setup()
+  Protected t0.i, n.i
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  t0 = LpmCpuCount() : LpmEepromProbe() : s11_us[0] = S11Us(t0)
+  s11_bytes = LpmEepromKind() * 128
+  If s11_bytes
+    t0 = LpmCpuCount() : LpmEepromReadBytes(0, @s11_buf[0], s11_bytes) : s11_us[1] = S11Us(t0)
+    s11_visits = PeekI(@s11_buf[0])
+    If s11_visits < 0 Or s11_visits > 1000000 : s11_visits = 0 : EndIf      ; (a new EEPROM is all $FF)
+    s11_visits = s11_visits + 1 : s11_cnt[0] = s11_visits
+    t0 = LpmCpuCount() : LpmEepromWriteBytes(0, @s11_cnt[0], 8) : s11_us[2] = S11Us(t0)
+    t0 = LpmCpuCount() : LpmEepromReadBytes(0, @s11_buf[0], 8) : s11_us[3] = S11Us(t0)
+    t0 = LpmCpuCount() : LpmEepromReadBytes(0, @s11_buf[0], s11_bytes) : s11_us[4] = S11Us(t0)
+    LpmEepromFlush()
+    ; the same 8 bytes again, timed until the chip acknowledged them, then until its write cycle is over
+    t0 = LpmCpuCount() : LpmEepromWriteBytes(0, @s11_cnt[0], 8)
+    While LpmEepromPending() : Wend
+    s11_us[5] = S11Us(t0)
+    s11_flush = LpmEepromFlush() : s11_us[6] = S11Us(t0)
+    If sc_ram_ok                                  ; for the credits' board: this program is gone by then
+      PokeL(#SC_REPORT + #SC_RB_EEP_PROBE, s11_us[0]) : PokeL(#SC_REPORT + #SC_RB_EEP_WRITE, s11_us[2])
+      PokeL(#SC_REPORT + #SC_RB_EEP_AFTER, s11_us[3]) : PokeL(#SC_REPORT + #SC_RB_EEP_WARM, s11_us[4])
+      PokeL(#SC_REPORT + #SC_RB_EEP, 1)
+    EndIf
+    s11_range = LpmEepromRead(LpmEepromBlocks(), @s11_buf[0])           ; one past the end
+  EndIf
+  ScLoud()
+  s11_cpak = Bool(LpmAccProbe(0) = #LPM_ACC_CPAK)
+  If s11_cpak
+    If LpmCpakLoad(0) = #LPM_CPAK_OK
+      s11_cpak_free = LpmCpakFree()
+      s11_cpak_notes = 0
+      For n = 0 To 15 : s11_cpak_notes = s11_cpak_notes + Bool(LpmCpakValid(n)) : Next
+    Else
+      s11_cpak = 2                                                       ; there, never formatted
+    EndIf
+  EndIf
+  s11_rtc = LpmRtcProbe()
+EndProcedure
+
+Procedure S11Update()
+  Protected t0.i
+  If s11_bytes
+    ScQuiet()
+    t0 = LpmCpuCount()
+    LpmEepromReadBytes(0, @s11_buf[0], s11_bytes)
+    sc_metric = S11Us(t0)
+    ScLoud()
+  EndIf
+  sc_metric2 = s11_us[2]
+EndProcedure
+
+Global s11_s.s
+; One row: what, ours, theirs.
+Procedure S11Row(y.i, what.s, ours.i, theirs.s)
+  Protected w.i = LpmDisplayWidth()
+  sc_text_alpha = ScRowA(sc_scene_frame, (y - 47) / 11 + 2)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), what, $C8D0E0)
+  ScTextR(sz_small, w - 90, ScTextY(sz_small, y), Str(ours), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, y), theirs, $FFA8A8)
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): a living sky behind the page; the two panels ease in, their rows one after
+; another; the count of this console's visits glows briefly as it is shown. The timings are the set-up's
+; (scene 11's jobs run once, as the twin's), unchanged.
+Procedure S11Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), y.i, f.i = sc_scene_frame, dy.i
+  ScBackdrop(w, h, f, $060E18, $183A50, $203058, $04080C, $B0E0FF, 16)
+  dy = ScPanel(6, ScAreaY(20), w - 6, ScAreaY(132), $1C2838, 240, $FFB030, ScIn(f, 2, 26))
+  ScTextFade(ScRowA(f, 0))
+  If s11_bytes = 0
+    ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 34), "No EEPROM on this cartridge", $FFD040)
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 48), "every call: NODEV; libdragon asserts (eeprom.c:354)", $C8D0E0)
+  Else
+    ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 34), "EEPROM " + Str(s11_bytes / 128) + " Kbit", $FFD040)
+    sc_text_alpha = ScRowA(f, 1)
+    ScTextR(sz_small, w - 90, ScTextY(sz_small, 34), "ours us", $A8FFA8)
+    ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 34), "libdragon", $FFA8A8)
+    y = 47
+    ; libdragon's column: sc_libdragon_ref.pmi's #LDREF_EEP_* constants (its twin is measured outside this ROM)
+    S11Row(y, "probe", s11_us[0], ldref_n_eep_probe) : y = y + 11
+    S11Row(y, "the whole EEPROM, cold", s11_us[1], ldref_n_eep_cold) : y = y + 11
+    S11Row(y, "a write returns", s11_us[2], ldref_n_eep_write) : y = y + 11
+    S11Row(y, "read straight after it", s11_us[3], ldref_n_eep_after) : y = y + 11
+    S11Row(y, "the whole EEPROM, warm", s11_us[4], ldref_n_eep_warm) : y = y + 11
+    S11Row(y, "until the chip acknowledged it", s11_us[5], ldref_n_eep_acked) : y = y + 11
+    S11Row(y, "until its write cycle is over", s11_us[6], "-") : y = y + 11
+    s11_s = "this console has seen the show " + Str(s11_visits) + " times"
+    If s11_flush = #LPM_EEP_OK : s11_s = s11_s + " - saved" : Else : s11_s = s11_s + " - NOT saved: " + Str(s11_flush) : EndIf
+    sc_text_alpha = ScRowA(f, 10)
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y + 4), s11_s, ScMix($FFE090, $FFFFFF, ScIn(f, 50, 60)))
+  EndIf
+  ; where libdragon stops the program
+  dy = ScPanel(6, ScAreaY(136), w - 6, ScAreaY(170), $281A1E, 240, $FF7060, ScIn(f, 14, 26))
+  ScTextFade(ScRowA(f, 11))
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 148 + dy), "past the end: " + Str(s11_range) + " (RANGE); libdragon " + ldref_a_robust4 + ", eeprom.c:356", $FFC8C8)
+  sc_text_alpha = ScRowA(f, 12)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 160 + dy), "a failed write: kept, reported, retried - never dropped", $FFC8C8)
+  sc_text_alpha = ScRowA(f, 13)
+  ; the Controller Pak and the clock
+  Select s11_cpak
+    Case 1 : s11_s = "Controller Pak: " + Str(s11_cpak_notes) + " notes, " + Str(s11_cpak_free) + " pages free"
+    Case 2 : s11_s = "Controller Pak: not formatted"
+    Default : s11_s = "Controller Pak: none in port 1"
+  EndSelect
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 178), s11_s, $A8D8FF)
+  sc_text_alpha = ScRowA(f, 14)
+  If s11_rtc : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 189), "cartridge clock: present", $A8D8FF) : Else : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 189), "cartridge clock: none", $808898) : EndIf
+  ScTextMode()
+  sc_step = 1
+EndProcedure
+
+Procedure S11Teardown()
+  LpmEepromFlush()
+EndProcedure

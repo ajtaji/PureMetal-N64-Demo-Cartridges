@@ -1,0 +1,201 @@
+; sc_s13_robust.n64 - scene 13, robustness: five things that go wrong in a game, each answered with a result
+; code on screen while the show keeps running - and what libdragon does in the same five. Ours are called and
+; counted LIVE; libdragon's answers are CONSTANTS (sc_libdragon_ref.pmi, #LDREF_ROBUST_1..5, ruling 2026-11-10):
+; nothing of libdragon's runs in this ROM - its twins below are run outside it.
+; THE CASES (every 60 frames, all five again; libdragon's twins,
+; one ROM a case, each run to show what it does):
+;   1 a file that is not there: LpmFsLoad("data/nope.bin")             libdragon asset_load: asserts
+;                                                                       (src/asset.c:106-117 "File not found")
+;   2 a damaged compressed block: level.bin's first block with its      libdragon asset_load of a damaged
+;     first 8 bytes made $FF, through LpmLz4Decode                      asset: asserts (asset.c:146/198)
+;   3 a sprite file that is not one: LpmSpriteLoad of a font file       libdragon sprite_load: TAKES IT -
+;                                                                       a sprite_t over the font's bytes,
+;                                                                       no check, no error (its twin, run)
+;   4 the EEPROM read past its end: LpmEepromReadBytes(size, 8 bytes)   libdragon eeprom_read_bytes:
+;                                                                       asserts (src/joybus/eeprom.c:356)
+;   5 a Controller Pak that is not there (port 2): LpmCpakLoad(1)       libdragon cpakfs_mount: returns
+;                                                                       an error too (the one it answers)
+; THE TWINS' OUTPUT (2026-11-06, -O3 -flto): 1 "ASSERTION FAILED: fd >= 0"; 2 "ASSERTION FAILED: n == size /
+; asset: decompression error: corrupted? (131236/131072)"; 3 "returned" a pointer; 4 "ASSERTION FAILED:
+; (start + len) <= (eeprom_num_blocks * EEPROM_BLOCK_SIZE)"; 5 "returned -1". libdragon stops at three.
+; THE SCENE'S NUMBER (2026-11-09): how many of the five were NOT answered with their code - counted live after
+; every run of the five, from the codes the calls gave back (a call that took bad data as good, as
+; libdragon's sprite_load does, counts; so would one that never came back). libdragon's: 4 of 5 - three
+; assert and stop the program, one takes the font as a sprite. (Until 2026-11-09 the number was "how many
+; stopped the program", which a program that is still running can only ever show as 0: a constant, not a
+; measurement.) The second: the five together, CPU us.
+; THE PICTURE'S PACE (2026-11-18): all five ran in ONE picture every second - ~10 ms of calls (a 38 KB file loaded, the Controller
+; Pak looked for over the Joybus, ...) on top of the picture, 124 % of it. Now the five take turns, ONE A PICTURE
+; (fields 30 - 34 of each second, S13Do): each call timed on its own and "the five together" set to the SUM of the
+; five calls' times once the fifth is in - the same five calls, the same arguments, the same order. The set-up
+; still makes all five at once (under black). The bottom line is made once a run; the stars are one batch.
+#S13_CASES = 5
+#S13_RAM = #SC_SCENE_RAM                   ; scratch: a block, its damaged copy, a sprite's room
+Global Dim s13_code.i[#S13_CASES]
+Global s13_runs.i, s13_us.i, s13_unanswered.i
+Global s13_sum.i                           ; the run in progress: its cases' COP0 counts so far
+Global s13_line.s                          ; the bottom line, made when a run ends
+Global Dim s13_star.i(96 * 5)              ; the stars' fill records (x0, y0, x1, y1, colour): S13Stars
+
+; Case k (0 .. 4) of the five: its call made, its code kept; the COP0 counts it took added to the run's sum.
+Procedure S13Do(k.i)
+  Protected t0.i = LpmCpuCount(), h.i, s.i, r.i, n.i, p.i = #S13_RAM, i.i
+  Select k
+    Case 0
+      ; 1 a file that is not there
+      s13_code[0] = LpmFsLoad("data/nope.bin", p, $10000)
+    Case 1
+      ; 2 a damaged compressed block: level.bin's first, read as it is on the cartridge, then damaged
+      s13_code[1] = 1
+      h = LpmFsOpen("data/level.bin")
+      If h > 0
+        s = LpmFsSlot(h)
+        r = LpmFsBlockWords(s, 0)
+        If r = 0 And (lpm_fs_ba & $80000000) = 0
+          n = lpm_fs_bn
+          r = LpmFsCopyIn(lpm_fs_data[s] + lpm_fs_ba, p, (n + 1) & ~1)
+          For i = 0 To 7 : PokeA(p + i, $FF) : Next
+          If r = 0 : s13_code[1] = LpmLz4Decode(p, n, p + $8000, 16384) : EndIf
+        EndIf
+        LpmFsClose(h)
+      EndIf
+    Case 2
+      ; 3 a sprite file that is not one
+      s13_code[2] = LpmSpriteLoad("fonts/Orbitron-wght.ttf", p, $10000)
+    Case 3
+      ; 4 the EEPROM past its end (none on the cartridge: the call says that instead)
+      s13_code[3] = LpmEepromReadBytes(LpmEepromKind() * 128, p, 8)
+    Default
+      ; 5 a Controller Pak in port 2
+      s13_code[4] = LpmCpakLoad(1)
+  EndSelect
+  s13_sum = s13_sum + ((LpmCpuCount() - t0) & $FFFFFFFF)
+EndProcedure
+
+; A run's end (after its fifth case): "the five together" in us, the run counted, and THE COUNT - each case whose
+; call did not give back the code that names what went wrong.
+Procedure S13RunEnd()
+  Protected n.i
+  s13_us = s13_sum * 64 / 3000
+  s13_sum = 0
+  s13_runs = s13_runs + 1
+  If s13_code[0] <> #LPM_FS_NOTFOUND : n = n + 1 : EndIf
+  If s13_code[1] <> #LPM_LZ4_CORRUPT : n = n + 1 : EndIf
+  If s13_code[2] <> #LPM_SPRITE_BAD : n = n + 1 : EndIf
+  If s13_code[3] <> #LPM_EEP_RANGE And s13_code[3] <> #LPM_EEP_NODEV : n = n + 1 : EndIf
+  If s13_code[4] = #LPM_CPAK_OK : n = n + 1 : EndIf
+  s13_unanswered = n
+  s13_line = "all five again every second: " + Str(s13_runs) + " times, " + Str(s13_us) + " us"
+EndProcedure
+
+Procedure S13Setup()
+  Protected k.i
+  s13_runs = 0 : s13_sum = 0
+  ScStarsInit(1313)
+  For k = 0 To #S13_CASES - 1 : S13Do(k) : Next     ; (the first run whole, under the set-up's black)
+  S13RunEnd()
+EndProcedure
+
+Procedure S13Update()
+  Protected k.i = sc_scene_frame % 60 - 30
+  If k >= 0 And k < #S13_CASES                     ; one case a picture, fields 30 .. 34 of the second
+    S13Do(k)
+    If k = #S13_CASES - 1 : S13RunEnd() : EndIf
+  EndIf
+  sc_metric = s13_unanswered : sc_metric2 = s13_us
+  ScHealth(s13_runs > 0 And s13_unanswered = 0)
+EndProcedure
+
+Global s13_what.s, s13_ours.s, s13_theirs.s
+Procedure S13Case(k.i)
+  Protected c.i = s13_code[k]
+  Select k
+    Case 0
+      s13_what = "a file that is not there" : s13_theirs = ldref_a_robust1   ; (libdragon's: a constant)
+      If c = #LPM_FS_NOTFOUND : s13_ours = "NOTFOUND" : Else : s13_ours = Str(c) : EndIf
+    Case 1
+      s13_what = "a damaged compressed block" : s13_theirs = ldref_a_robust2
+      If c = #LPM_LZ4_CORRUPT : s13_ours = "CORRUPT" : Else : s13_ours = Str(c) : EndIf
+    Case 2
+      s13_what = "a sprite file that is not one" : s13_theirs = ldref_a_robust3
+      If c = #LPM_SPRITE_BAD : s13_ours = "BAD" : Else : s13_ours = Str(c) : EndIf
+    Case 3
+      s13_what = "the EEPROM read past its end" : s13_theirs = ldref_a_robust4
+      Select c
+        Case #LPM_EEP_RANGE : s13_ours = "RANGE"
+        Case #LPM_EEP_NODEV : s13_ours = "NODEV"
+        Default : s13_ours = Str(c)
+      EndSelect
+    Default
+      s13_what = "a Controller Pak not there" : s13_theirs = ldref_a_robust5
+      If c >= #LPM_CPAK_ACC : s13_ours = "ACC " + Str(c - #LPM_CPAK_ACC) : Else : s13_ours = Str(c) : EndIf
+  EndSelect
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): a living sky behind the page; the panel and its rows ease in; each time the five
+; run again (every 60 fields) our column's codes glow and settle - the answers arriving, live.
+; THE STARS (the runtime's ScStars - the same stars: the same places, twinkle and colours) as ONE batch, as the 3D
+; scene's S05Stars (2026-11-18): each star a fill record with its own colour, then one LpmRdpFillRects - 192
+; library calls a picture to 2. The pan's wrap: one `%` a picture and a correction a star; (v * 9) / 8 as a shift.
+Procedure S13Stars(w.i, sx.i, f.i, fade.d)
+  Protected k.i, x.i, y.i, v.i, a.d, big.i, n.i, r.i, sxm.i
+  sxm = sx % w
+  For k = 0 To 95
+    a = LpmT3dSin(f * (0.021 + (k & 7) * 0.004) + k * 1.7)
+    v = LpmT3dTrunc(sc_star_b(k) * (0.62 + 0.38 * a) * fade)
+    If v < 12 : Continue : EndIf
+    x = sc_star_x(k) + sxm
+    If x < 0 : x = x + w : EndIf
+    If x >= w : x = x - w : EndIf
+    y = sc_star_y(k)
+    big = (k & 1) * Bool(v > 150)
+    r = n * 5
+    s13_star(r) = x : s13_star(r + 1) = y : s13_star(r + 2) = x + 1 + big : s13_star(r + 3) = y + 1 + big
+    s13_star(r + 4) = LpmRgb16(v, v, ((v * 9) >> 3) + 16)
+    n = n + 1
+  Next
+  If n > 0
+    LpmRdpModeFill(s13_star(4))                     ; (fill mode first: each record's colour then goes in place)
+    LpmRdpFillRects(@s13_star(0), n)
+  EndIf
+EndProcedure
+
+Procedure S13Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), y.i, k.i, f.i = sc_scene_frame, dy.i, pulse.d
+  ; the backdrop (the runtime's ScBackdrop with this scene's colours, its stars through S13Stars)
+  ScSky(w, h, (h * 5) / 8, $060C18, ScMix($1A3050, $1C2448, 0.5 + 0.5 * LpmT3dSin(f * 0.0045)), $04060C)
+  S13Stars(w, LpmT3dTrunc(f * 0.09), f, 0.85)
+  ScMotes(w, h, 16, f, $B8D8FF, 0.9)
+  dy = ScPanel(6, ScAreaY(19), w - 6, ScAreaY(130), $1C2840, 240, $FFB030, ScIn(f, 2, 26))
+  pulse = 0.0
+  If f >= 30 : pulse = 1.0 - ScEase(((f - 30) % 60) / 24.0) : EndIf
+  ScTextFade(ScRowA(f, 0))
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 31 + dy), "When things go wrong", $FFD040)
+  sc_text_alpha = ScRowA(f, 1)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 44), "ours", $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 44), "libdragon", $FFA8A8)
+  y = 56
+  For k = 0 To #S13_CASES - 1
+    S13Case(k)
+    sc_text_alpha = ScRowA(f, 2 + k)
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), s13_what, $C8D0E0)
+    ScTextR(sz_small, w - 70, ScTextY(sz_small, y), s13_ours, ScMix($A8FFA8, $FFFFFF, 0.8 * pulse))
+    ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, y), s13_theirs, $FFA8A8)
+    y = y + 12
+  Next
+  sc_text_alpha = ScRowA(f, 7)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y + 6), s13_line, $FFFFFF)   ; (made once a run: S13RunEnd)
+  sc_text_alpha = ScRowA(f, 9)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 146), "Every call answers: a code says why, nothing changed.", $C8D0E0)
+  sc_text_alpha = ScRowA(f, 10)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 160), ldref_robust_line, $FFC8C8)
+  sc_text_alpha = ScRowA(f, 11)
+  If #LDREF_ROBUST_3 = #LDREF_UNCHECKED
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 172), "it takes a font file as a sprite, unchecked", $FFC8C8)
+  EndIf
+  ScTextMode()
+  sc_step = 1
+EndProcedure
+
+Procedure S13Teardown()
+EndProcedure

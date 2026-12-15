@@ -1,0 +1,123 @@
+; Title's moving line, laid out once as glyph IDs grouped by atlas page.
+; Page tables/records live in the scene arena, not scarce low-memory BSS.
+; Only each group's dx/dy header changes per frame. Source retires at the
+; RSP fence; three output spans retire at DP frame completion.
+#S01G_DIR = (#SC_SCENE_RAM | $A0000000) + $10000
+#S01G_GROUPS = (#SC_SCENE_RAM | $A0000000) + $12000
+#S01G_LISTS = (#SC_SCENE_RAM | $A0000000) + $40000
+Global s01g_groups.i, s01g_glyphs.i, s01g_bytes.i, s01g_fence.i, s01g_frames.i
+Global s01g_bad.i, s01g_checked.i, s01g_last.i, s01g_dx.i, s01g_peak.i, s01g_dy.i
+Global Dim s01g_until.i[3]
+
+Procedure S01GlyphsSetupAt(slot.i, text.s, startx.i, baseline.i, kern.i)
+  Protected i.i, j.i, c.i, k.i, p.i, group.i, a.i, at.i, n.i, x.i = startx, prev.i
+  s01g_groups = 0 : s01g_glyphs = 0 : s01g_bytes = 0 : s01g_fence = 0
+  ; Counters accumulate across loops, like the main scene's.
+  ; Reset only per-entry ownership.
+  For i = 0 To 2 : s01g_until[i] = 0 : Next
+  If Len(text) > 160
+    LpmRdpRefuse("title glyph line exceeds160 characters") : s01g_bad = 1 : ProcedureReturn
+  EndIf
+  ScPrepare(slot, text)
+  For i = 0 To Len(text) - 1
+    c = PeekA(@text + i) : k = ScKey(slot, c)
+    If k >= 0
+      If kern : x = x + ScKern(slot, prev, c) : EndIf
+      If ScGW(k) > 0
+        p = ScGPage(k) : group = 0
+        While group < s01g_groups
+          If PeekL(#S01G_DIR + group * 16) = p : Break : EndIf
+          group = group + 1
+        Wend
+        a = #S01G_GROUPS + group * $800
+        If group = s01g_groups
+          PokeL(#S01G_DIR + group * 16, p) : PokeL(#S01G_DIR + group * 16 + 4, 0)
+          ; PrintableASCII IDs0..94; entry95 is reserved empty.
+          For j = 0 To 95 : PokeL(a + j * 4, 0) : Next
+          PokeL(a + 384, (sc_gbase + p * 4096) & $1FFFFFFF)
+          PokeL(a + 388, a & $1FFFFFFF) : PokeL(a + 392, 0) : PokeL(a + 396, 0)
+          s01g_groups = s01g_groups + 1
+        EndIf
+        n = PeekL(#S01G_DIR + group * 16 + 4)
+        at = a + (c - #SC_FIRST) * 4
+        PokeA(at, ScGW(k)) : PokeA(at + 1, ScGH(k))
+        PokeA(at + 2, ScGS(k)) : PokeA(at + 3, ScGT(k))
+        at = a + 400 + n * 8
+        PokeL(at, c - #SC_FIRST) : PokeW(at + 4, x + ScGLeft(k)) : PokeW(at + 6, baseline - ScGTop(k))
+        PokeL(#S01G_DIR + group * 16 + 4, n + 1)
+        s01g_glyphs = s01g_glyphs + 1
+      EndIf
+      x = x + ScGAdv(k)
+    EndIf
+    prev = c
+  Next
+  For i = 0 To s01g_groups - 1
+    PokeL(#S01G_DIR + i * 16 + 8, s01g_bytes)
+    s01g_bytes = s01g_bytes + 72 + PeekL(#S01G_DIR + i * 16 + 4) * 16
+  Next
+EndProcedure
+
+Procedure S01GlyphsSetup(slot.i, text.s)
+  S01GlyphsSetupAt(slot, text, 16, 188, 0)
+EndProcedure
+
+; Each completed group's output is checked. This runs outside the timed submission and
+; before rewriting source headers.
+Procedure S01GlyphsCheck()
+  Protected i.i, a.i, dst.i, id.i, x.i, y.i, x1.i, y1.i, s.i, t.i, w0.i, w1.i, w2.i, w3.i
+  If s01g_fence = 0 : ProcedureReturn : EndIf
+  LpmRspqWait(s01g_fence)
+  For i = 0 To s01g_groups - 1
+    a = #S01G_GROUPS + i * $800
+    dst = s01g_last + PeekL(#S01G_DIR + i * 16 + 8)
+    id = PeekL(a + 400) : x = PeekW(a + 404) + s01g_dx : y = PeekW(a + 406) + s01g_dy
+    x1 = x + PeekA(a + id * 4) : y1 = y + PeekA(a + id * 4 + 1)
+    s = PeekA(a + id * 4 + 2) : t = PeekA(a + id * 4 + 3)
+    If x < 0 : s = s - x : x = 0 : EndIf
+    If y < 0 : t = t - y : y = 0 : EndIf
+    If x1 > 320 : x1 = 320 : EndIf
+    If y1 > 240 : y1 = 240 : EndIf
+    w0 = 0 : w1 = 0 : w2 = 0 : w3 = 0
+    If x1 > x And y1 > y
+      w0 = $24000000 | (x1 << 14) | (y1 << 2) : w1 = (x << 14) | (y << 2)
+      w2 = (s << 21) | (t << 5) : w3 = $04000400
+    EndIf
+    If PeekL(dst + 8) <> $3D88003F Or PeekL(dst + 12) <> PeekL(a + 384) Or PeekL(dst + 72) <> w0 Or PeekL(dst + 76) <> w1 Or PeekL(dst + 80) <> w2 Or PeekL(dst + 84) <> w3
+      s01g_bad = s01g_bad + 1
+    EndIf
+  Next
+  s01g_checked = s01g_checked + 1
+EndProcedure
+
+Procedure S01GlyphsDrawAt(dx.i, dy.i, rgb.i)
+  Protected i.i, slot.i = s01g_frames % 3, dst.i = #S01G_LISTS + slot * $2000, a.i, n.i, t0.i = LpmCpuCount(), us.i
+  While LpmRdpFramesDone() < s01g_until[slot] : Wend
+  ; The RDP is in the text mode the static title block, called just before, ended in (LpmRspqRdpCall: the library does
+  ; not know it, the lists below do not ask).
+  LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
+  LpmRspqRdpFlush(sc_rq)
+  For i = 0 To s01g_groups - 1
+    a = #S01G_GROUPS + i * $800 : n = PeekL(#S01G_DIR + i * 16 + 4)
+    PokeW(a + 392, dx) : PokeW(a + 394, dy)
+    LpmRspqCmd(sc_rq, 92, (a + 384) & $1FFFFFFF, (dst + PeekL(#S01G_DIR + i * 16 + 8)) & $1FFFFFFF, n)
+  Next
+  ; All generated page lists are adjacent: one feeder command after the
+  ; three expanders replaces a separate CPU handoff for each page.
+  LpmRspqRdpBlock(sc_rq, dst, s01g_bytes)
+  lpm_rdp_pipe = 1 : lpm_rdp_tmem = 1 : lpm_rdp_tiles = 255
+  LpmRdpTmemReset() : LpmRdpSyncPipe()
+  s01g_fence = LpmRspqRdpFlush(sc_rq)
+  s01g_until[slot] = lpm_rdp_frames_sent + 1 : s01g_last = dst : s01g_dx = dx : s01g_dy = dy
+  s01g_frames = s01g_frames + 1
+  us = ((LpmCpuCount() - t0) * 64) / 3000 : If us > s01g_peak : s01g_peak = us : EndIf
+EndProcedure
+
+Procedure S01GlyphsDraw(dx.i)
+  S01GlyphsDrawAt(dx, 0, $D0D0D0)
+EndProcedure
+
+Procedure S01GlyphsReport()
+  PokeL(#SC_REPORT + $1020, s01g_frames) : PokeL(#SC_REPORT + $1024, s01g_glyphs)
+  PokeL(#SC_REPORT + $1028, s01g_groups) : PokeL(#SC_REPORT + $102C, s01g_bad)
+  PokeL(#SC_REPORT + $1030, s01g_checked) : PokeL(#SC_REPORT + $1034, s01g_peak)
+EndProcedure

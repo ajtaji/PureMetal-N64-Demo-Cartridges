@@ -1,0 +1,413 @@
+; sc_s00_intro.n64 - scene 0, THE INTRO: the PureMetal logo, extruded in 3D, flies in from far away
+; spinning, SLAMS into the centre of the screen and holds while a glint sweeps across the metal.
+; THE LOGO (our own design - our name, our font, our colours): "PureMetal" from the Orbitron TTF, each
+; letter's outline triangulated and extruded (chrome faces with bevelled edges, polished gold walls), on a
+; deep blue oval plate inside a thick, bevelled gold oval ring. THE METAL is baked into the vertex colours
+; by the tool - a fake environment map: each vertex takes the colour of the horizon its normal faces (sky,
+; a bright horizon line, a dark band, warm ground), the front faces cut along the gradient's sharp stops -
+; and the lights add the highlights. Made at build time (TTF -> polygons -> ear clipping ->
+; extrusion, mesh version 3): models/logo_word1.lpmm
+; ("Pure"), logo_word2.lpmm ("Metal") and logo_ring.lpmm - three meshes, three draws a frame, because the
+; RSP transforms at most 2,048 vertex lanes a draw (2,016, 1,728 and 1,344).
+; MAXED (2026-11-06, "max every scene"): the scene has its OWN RSP program (sc_p00_intro.n64rsp: the
+; kernel, lpm_t3d, the linear mixer - nothing else) and runs at 30 FPS to spend a whole 30 fps frame:
+;   the logo's curves in 4 pieces and its oval in 96 (2,471 -> 4,146 triangles);
+;   THE FLY-IN through a field of 300 metal shards (models/fx_stars.lpmm, 1,200 triangles) streaming past;
+;   THE SLAM throws a burst of 200 shards (models/fx_shards.lpmm, 800 triangles) out of the logo;
+;   FIVE lights with Blinn specular: the key, the rim, the glint, and a magenta and a cyan light sweeping
+;   round the logo (tiny3d has no specular at all);
+;   the impact sound and every model made at build time, so the switch to the scene
+;   loads them instead of computing them (its set-up was 65 ms, most of it the sound).
+; DRAWN by lpm_t3d on the RSP (three T3D_DRAWs a frame, one object block: back faces culled, Z, Gouraud,
+; lit - a warm key light, a cool rim light from behind, a moving white glint, Blinn specular); its work
+; buffer is the scene's own (LpmT3dWork: room for 3,232 lanes; the library's holds 1,216).
+; THE TIMELINE (frames, 60 a second):
+;   0 - 99    the fly-in: from 150 units away to the centre on an accelerating curve (distance x u^3),
+;             spinning on two axes, the spin running down to face the camera exactly at the slam
+;   100       THE SLAM: a hard stop - the logo overshoots towards the camera and springs back (a damped
+;             sine), wobbles, pulses; the screen shakes (the camera, decaying); the background flashes
+;             white and fades back; an impact ring races out behind it; the impact sound plays
+;   100 - 139 impact settles; 140 - 859 a slow twelve-second full turn;
+;   860 - 939 front-facing hold and fade, then the title (scene 1)
+; THE IMPACT SOUND is synthesised at build time and loaded at set-up: a falling sine thump (150 -> 40 Hz),
+; a noise crack, and two metallic partials (620 and 917 Hz), each with its own decay - 0.8 s of 16-bit
+; PCM at 24 kHz, played by the mixer (lpm_mixer, on the same RSP program as the 3D: sc00_prog.n64rsp).
+; THE RDP AND THE RSP SHARE THE FRAME: the background, the impact ring, the Z clear and the 3D modes go
+; through the RSP queue first (LpmRspqRdpFlush), then the draw; then a SYNC_PIPE goes the same way, so the
+; kernel turns the RDP back to RDRAM only once it has read the 3D's commands; the HUD follows on the CPU.
+; THE NUMBERS: the mesh's triangles a frame (the scene's number), the CPU microseconds this scene's draw
+; takes a frame (the second); the HUD's RSP % and CPU % as every scene.
+; the scene's memory (#SC_SCENE_RAM, 640 KB; the meshes loaded cached - LpmFsLoad writes them back - and
+; used uncached, as the RSP reads them)
+#S00_MESH = #SC_SCENE_RAM                            ; "Pure": 64 KB
+#S00_MESH2 = #SC_SCENE_RAM + $10000                  ; "Metal": 64 KB
+#S00_RING = #SC_SCENE_RAM + $20000                   ; the ring and plate: 48 KB
+#S00_STARS = #SC_SCENE_RAM + $2C000                  ; the fly-in's shards: 48 KB
+#S00_SHARDS = #SC_SCENE_RAM + $38000                 ; the slam's burst: 64 KB
+#S00_WORK = (#SC_SCENE_RAM | $A0000000) + $48000     ; the 3D work buffer: 64 KB (3,260 lanes)
+#S00_ST = (#SC_SCENE_RAM | $A0000000) + $58000       ; two frame blocks (768) + three object blocks (96), 2 KB each
+#S00_MIX = (#SC_SCENE_RAM | $A0000000) + $59000      ; the mixer's memory (80 KB)
+#S00_ZB = (#SC_SCENE_RAM | $A0000000) + $6D000       ; the Z buffer, 320 x 240 x 2
+#S00_PCM = #SC_SCENE_RAM + $93000                    ; the impact sound (sound/impact.pcm): 38,400 bytes
+#S00_PCM_RATE = 24000
+#S00_PCM_N = 19200                                   ; 0.8 s
+#S00_A = 420                                         ; THE FORGE (sc_s00_forge.n64): the first act's fields (7 s)
+#S00_SLAM = 100                                      ; (the logo's act's fields count from #S00_A)
+#S00_FRAMES = #S00_A + 940
+#S00_FIELDS = 2                                      ; VI fields a frame (SceneFields): 30 fps
+#S00_BURST = 70                                      ; fields the slam's burst flies
+#S00_P = 3                                           ; matrix slots (0-2 are free for others; 12, 14 the library's)
+#S00_V = 4
+#S00_M = 5
+#S00_MS = 6                                          ; the fly-in's shards
+#S00_MX = 7                                          ; the slam's burst
+Global s00_rq.i, s00_mesh.i, s00_mesh2.i, s00_ring.i, s00_ok.i, s00_mix.i, s00_tris.i, s00_us.i
+; THE RDP'S BUFFERS ARE THE SCENE'S OWN (2026-12-09; lpm_t3d.n64's LpmT3dRdpBuffers, "the size is the scene's"): two
+; of 128 KB, libdragon's 64 KB twice over, in this program's own memory (the CPU never touches them after the call).
+; WHY: the RSP copies the 3D's triangles into the pair and, once it is a whole buffer ahead of the RDP, waits at the
+; switch (lpm_t3d.n64rsp segment 5's t3d_tbw) - running, so the picture's RSP share counts the wait as work. With the
+; library's 2 x 16 KB the logo's RSP waited there for the RDP still drawing the picture's background (sky, stars, Z
+; clear) and then for the RDP's pace through the logo's 2,000-odd lit triangles (112 bytes each, about 220 KB a
+; picture): 6.5% of the RSP's time over the logo's heavy stretches, on the
+; pictures that also carry a song buffer - the logo's RSP p99 99% / max 100% in the show's record. With 128 KB a
+; buffer the RSP runs on through most of a picture's triangles and halts when it is done; the RDP's work is the same.
+Global Dim s00_rdpq.q[131072 / 4 + 2]
+Global s00_stars.i, s00_shards.i, s00_logo_tris.i
+Global s00_lx.d = -1.0, s00_ly.d, s00_lx2.d, s00_ly2.d     ; the last frame's projected points (the step)
+Global Dim s00_fence.i(2)
+Global s00_px.d, s00_py.d                            ; a point projected (S00Project, S00FProj): pixels
+XIncludeFile "sc_s00_forge.n64"
+
+; e^x for x <= 0: (1 + x / 1024) squared ten times - within 0.1% for x down to -30, all the motion and
+; the sound's decays need
+Procedure.d S00Exp(x.d)
+  Protected k.i, y.d = 1.0 + x / 1024.0
+  If y <= 0.0 : ProcedureReturn 0.0 : EndIf
+  For k = 1 To 10 : y = y * y : Next
+  ProcedureReturn y
+EndProcedure
+
+; Cubic Bezier in one coordinate. Apply the same t to x/y/z for one
+; spatial curve; repeated far-depth controls retain acceleration into impact.
+Procedure.d S00Bezier(a.d, b.d, c.d, d.d, t.d)
+  Protected v.d = 1.0 - t
+  ProcedureReturn v * v * v * a + 3.0 * v * v * t * b + 3.0 * v * t * t * c + t * t * t * d
+EndProcedure
+
+Global s00_turn_frames.i
+Procedure S00Setup()
+  Protected n.i
+  s00_ok = 0 : s00_mix = -1
+  s00_rq = sc_rq                                     ; this scene's own program, sc_p00_intro (lpm_t3d, the mixer)
+  s00_mesh = 0 : s00_mesh2 = 0 : s00_ring = 0                       ; (LpmFsLoad writes back: the RSP reads them)
+  If LpmFsLoad("models/logo_word1.lpmm", #S00_MESH, $10000) > 64 : s00_mesh = LpmT3dMeshAt(#S00_MESH | $A0000000) : EndIf
+  If LpmFsLoad("models/logo_word2.lpmm", #S00_MESH2, $10000) > 64 : s00_mesh2 = LpmT3dMeshAt(#S00_MESH2 | $A0000000) : EndIf
+  If LpmFsLoad("models/logo_ring.lpmm", #S00_RING, $C000) > 64 : s00_ring = LpmT3dMeshAt(#S00_RING | $A0000000) : EndIf
+  s00_stars = 0 : s00_shards = 0
+  If LpmFsLoad("models/fx_stars.lpmm", #S00_STARS, $C000) > 64 : s00_stars = LpmT3dMeshAt(#S00_STARS | $A0000000) : EndIf
+  If LpmFsLoad("models/fx_shards.lpmm", #S00_SHARDS, $10000) > 64 : s00_shards = LpmT3dMeshAt(#S00_SHARDS | $A0000000) : EndIf
+  n = LpmFsLoad("sound/impact.pcm", #S00_PCM, #S00_PCM_N * 2)
+  If s00_rq = 0 Or s00_mesh = 0 Or s00_mesh2 = 0 Or s00_ring = 0 Or s00_stars = 0 Or s00_shards = 0 Or n <> #S00_PCM_N * 2 : ProcedureReturn : EndIf
+  s00_logo_tris = PeekL(s00_mesh + 24) + PeekL(s00_mesh2 + 24) + PeekL(s00_ring + 24)
+  LpmT3dWork(#S00_WORK, $10000)
+  If LpmT3dRdpBuffers(@s00_rdpq[0], 2 * 131072 + 16) = 0 : ProcedureReturn : EndIf   ; (before any frame block)
+  ; THE HAND-OVERS COPIED (2026-12-09, lpm_t3d.n64's LpmT3dRdpFlushHookSet, as the scarecrow's): each picture's
+  ; background, Z clear and 3D modes went to the RDP by LpmRspqRdpFlush as a list of its own, and the picture's first
+  ; T3D_DRAW waited (lpm_t3d.n64rsp's t3d_oww) until the RDP had TAKEN it - everything before it drawn - the RSP
+  ; running all that time, so the picture's RSP share counted the RDP's background as RSP work: the logo act's RSP
+  ; p99 93% and max 100% in the show's record (the 95% bound). With the hook those words go into the 3D pipeline's
+  ; own list, the same words in the same order to the RDP, and the RSP goes straight on to the logo's vertices.
+  ; Cleared right after the last sync in S00Teardown (every other scene's flushes are blocks of their own).
+  LpmT3dRdpFlushHookSet(1)
+  ScStarsInit(4242) : s00_lx = -1.0 : S00RingInit()
+  s00_mix = LpmMixerManual(1) | LpmMixerChannels(#SC_MUSIC_VOICES + 1)                      ; impact plus the sequenced musical voices
+  ; The 30fps logo can leave a final graphics job ahead of audio during
+  ; teardown.1024sample buffers retain enough AI headroom for that fence.
+  s00_mix = s00_mix | LpmMixerInit(s00_rq, #S00_MIX, #SC_MUSIC_RATE, 32)
+  ; Impact channel rate/gain are installed after the shared reverb setup in ScMusicStart.
+  s00_fence(0) = 0 : s00_fence(1) = 0
+  s00_ok = 1
+  S00FSetup()                                        ; the forge act's models, textures and meshes
+  sc_measure_from = #S00_A + 60                      ; (the scene's number stays the logo's triangles a frame)
+EndProcedure
+
+Procedure S00Update()
+  If s00_ok = 0 : ProcedureReturn : EndIf
+  If s00_mix = #LPM_MIX_OK
+    If sc_scene_frame = #S00_A + #S00_SLAM : LpmMixerPlay(0, #S00_PCM | $A0000000, #S00_PCM_N, 0) : EndIf
+    LpmMixerPump()
+  EndIf
+  ScHealth(s00_mesh <> 0 And s00_mix = #LPM_MIX_OK And LpmMixerUnderruns() = 0 And S00FHealthy() = 1)
+EndProcedure
+
+; ---- MOVIE QUALITY (project ruling 2026-11-06, "MOVIE QUALITY, NO SHORTCUTS") ----
+; Everything below is a function of the scene's time f (VI fields since it started, so the same at 30 or 60
+; fps), evaluated every displayed frame: eased curves, no linear starts or stops, nothing that appears or
+; vanishes on screen (the shards leave the frame or pass the camera before they stop being drawn).
+;   THE CAMERA is directed: shot 1 (the fly-in) cranes from low left round to the front, eased in and out,
+;   watching the logo come; at the slam it shakes; shot 2 (the hold) pulls back slowly and orbits a few
+;   degrees; a handheld drift (three slow sines, never repeating together) runs under all of it.
+;   THE SKY is a gradient (deep blue above, violet at the horizon, dark below) with 96 stars that twinkle and
+;   move against the camera's yaw; the slam flashes it white and it fades back.
+;   DEPTH: linear fog from 30 to 170 units into the horizon's colour (lpm_t3d's fog into the shade's alpha,
+;   the RDP's combiner mixing to the environment colour) - the logo comes out of the haze, the far shards
+;   sink into it.
+;   LIGHT: the key (warm, upper left), the fill (the ambient, which carries the baked reflections), the rim
+;   (cool, from behind), the glint, and the magenta and cyan sweeps.
+; THE NUMBER for the motion: the logo's largest on-screen move a frame, in pixels (two points of it
+; projected through the frame's matrices): sc_step, the show's per-frame log.
+
+
+; A point of the logo's model, on the screen by this frame's P x V x M: s00_px, s00_py (pixels)
+Global Dim s00_q.d(4)
+Global Dim s00_e.d(4)
+Procedure S00Project(x.d, y.d, z.d)
+  Protected r.i, w.d
+  For r = 0 To 3 : s00_q(r) = LpmT3dM(#S00_M, r, 0) * x + LpmT3dM(#S00_M, r, 1) * y + LpmT3dM(#S00_M, r, 2) * z + LpmT3dM(#S00_M, r, 3) : Next
+  For r = 0 To 3 : s00_e(r) = LpmT3dM(#S00_V, r, 0) * s00_q(0) + LpmT3dM(#S00_V, r, 1) * s00_q(1) + LpmT3dM(#S00_V, r, 2) * s00_q(2) + LpmT3dM(#S00_V, r, 3) * s00_q(3) : Next
+  For r = 0 To 3 : s00_q(r) = LpmT3dM(#S00_P, r, 0) * s00_e(0) + LpmT3dM(#S00_P, r, 1) * s00_e(1) + LpmT3dM(#S00_P, r, 2) * s00_e(2) + LpmT3dM(#S00_P, r, 3) * s00_e(3) : Next
+  w = s00_q(3) : If w < 0.01 : w = 0.01 : EndIf
+  s00_px = (s00_q(0) / w * 0.5 + 0.5) * LpmDisplayWidth()
+  s00_py = (0.5 - s00_q(1) / w * 0.5) * LpmDisplayHeight()
+EndProcedure
+
+; The impact ring: an ellipse band of flat triangles round (cx, cy), radii rx / ry, th thick
+; (the 49 points of the unit circle, made once at set-up: the ring is drawn in the slam's frames, the
+; scene's busiest, and 192 sines a frame there were ~1 ms of the CPU's)
+Global Dim s00_rc.d(49)
+Global Dim s00_rs.d(49)
+Procedure S00RingInit()
+  Protected k.i
+  For k = 0 To 48 : s00_rc(k) = LpmT3dCos(k * 2.0 * #LPM_T3D_PI / 48.0) : s00_rs(k) = LpmT3dSin(k * 2.0 * #LPM_T3D_PI / 48.0) : Next
+EndProcedure
+Procedure S00Ring(cx.i, cy.i, rx.d, ry.d, th.d, rgb.i)
+  Protected k.i, c0.d, s0.d, c1.d, s1.d, x0.i, y0.i, x1.i, y1.i, x2.i, y2.i, x3.i, y3.i
+  LpmRdpModeFlat((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
+  For k = 0 To 47
+    c0 = s00_rc(k) : s0 = s00_rs(k) : c1 = s00_rc(k + 1) : s1 = s00_rs(k + 1)
+    x0 = cx + LpmT3dTrunc(c0 * rx) : y0 = cy + LpmT3dTrunc(s0 * ry)
+    x1 = cx + LpmT3dTrunc(c1 * rx) : y1 = cy + LpmT3dTrunc(s1 * ry)
+    x2 = cx + LpmT3dTrunc(c1 * (rx - th)) : y2 = cy + LpmT3dTrunc(s1 * (ry - th * 0.5))
+    x3 = cx + LpmT3dTrunc(c0 * (rx - th)) : y3 = cy + LpmT3dTrunc(s0 * (ry - th * 0.5))
+    LpmRdpTriangle(x0, y0, x1, y1, x2, y2)
+    LpmRdpTriangle(x0, y0, x2, y2, x3, y3)
+  Next
+EndProcedure
+
+
+Global s00_sky_top.i = $060A22, s00_sky_hor.i = $2A1E58, s00_sky_bot.i = $08061A   ; the night sky's three colours
+
+Procedure S00Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), f.i = sc_scene_frame, k.i, t0.i, k2.i
+  Protected bx.d = 0.0, by.d = 1.0
+  Protected u.d, z.d, ry.d, rx.d, tt.d, sc.d, ex.d, ey.d, fl.d, g.d, gx.d, gi.d, e.d, p.d
+  Protected cx.d, cy.d, cz.d, tx.d, ty.d, yaw.d, sd.d, st.d, dx.d, dy.d, d2.d, nl.i
+  t0 = LpmCpuCount()
+  S00FLog(Bool(f >= #S00_A))                         ; the budget, a picture at a time (both acts; reported every 32)
+  If f < #S00_A                                      ; THE FORGE, the first act
+    If s00_ok : S00FDraw(f, (f / #S00_FIELDS) & 1) : EndIf
+    s00_us = ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+    sc_metric2 = s00_us
+    ProcedureReturn
+  EndIf
+  f = f - #S00_A                                     ; THE LOGO, the second act: its own fields from 0
+  ; the flash at the slam: white, fading back on (1 - x)^2
+  fl = 0.0
+  If f >= #S00_SLAM And f < #S00_SLAM + 16 : fl = 1.0 - (f - #S00_SLAM) / 16.0 : fl = fl * fl : EndIf
+  If s00_ok = 0
+    LpmRdpModeFill(LpmRgb16(6, 8, 24)) : LpmRdpFillRect(0, 0, w, h)
+    ScTextMode()
+    ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "the intro could not start (its RSP program, models or sound)", $FF8080)
+    ProcedureReturn
+  EndIf
+  ; THE CAMERA
+  e = ScEase(f / (#S00_SLAM * 1.0))                              ; shot 1: the crane, eased in and out
+  cx = -2.4 * (1.0 - e) : cy = -0.35 + 1.35 * e : cz = 9.5 - 2.3 * e
+  p = ScEase((f - #S00_SLAM - 20) / 160.0)                       ; shot 2: ease back for the slow turn
+  yaw = 7.0 * p
+  cz = cz + 1.8 * p
+  cx = cx + LpmT3dSin(LpmT3dRad(yaw)) * cz : cz = cz * LpmT3dCos(LpmT3dRad(yaw))
+  tx = 0.0 : ty = 1.0
+  ; handheld: three slow sines on the eye and two on the target - small, never in step
+  cx = cx + 0.030 * LpmT3dSin(f * 0.0310 + 1.3) + 0.012 * LpmT3dSin(f * 0.0730)
+  cy = cy + 0.022 * LpmT3dSin(f * 0.0270 + 0.4) + 0.010 * LpmT3dSin(f * 0.0890 + 2.2)
+  ; Aim at the mesh's world-space centre at impact. Target drift eases
+  ; away from zero on either side, so the impact lands at the screen centre.
+  tt = (f - #S00_SLAM) / 20.0 : If tt < 0.0 : tt = -tt : EndIf
+  g = ScEase(tt)
+  tx = tx + g * 0.015 * LpmT3dSin(f * 0.0190 + 0.7) : ty = ty + g * 0.012 * LpmT3dSin(f * 0.0230 + 2.9)
+  ex = 0.0 : ey = 0.0                                             ; the slam's shake, decaying
+  If f >= #S00_SLAM And f < #S00_SLAM + 40
+    tt = f - #S00_SLAM
+    ex = 0.48 * S00Exp(-tt / 10.0) * LpmT3dSin(tt * 0.85)
+    ey = 0.34 * S00Exp(-tt / 10.0) * LpmT3dSin(tt * 1.15)
+  EndIf
+  ; THE SKY (the horizon below the logo; the stars move against the camera's yaw and crane)
+  ScSky(w, h, 150 + LpmT3dTrunc(30.0 * (1.0 - e)), ScMix(s00_sky_top, $FFFFFF, fl), ScMix(s00_sky_hor, $FFFAF0, fl), ScMix(s00_sky_bot, $FFF0E0, fl))
+  If fl < 0.6 : ScStars(w, LpmT3dTrunc(-yaw * 9.0 - cx * 14.0), f, 1.0 - fl / 0.6) : EndIf
+  ; THE MOTION
+  If f < #S00_SLAM
+    u = f / (#S00_SLAM * 1.0)
+    bx = S00Bezier(-8.0, -10.0, 3.0, 0.0, u)
+    by = S00Bezier(-3.0, 7.0, 4.0, 1.0, u)
+    z = S00Bezier(-150.0, -150.0, -150.0, 0.0, u)
+    ry = 900.0 * (1.0 - u) * (1.0 - u)                            ; two spins, running down to 0
+    rx = 420.0 * (1.0 - u) * (1.0 - u)
+    sc = 1.0
+  Else
+    tt = f - #S00_SLAM
+    z = 1.7 * S00Exp(-tt / 7.0) * LpmT3dSin(tt * 0.42)          ; overshoot and spring back
+    ry = 0.0
+    rx = 9.0 * S00Exp(-tt / 9.0) * LpmT3dSin(tt * 0.55)          ; a wobble
+    sc = 1.0 + 0.07 * S00Exp(-tt / 6.0) * LpmT3dCos(tt * 0.6)    ; a pulse
+    ; Twelve seconds for one complete turn: eased departure/arrival, with
+    ; a shallow tilt exposing the gold extrusion without frantic spinning.
+    If f >= 140 And f < 860
+      u = ScEase((f - 140) / 720.0)
+      ry = 360.0 * u
+      rx = rx + 8.0 * LpmT3dSin(6.283185307179586 * u)
+      s00_turn_frames = s00_turn_frames + 1
+      PokeL(#SC_REPORT + $10B8, s00_turn_frames)
+    EndIf
+    If f >= 860 : PokeL(#SC_REPORT + $10BC, 1) : EndIf
+    ; GUARD: LpmT3dSin's Taylor loop underflows to a
+    ; denormal for an angle below ~1e-19 and the CPU traps (unimplemented operation). A wobble under
+    ; 0.0001 degrees is none.
+    If rx > -0.0001 And rx < 0.0001 : rx = 0.0 : EndIf
+  EndIf
+  k = (f / #S00_FIELDS) & 1
+  If s00_fence(k) : LpmRspqWait(s00_fence(k)) : EndIf          ; this block's last draw is done
+  LpmT3dViewport(0, 0, w, h)
+  LpmT3dPerspective(#S00_P, 50.0, w / (h * 1.0), 1.0, 200.0)
+  LpmT3dLookAt(#S00_V, cx + ex, cy + ey, cz, tx + ex, ty + ey, 0.0, 0.0, 1.0, 0.0)
+  LpmT3dIdentity(#S00_M)
+  LpmT3dTranslate(#S00_M, bx, by, z)                         ; camera aims at this centre, not below it
+  LpmT3dScale(#S00_M, 1.45 * sc, 1.45 * sc, 1.45 * sc)
+  If ry <> 0.0 : LpmT3dRotate(#S00_M, ry, 0.0, 1.0, 0.0) : EndIf
+  If rx <> 0.0 : LpmT3dRotate(#S00_M, rx, 1.0, 0.0, 0.0) : EndIf
+  ; the step: the logo's centre and its right end on the screen, against the last frame
+  S00Project(0.0, 0.0, 0.0) : dx = s00_px : dy = s00_py
+  If f = #S00_SLAM
+    PokeL(#SC_REPORT + $10B0, LpmT3dTrunc(dx * 256.0))
+    PokeL(#SC_REPORT + $10B4, LpmT3dTrunc(dy * 256.0))
+  EndIf
+  S00Project(2.35, 0.0, 0.0)
+  If s00_lx >= 0.0
+    d2 = (dx - s00_lx) * (dx - s00_lx) + (dy - s00_ly) * (dy - s00_ly)
+    st = (s00_px - s00_lx2) * (s00_px - s00_lx2) + (s00_py - s00_ly2) * (s00_py - s00_ly2)
+    If st > d2 : d2 = st : EndIf
+    sc_step = 0 : While sc_step * sc_step < d2 And sc_step < 4000 : sc_step = sc_step + 1 : Wend
+  EndIf
+  s00_lx = dx : s00_ly = dy : s00_lx2 = s00_px : s00_ly2 = s00_py
+  ; the impact ring, behind the logo, round its centre on the screen: out fast, slowing (ease out), fading
+  If f >= #S00_SLAM And f < #S00_SLAM + 36
+    tt = (f - #S00_SLAM) / 36.0
+    rx = 110.0 + 330.0 * (1.0 - (1.0 - tt) * (1.0 - tt))
+    g = (1.0 - tt) * (1.0 - tt)
+    S00Ring(LpmT3dTrunc(dx), LpmT3dTrunc(dy), rx, rx * 0.45, 2.0 + 7.0 * g, ScMix(ScMix(s00_sky_hor, $FFFFFF, fl), $FFC850, g))
+  EndIf
+  ; THE LIGHTS: the warm key from the upper left and in front; the cool rim from behind-right; the glint
+  ; sweeping across after the slam (eased in and out); a magenta and a cyan light sweeping round; the
+  ; ambient is the fill (1.0: the colours hold the baked reflections)
+  ; ONLY THE LIGHTS THAT SHINE ARE SENT (2026-12-09): the RSP lights every vertex of the logo (5,088 lanes a picture)
+  ; for every light in the list, a dark one too - about 3.3% of a picture a light with specular (the RSP's own count
+  ; of the three draws: 5 lights 1,083,404 cycles, 4 lights 1,015,241). A light whose
+  ; colours are all 0 adds exactly 0 to every sum (its products are 0 and the sums are non-negative saturating adds,
+  ; so the order of the rest does not matter either): it is left out, and the picture is the same to the bit. The
+  ; glint is dark before field #S00_SLAM + 20 and from #S00_SLAM + 170 on; the sweeps before #S00_SLAM + 16.
+  LpmT3dAmbient(1.0, 1.0, 1.0)
+  LpmT3dShininess(32)
+  nl = 0
+  LpmT3dLightDir(nl, -0.55, 0.6, 0.6, 0.15, 0.15, 0.14, 1.0, 0.97, 0.9) : nl = nl + 1
+  LpmT3dLightDir(nl, 0.7, 0.5, -0.5, 0.0, 0.0, 0.0, 0.6, 0.7, 0.9) : nl = nl + 1
+  gx = -2.2 + 3.6 * ScEase((f - #S00_SLAM - 20) / 140.0)
+  gi = ScEase((f - #S00_SLAM - 20) / 30.0) * (1.0 - ScEase((f - #S00_SLAM - 130) / 40.0))
+  If gi > 0.0 : LpmT3dLightDir(nl, gx, 0.3, 1.0, 0.0, 0.0, 0.0, gi, gi, gi) : nl = nl + 1 : EndIf
+  ; the two sweeps come up (eased) once the slam has settled: the fly-in and the slam are the RSP's and the
+  ; RDP's busiest frames, and two lights fewer there keep every frame on time
+  tt = f * 0.035
+  gi = ScEase((f - #S00_SLAM - 16) / 40.0)
+  If gi > 0.0
+    LpmT3dLightDir(nl, LpmT3dCos(tt), 0.35, 0.55 + 0.45 * LpmT3dSin(tt), 0.10 * gi, 0.0, 0.08 * gi, 0.95 * gi, 0.25 * gi, 0.75 * gi)
+    LpmT3dLightDir(nl + 1, -LpmT3dCos(tt), -0.25, 0.55 - 0.45 * LpmT3dSin(tt), 0.0, 0.06 * gi, 0.10 * gi, 0.25 * gi, 0.85 * gi, 1.0 * gi)
+    nl = nl + 2
+  EndIf
+  LpmT3dLights(nl)
+  ; FOG ONLY WHERE IT CAN SHOW (2026-12-09): it starts 30 units from the eye, and from the slam on every vertex drawn
+  ; is nearer than 13 (the camera 7.2 - 9.0 from the logo, the logo 3.6 across from its centre, the burst's shards
+  ; within a unit of it and flying at the camera): the fog's factor there is held at its full 32767, alpha 255 - which
+  ; is the vertex's own alpha without fog (the model's vertices carry 255) - so the combiner gets the same shade alpha
+  ; and the picture is the same to the bit; the fogged vertex segment (13) costs ~1.1% of a picture more.
+  LpmT3dFog(#T3D_FOG_LINEAR, 30.0, 170.0)
+  If f < #S00_SLAM
+    LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_SPEC | #T3D_F_FOG)
+  Else
+    LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_SPEC)
+  EndIf
+  LpmT3dFrame(#S00_ST + k * $800, #S00_P, #S00_V)
+  LpmT3dObject(#S00_ST + k * $800 + #T3D_FRAME_BYTES, #S00_M)
+  ; the fly-in's shards: the field comes at the camera as the logo does (it starts 150 away); in the last
+  ; 24 fields before the slam it rushes on past the camera (eased in), the logo's wake - the farthest
+  ; shard (z -200) is at z +66 by field 94, behind the camera (z 7 - 10): the field stops being drawn
+  ; there, nothing of it on screen, so the slam's frames (the scene's busiest) do not carry it
+  st = f * 1.45
+  If f > #S00_SLAM - 24 : tt = (f - #S00_SLAM + 24) / 24.0 : If tt > 1.0 : tt = 1.0 : EndIf : st = st + 230.0 * tt * tt : EndIf
+  If f < #S00_SLAM - 6
+    LpmT3dIdentity(#S00_MS)
+    LpmT3dTranslate(#S00_MS, 0.0, 0.0, st)
+    LpmT3dRotate(#S00_MS, f * 0.9, 0.0, 0.0, 1.0)
+    LpmT3dObject(#S00_ST + k * $800 + #T3D_FRAME_BYTES + 96, #S00_MS)
+  EndIf
+  ; the slam's burst: thrown out from the logo and at the camera, accelerating, spinning - past the camera
+  ; and out of the frame before it stops being drawn
+  If f >= #S00_SLAM And f < #S00_SLAM + #S00_BURST
+    u = (f - #S00_SLAM) / (#S00_BURST * 1.0)
+    LpmT3dIdentity(#S00_MX)
+    LpmT3dTranslate(#S00_MX, 0.0, 1.0, 3.0 * u + 10.0 * u * u)
+    LpmT3dScale(#S00_MX, 1.45 * (1.0 + 5.0 * u), 1.45 * (1.0 + 5.0 * u), 1.45 * (1.0 + 2.0 * u))
+    LpmT3dRotate(#S00_MX, 60.0 * u, 0.0, 0.0, 1.0)
+    LpmT3dObject(#S00_ST + k * $800 + #T3D_FRAME_BYTES + 192, #S00_MX)
+  EndIf
+  ; the RDP: Z cleared; lit triangles with depth, their colour mixed to the horizon's by the fog (shade
+  ; alpha: how much of the vertex shows) - through the queue, then the draw
+  LpmRdpZBuffer(#S00_ZB)
+  LpmRdpZClear()
+  LpmRdpModeOneCycle(0)
+  LpmRdpCombiner(#LPM_CC_SHADE, #LPM_CC_ENV, #LPM_CC_SHADE_ALPHA, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  k2 = ScMix(s00_sky_hor, $FFFAF0, fl)
+  LpmRdpEnvColour((k2 >> 16) & 255, (k2 >> 8) & 255, k2 & 255, 255)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRspqRdpFlush(s00_rq)
+  ; (the letters first: the plate behind them then fails the Z test - the RDP writes nothing there)
+  LpmT3dDrawObject(s00_rq, #S00_ST + k * $800, #S00_ST + k * $800 + #T3D_FRAME_BYTES, s00_mesh)
+  LpmT3dDrawObject(s00_rq, #S00_ST + k * $800, #S00_ST + k * $800 + #T3D_FRAME_BYTES, s00_mesh2)
+  LpmT3dDrawObject(s00_rq, #S00_ST + k * $800, #S00_ST + k * $800 + #T3D_FRAME_BYTES, s00_ring)
+  s00_tris = s00_logo_tris
+  If f < #S00_SLAM - 6
+    LpmT3dDrawObject(s00_rq, #S00_ST + k * $800, #S00_ST + k * $800 + #T3D_FRAME_BYTES + 96, s00_stars)
+    s00_tris = s00_tris + PeekL(s00_stars + 24)
+  EndIf
+  If f >= #S00_SLAM + 4 And f < #S00_SLAM + #S00_BURST       ; (from the second frame after the slam's - the
+    ; busiest of the scene - with the screen still bright from the flash: the shards are just leaving the logo)
+    LpmT3dDrawObject(s00_rq, #S00_ST + k * $800, #S00_ST + k * $800 + #T3D_FRAME_BYTES + 192, s00_shards)
+    s00_tris = s00_tris + PeekL(s00_shards + 24)
+  EndIf
+  ; after the RSP's triangles: its modes are not lpm_rdp's to know - a pipe sync owed, the mode unknown
+  lpm_rdp_pipe = 1 : lpm_rdp_cycle = -1
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpSyncPipe()
+  s00_fence(k) = LpmRspqRdpFlush(s00_rq)
+  s00_us = ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+  sc_metric = s00_tris : sc_metric2 = s00_us
+EndProcedure
+
+Procedure S00Teardown()
+  S00FReport()
+  If lpm_mx_on : LpmMixerClose() : EndIf
+  LpmRspqSync()
+  LpmT3dRdpFlushHookSet(0)
+  LpmT3dWorkDefault()  ; lpm_t3d's own work buffer again (ours goes with the scene)
+  LpmT3dRdpBuffersDefault()                          ; (and its own RDP buffers: the RSP's queue is done)
+  s00_ok = 0 : s00_mesh = 0 : s00_mesh2 = 0 : s00_ring = 0
+  s00_stars = 0 : s00_shards = 0 : s00_rq = 0 : s00_mix = -1
+EndProcedure

@@ -1,0 +1,11 @@
+; sc_p02_display.n64rsp - plan scene 2's own RSP program (scene id 1, cartridge file 4): display modes and the live lit intro logo.
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 1
+#SC_PROG_OPTS = #SC_O_T3D | #SC_O_MIX | #SC_O_SYN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

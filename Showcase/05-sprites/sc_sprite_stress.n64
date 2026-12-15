@@ -1,0 +1,217 @@
+; Separate from the unchanged200-sprite comparison. The CPU moves compact
+; records; the scene's RSP batches one atlas load and expands2048 rectangles.
+; Three output lists retire on DP completion, not merely on the RSP fence.
+#S04_COUNT = 2048
+#S04_ATLAS = #S04_RAM + $28000
+; THE RECORDS IN CACHED RAM (2026-11-18): the same physical memory as before, through KSEG0. Until then the CPU
+; moved them uncached - 4,096 uncached reads and 6,144 uncached writes a picture; now it moves them in the data
+; cache and writes the 16,392 bytes back once (LpmCacheWritebackData) before the RSP's expand command is queued.
+; The RSP still reads them only after that write-back, and the CPU still changes them only after the fence that
+; says the RSP has read the last ones (LpmRspqWait(s04_xfence)). S04Teardown drops their lines at the scene's end.
+#S04_RECORDS = #SC_SCENE_RAM + $29000
+#S04_LIST = #S04_RAM + $30000
+Global Dim s04_until.i[3]
+Global s04_previous.i, s04_checked.i, s04_bad.i, s04_seen.i
+Global s04_started.i, s04_fence.i, s04_frames.i, s04_peak.i, s04_cost.i
+Global s04_xfence.i, s04_next.i = -1          ; the queued expand's fence, the picture its list is for (THE EXPAND ONE PICTURE AHEAD)
+; THE RDP'S TIME IN THE COMET PART (2026-12-13; the console: 41 - 43 pictures a second of a declared 60, the
+; RDP at 94 - 99 %). A sprite blended over the picture costs the RDP a read and a write back of every 32-byte block of
+; the picture its rows touch, 43 clocks a row of 8 pixels and 70 across a block's edge, whether its texels are clear or
+; not. The same pixels now with less of that:
+;   - A COMET'S CLEAR ROWS AND COLUMN ARE NOT DRAWN: of its 8 x 8 cell 5 rows hold a texel (7 in one phase of eight)
+;     and 7 columns. s04_rec(mirrored x 32 + frame) is the record's second word - the frame, the mirror bit and what
+;     to leave out (sc04_expand.n64rsp, THE FRAME'S CLEAR EDGE LEFT OUT) - found in the sheet itself at the set-up;
+;   - NOTHING IS DRAWN WHERE IT IS COVERED: the two opaque panels (rows ScAreaY(17) - ScAreaY(45) and ScAreaY(169) down)
+;     and the HUD's bands lie over the sky, the comets and the dark edges. The scissor leaves those rows out (S04Open).
+;   - THE DARK EDGES AT THE SIDES ARE ONE ROW OF TEXELS: six strips of 4 pixels a side cost the RDP six reads of the
+;     picture a row, though they lie in two of its blocks. Between the edges above and below, where a pixel is under one
+;     strip only, they are one rectangle a side whose texels are the strips' alphas (s04_side).
+;   - THE HUD IS KEPT in a buffer that still holds it (sc_hud_cache.n64).
+Global Dim s04_rec.l(64)
+Global s04_side.i                                 ; 24 x 1 I8 texels: the six strips' alphas, outermost first
+Procedure S04StressRecords()                      ; s04_rec from the sheet: each frame's clear rows and columns
+  Protected f.i, x.i, y.i, at.i, r0.i, r1.i, c1.i, v.i
+  For f = 0 To 31
+    at = #S04_ATLAS + ((f / 8) * 8 * 64 + (f & 7) * 8) * 2
+    r0 = 8 : r1 = -1 : c1 = -1
+    For y = 0 To 7
+      For x = 0 To 7
+        If PeekW(at + (y * 64 + x) * 2) & 1        ; (the texel's alpha bit)
+          If y < r0 : r0 = y : EndIf
+          If y > r1 : r1 = y : EndIf
+          If x > c1 : c1 = x : EndIf
+        EndIf
+      Next
+    Next
+    v = 0 : If r1 >= 0 : v = (r0 << 4) | ((7 - r1) << 8) | ((7 - c1) << 12) : EndIf
+    s04_rec(f) = (f << 16) | v : s04_rec(32 + f) = (f << 16) | v | 1
+  Next
+EndProcedure
+; The rows of the comet part that show: y0 .. y1 - 1, inside what the HUD leaves (ScHudSee); 0: none.
+Procedure.i S04Open(y0.i, y1.i)
+  If y0 < sc_see_y0 : y0 = sc_see_y0 : EndIf
+  If y1 > sc_see_y1 : y1 = sc_see_y1 : EndIf
+  If y1 <= y0 : ProcedureReturn 0 : EndIf
+  LpmRdpScissor(0, y0, LpmDisplayWidth(), y1)
+  ProcedureReturn 1
+EndProcedure
+Procedure S04StressSetup()
+  Protected i.i, x.i, y.i, f.i, c.i, dx.i, dy.i, phase.i, pulse.i
+  s04_started = 0 : s04_fence = 0 : s04_frames = 0 : s04_peak = 0
+  s04_previous = 0 : s04_checked = 0 : s04_bad = 0 : s04_seen = 0 : s04_xfence = 0 : s04_next = -1
+  For i = 0 To 2 : s04_until[i] = 0 : Next
+  ; Full4KB RGBA16 sheet:32 animated comet frames, eight columns/four rows.
+  ; Four colour families each contain eight pulse phases. Highlight and
+  ; tail shape vary over the phases; this is animation, not quad rotation.
+  ; The atlas ends exactly where the independently fenced records begin.
+  For y = 0 To 31
+    For x = 0 To 63
+      f = (y / 8) * 8 + x / 8 : phase = f & 7
+      dx = (x & 7) - 4 : dy = (y & 7) - 3
+      pulse = phase : If pulse > 4 : pulse = 8 - pulse : EndIf
+      c = 0
+      If dx * dx + dy * dy <= 5 + pulse Or ((x & 7) < 4 And (y & 7) >= 3 And (y & 7) <= 3 + (phase & 1))
+        Select f / 8
+          Case 0 : c = LpmRgb16(255, 140 + pulse * 20, 40)
+          Case 1 : c = LpmRgb16(80, 160 + pulse * 20, 255)
+          Case 2 : c = LpmRgb16(225, 80 + pulse * 20, 255)
+          Case 3 : c = LpmRgb16(100 + pulse * 20, 255, 100)
+        EndSelect
+        If (dx - (phase / 4)) * (dx - (phase / 4)) + dy * dy < 3 : c = LpmRgb16(255, 255, 255) : EndIf
+      EndIf
+      PokeW(#S04_ATLAS + (y * 64 + x) * 2, c)
+    Next
+  Next
+  S04StressRecords()
+  s04_side = ScSceneAlloc(64)
+  If s04_side
+    LpmCacheWritebackInvalidateData(s04_side, 64)
+    s04_side = (s04_side & $1FFFFFFF) | $A0000000
+    For i = 0 To 23 : PokeA(s04_side + i, 200 - (i / 4) * 34) : Next
+  EndIf
+  PokeL(#S04_RECORDS, #S04_ATLAS & $1FFFFFFF) : PokeL(#S04_RECORDS + 4, 0)
+  For i = 0 To #S04_COUNT - 1
+    PokeW(#S04_RECORDS + 8 + i * 8, (i * 37) % 305)
+    PokeW(#S04_RECORDS + 10 + i * 8, 48 + (i * 19) % 112)
+    PokeL(#S04_RECORDS + 12 + i * 8, s04_rec((((i >> 2) & 1) << 5) | (i & 31)))
+  Next
+EndProcedure
+Procedure S04StressCheck()
+  Protected i.i, at.i, x.i, y.i, f.i, flip.i, sx.i, ty.i, ds.i, cmd.i, wd.i, ht.i, v.i
+  If s04_previous = 0 : ProcedureReturn : EndIf
+  ; Completed output is checked against the still-owned prior input.
+  If PeekL(s04_previous + 12) <> (#S04_ATLAS & $1FFFFFFF) Or PeekL(s04_previous + 44) <> $070FC07C
+    s04_bad = s04_bad + 1
+  EndIf
+  For i = 0 To #S04_COUNT - 1 Step #S04_COUNT - 1
+    at = #S04_RECORDS + 8 + i * 8
+    x = PeekW(at) : y = PeekW(at + 2) : f = PeekW(at + 4) : v = PeekW(at + 6) : flip = v & 1
+    sx = (f & 7) * 8 : ty = (f / 8) * 8 + ((v >> 4) & 7) : ds = 1024
+    y = y + ((v >> 4) & 7) : ht = 8 - ((v >> 4) & 7) - ((v >> 8) & 7) : wd = 8 - ((v >> 12) & 7)
+    If flip : x = x + 8 - wd : sx = sx + wd - 1 : ds = -1024 : EndIf
+    cmd = s04_previous + 72 + i * 16
+    If PeekL(cmd) <> $24000000 + (x + wd) * 16384 + (y + ht) * 4 Or PeekL(cmd + 4) <> x * 16384 + y * 4 Or PeekL(cmd + 8) <> sx * 2097152 + ty * 32 Or (PeekL(cmd + 12) & $FFFFFFFF) <> ((ds & 65535) * 65536 + 1024)
+      s04_bad = s04_bad + 1
+    EndIf
+  Next
+  s04_checked = s04_checked + 1
+EndProcedure
+
+; THE EXPAND ONE PICTURE AHEAD (2026-11-18). Every
+; block the CPU queues waits first for the picture before's SYNC_FULL (LpmRspqRdpBlock: the console's hang rule), so
+; until then a picture's records reached the RSP only once the RDP had finished the last picture, and the RDP stood
+; idle while the RSP expanded the 2,048 records (~3-4 ms) - expand + drawing was more than a field in part of the
+; pictures. Now picture k + 1's records are moved and their expand queued in picture k, right after picture k's
+; comets block: the RSP expands while the RDP draws picture k, and picture k + 1 finds its list made.
+; The records: picture k's list is made from them; they are moved to picture k + 1 only after the fence of the
+; expand that read them (s04_xfence, waited first), and written back before the next expand is queued. The motion is
+; the old order's: picture k's list holds the records moved k + 1 times, the frame field (i + k / 3) & 31.
+Procedure S04StressMove(fr.i)                     ; the records moved to picture fr's places, written back for the RSP
+  Protected i.i, x.i, y.i, a.i, f3.i
+  f3 = fr / 3                                     ; (once a picture: it was a 64-bit divide in each of the 2,048 passes)
+  a = #S04_RECORDS + 8
+  For i = 0 To #S04_COUNT - 1
+    x = PeekW(a) + 1 + (i & 3) : If x >= 305 : x = x - 305 : EndIf
+    y = PeekW(a + 2) + 1 : If y >= 160 : y = 48 : EndIf
+    PokeW(a, x) : PokeW(a + 2, y)
+    PokeL(a + 4, s04_rec((((i >> 2) & 1) << 5) | ((i + f3) & 31)))
+    a = a + 8
+  Next
+  LpmCacheWritebackData(#S04_RECORDS, 8 + #S04_COUNT * 8)   ; (THE RECORDS IN CACHED RAM: in RDRAM for the RSP)
+EndProcedure
+Procedure S04StressExpand(fr.i)                   ; picture fr's list: the RSP's expand queued, a fence after it
+  Protected slot.i = fr % 3, dst.i
+  dst = #S04_LIST + slot * $9000
+  While LpmRdpFramesDone() < s04_until[slot] : Wend   ; (the list's last picture, three back, drawn: never waits)
+  LpmRspqCmd(sc_rq, 90, #S04_RECORDS & $1FFFFFFF, dst & $1FFFFFFF, #S04_COUNT)
+  s04_xfence = LpmRspqFence()
+  LpmRspqNow()                                    ; (the RSP woken for it now, not at the next hand-over)
+  s04_next = fr
+EndProcedure
+
+Procedure S04StressDraw()
+  Protected i.i, a.i, slot.i, dst.i, t0.i, y0.i, y1.i
+  If s04_started = 0
+    If sc_mn > 0 : sc_metric = sc_msum / sc_mn : sc_metric2 = sc_msum2 / sc_mn : EndIf
+    sc_fixed = 1 : s04_started = 1
+  EndIf
+  t0 = LpmCpuCount()
+  ; this picture's list: made a picture ago - or, the first comet picture, made now
+  If s04_next <> s04_frames : S04StressMove(s04_frames) : S04StressExpand(s04_frames) : EndIf
+  If s04_xfence : LpmRspqWait(s04_xfence) : EndIf  ; (its expand done: normally long since)
+  slot = s04_frames % 3 : dst = #S04_LIST + slot * $9000
+  s04_previous = dst
+  If s04_frames > 0 : S04StressCheck() : EndIf     ; (as before, the first picture's list is not checked)
+  S04Open(ScAreaY(45), ScAreaY(169))               ; (the comets and the edges: between the two panels)
+  LpmRdpModeTexture(1)
+  LpmRspqRdpFlush(sc_rq)
+  LpmRspqRdpBlock(sc_rq, dst, 72 + #S04_COUNT * 16)
+  ; THE NEXT PICTURE'S LIST, queued right behind this one's comets: expanded while the RDP draws them
+  S04StressMove(s04_frames + 1) : S04StressExpand(s04_frames + 1)
+  ; No CPU submission races the kernel. This trailing queued SYNC_PIPE
+  ; also returns ownership after its list; mark all tiles conservatively.
+  lpm_rdp_pipe = 1 : lpm_rdp_tmem = 1 : lpm_rdp_tiles = 255
+  LpmRdpTmemReset() : LpmRdpSyncPipe()
+  s04_fence = LpmRspqRdpFlush(sc_rq)
+  s04_until[slot] = lpm_rdp_frames_sent + 1
+  s04_cost = ((LpmCpuCount() - t0) * 64) / 3000
+CompilerIf #SC_SHOTS
+  s04_cost = 5000                                 ; (the picture compare: the page shows this number, and it is the timing's)
+CompilerEndIf
+  If s04_cost > s04_peak : s04_peak = s04_cost : EndIf
+  s04_seen = s04_seen | (1 << ((s04_frames / 3) & 31))
+  s04_frames = s04_frames + 1
+  PokeL(#SC_REPORT + $1044, s04_seen) : PokeL(#SC_REPORT + $1048, s04_checked)
+  PokeL(#SC_REPORT + $104C, s04_bad)
+  PokeL(#SC_REPORT + $410, #S04_COUNT) : PokeL(#SC_REPORT + $414, s04_frames)
+  PokeL(#SC_REPORT + $418, s04_peak) : PokeL(#SC_REPORT + $41C, s04_fence)
+  ; THE EDGES: a comet leaves at one side and comes back at the other (the RSP's records wrap); soft dark
+  ; edges, stepped in alpha, take it out and bring it in instead of a pop in the open
+  ; (the rows 63 - 150, under no edge above or below: THE DARK EDGES AT THE SIDES, above)
+  y0 = 151 : y1 = 151
+  If s04_side
+    If LpmRdpLoadTexture(s04_side, 24, 1, #LPM_TEX_I8)
+      ScTextMode() : LpmRdpPrimColour(3, 8, 22, 255)
+      LpmRdpTextureRectSub(0, 63, 24, 151, 0, 0, 1024, 0)
+      LpmRdpTextureRectSub(296, 63, 320, 151, 23 * 32 + 16, 0, -1024, 0)
+      y0 = 63
+    EndIf
+  EndIf
+  For i = 0 To 5
+    a = 200 - i * 34
+    LpmRdpModeFlat(3, 8, 22, a)
+    LpmRdpFillRect(i * 4, 45, i * 4 + 4, y0) : LpmRdpFillRect(316 - i * 4, 45, 320 - i * 4, y0)
+    LpmRdpFillRect(i * 4, y1, i * 4 + 4, 169) : LpmRdpFillRect(316 - i * 4, y1, 320 - i * 4, 169)
+    LpmRdpFillRect(0, 45 + i * 3, 320, 48 + i * 3)
+    LpmRdpFillRect(0, 166 - i * 3, 320, 169 - i * 3)
+  Next
+  S04Open(0, LpmDisplayHeight())
+  LpmRdpModeFlat(3, 8, 22, 255) : LpmRdpFillRect(0, ScAreaY(17), 320, ScAreaY(45))
+  LpmRdpFillRect(0, ScAreaY(169), 320, ScAreaY(194) + 3)
+  ScTextMode()
+  ScTextC(sz_head, 160, ScTextY(sz_head, 35), "2048 comets / RSP sprite expander", $FFD040)
+  ScTextC(sz_small, 160, ScTextY(sz_small, 180), "32 animated frames; one 4 KB sheet load", $C8D0E0)
+  ScTextC(sz_small, 160, ScTextY(sz_small, 193), "CPU move + queue: " + Str(s04_cost) + " us; target 60 FPS", $A8FFA8)
+  ScVeil(ScDipAlpha(sc_scene_frame, 600, 18))     ; (the dip's second half: the comets come up out of black)
+  LpmRdpScissor(0, 0, LpmDisplayWidth(), LpmDisplayHeight())
+EndProcedure

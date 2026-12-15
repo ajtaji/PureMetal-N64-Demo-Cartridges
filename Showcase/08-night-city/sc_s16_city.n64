@@ -1,0 +1,3550 @@
+; ======================================================================
+;  sc_s16_city.n64 - THE NIGHT CITY (scene id 16, played after the
+;  scarecrow): a directed flight through a city the N64 makes itself
+; ======================================================================
+;  Project rulings: "put the city in the showcase, procedurally generated"
+;  (2026-11-10); "you can fly around buildings on different streets too,
+;  dont have to fly straight" (2026-11-10); MAX EVERY SCENE, MOVIE QUALITY,
+;  GENERATE EVERYTHING PROCEDURALLY; Warden's March in the city at 20 kHz.
+;
+;  NOTHING OF THE CITY IS ON THE CARTRIDGE but this file's numbers: a seed
+;  (#CY_SEED), the street rules, a 20-waypoint camera table, and the song.
+;  The N64 makes, when the scene starts or while it plays:
+;    - THE STREETS: a grid of 48 m blocks; every 4th street an avenue (24 m
+;      wide, 12 m for the others); a ground cell a block, its grid lines on
+;      the road, curb and sidewalk edges (16 variants: which of its four
+;      streets are avenues), textured with a generated asphalt / curb /
+;      sidewalk / crosswalk / centre-line texture (mirrored, 32 x 32);
+;    - THE BUILDINGS (CyPlan, from the block's hash): the lot split one of
+;      eight ways into parcels with alleys between them; each parcel a
+;      building - its height from the block's distance to downtown and the
+;      hash, whole floors of 4 m; towers stepped back in up to two tiers;
+;      roofs with plant rooms, water tanks and masts (a mast's beacon blinks);
+;      EVERY FACE made (sides, backs and roofs: the camera sees the city from
+;      every side and from above), walls UV-mapped at 2 texels a metre into
+;      one of four generated window atlases (glass, brick, office, stone: lit
+;      and dark windows from a seed), each building with its own offset into
+;      the atlas, its own mirror and tint;
+;    - THE LAMPS: a post at every intersection, in its block's mesh; its
+;      light BAKED into the buildings round it (their vertices' colours, with
+;      the moon's: nothing in the city's light moves) and, on the ground
+;      within 60 m of the camera, a point light on the cell (faded 35 - 60 m);
+;    - THE SKY: a dome of 160 vertices, its gradient meeting the fog colour at
+;      the horizon (the fog and the sky are one colour there: no seam), 220
+;      stars from the seed, projected each frame with the camera's roll and
+;      twinkling; the beacons and the windows the only other lights.
+;  The blocks are made AS THE CAMERA NEEDS THEM (CyResident): the blocks in
+;  the view now and in the view 1 s ahead, each at the level of detail its
+;  distance asks for (LOD 0 under 80 m: walls in two bands so the lamps light
+;  the ground floor, every roof detail; LOD 1 under 140 m: one band, the big
+;  details; LOD 2 past it: the building boxes), kept in a cache of slots and
+;  made nearest first - those in view now at once, those only ahead a few a frame
+;  and the rest while the CPU waits for the RSP (CyWait). What differs between two levels
+;  is under a pixel at the distance they change (the lamps are faded out
+;  before LOD 0 goes; a detail LOD 1 drops is under 3 m, LOD 2's under the
+;  fog) - measured in the report as the draws that had to fall back (0).
+;
+;  THE BUDGET (2026-11-12; it ran at CPU 95%, RSP 86%, RDP 100% of a picture).
+;  A DRAW is the unit of cost (~3,000 RSP cycles and ~50 us of CPU before its
+;  first vertex), and the RDP's time here is its command words: so a picture
+;  is few draws of few triangles - buildings unlit with one frame block (the
+;  light baked), a lamp in its block's mesh, the far ground 1 - 4 quads a
+;  cell drawn in runs of one mesh (it was 50 triangles a cell: 68% of the
+;  RDP), the residency in whole numbers, blocks made a second ahead in the
+;  wait for a display buffer. Logged a picture at a time (CyLog).
+;  THE PACE (2026-11-18; it was 93 late pictures in the show, the console's 99, the RSP over 99% in 378
+;  pictures): the picture ends through the RSP queue (the CPU no longer waits for the RSP at its end and
+;  does its next picture's camera, residency and lists while the RSP and the RDP finish); the scene waits
+;  at the RDP's gate itself, asleep, making a wanted block and feeding the song (CyGateWait); front to
+;  back; the stars one batch, the traffic one list, the beacons a list a pulse step; the levels of detail
+;  and the lamp-lit ground one distance sooner; and low in the avenues the fog and the draw distance
+;  brought in - to 260 m on the descent (from 11 s), to 45 - 170 m down the avenue towards downtown
+;  (19 - 31 s), out again by 35 s (CyFarAt, CyReachAt).
+;
+;  THE CAMERA (CyCamera): a waypoint path (lpm_path: Catmull-Rom cubic
+;  Beziers) of eye, target, roll and field of view - down from the skyline
+;  into an avenue, along it, banking round the corner onto the cross avenue,
+;  an orbit round the landmark tower, up over the roofs, down between them
+;  into another avenue, and up to the skyline again - with a slight handheld
+;  drift on the target. THE CLEARANCE (CyClear): the eye's position at every
+;  picture of the scene is sampled when it starts and bucketed by block; a
+;  building any sample passes within #CY_CLEAR_H of (across) is kept at
+;  least #CY_CLEAR_V below that sample (whole floors), or not built, so the
+;  camera never enters or grazes a building. The least distance from any
+;  sample to any building made is measured.
+;
+;  30 FRAMES A SECOND (2 fields), locked: the show's pacing check counts
+;  every late picture.
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_path.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+; (Warden's March, wk_mix.n64, is the show's: sc_runtime.pmi includes it just before this file, sc_calm_music.n64's producer feeds it - the
+; pitch table, 128 KB, from this scene's memory: S16Setup)
+
+#CY_DIAG = 0
+#CY_DLOG = 0                            ; 1: a measuring build - this picture's draws by kind, 16 bytes a picture at #CY_DLOGA (the log's row)
+#CY_DLOGA = $80660000
+#CY_NOSONG = 0                          ; a measuring build (0 shipped): the song started but never fed - the city's graphics alone on the RSP
+#CY_COSTLOG = 0                         ; a measuring build (0 shipped): each second a line on the IS-Viewer of
+                                        ; where the city's pictures spent their time (CyCostLog)
+#CY_RSPBENCH = 0                        ; a measuring build (0 shipped; the console cart CityRsp.z64, run 43, 2026-11-16): the RSP timed
+                                        ; alone on one fixed picture of the flight (CyRb*), median of 7 - see THE RSP BENCH below
+#CY_RB_AT = 600                         ; (#CY_RSPBENCH) the field whose camera is frozen and measured
+CompilerIf #CY_RSPBENCH
+#CY_RB_REPS = 7
+#CY_RB_WARM = 8
+#CY_RB_JOBS = 5
+#CY_DPC_END = $A4100004
+#CY_DPC_CUR = $A4100008
+#CY_DPC_ST = $A410000C
+#CY_DPC_PIPE = $A4100018
+Global cy_rb_on.i, cy_rb_n.i, cy_rb_job.i, cy_rb_rep.i, cy_rb_done.i, cy_rb_cull.i, cy_rb_w1.i
+Global Dim cy_rb_t.i(64)                 ; job x 8 + rep: the RSP's ticks
+Global Dim cy_rb_r.i(64)                 ; ... the RDP's (to its end, from the same start)
+Global Dim cy_rb_s.i(8)
+CompilerEndIf
+#CY_SONGAT = 0                          ; a measuring build (the proof; 0 shipped): the camera this many fields behind the scene's time, so the song's dense passage meets a chosen picture
+#CY_TRAFFIC_REP = #SC_REPORT + $11F0       ; the traffic's four words (CyReport)
+#S16_FIELDS = 3780                      ; 63 s of flight (the camera table's last waypoint), in VI fields
+#CY_SEED = 1964
+#CY_NEAR = 3.0                          ; metres (the RSP's units are 1/16 m: x 16). THE CLEARANCE keeps every building
+                                        ; 5 m from the eye and the ground 9 m below it, so nothing is ever drawn nearer
+                                        ; (it was 0.5: the texture's W, which the RSP scales to the near plane, kept 6
+                                        ; times less of its 15 bits for the walls beside the camera, and Z of its range)
+#CY_FAR = 400.0
+#CY_FOG0 = 80.0                         ; the fog, linear in depth: from here ...
+#CY_FOG1 = 300.0                        ; ... to here (and what lies past it is not drawn)
+; THE LOW STRETCH'S NEARER FOG (2026-11-18, the pace's look step; deepened the same night so the RSP stays at or
+; under 90 % every second): two smooth plateaus of the fog's end (CyFarAt, CyReachAt) -
+;   the DESCENT into the first avenue: in from #CY_NA_T0 to #CY_NA_T1 s, 300 -> #CY_NA_FOG1 m;
+;   the AVENUE towards downtown (the console's 23-27 fps, fields 1198-1798): in from #CY_NF_T0 to #CY_NF_T1 s, on
+;   down to #CY_NF_FOG1 m;
+;   both out again together from #CY_NF_T2 to #CY_NF_T3 s (4 s: the reach that opens is made a second ahead).
+; The fog's start keeps its share of the end (80 / 300). Why: the view down an avenue is a long wedge of blocks to the
+; fog's end, and the blocks in it grow with the square of that end.
+#CY_NA_T0 = 11.0
+#CY_NA_T1 = 13.5
+#CY_NA_FOG1 = 260.0
+#CY_NF_T0 = 16.5
+#CY_NF_T1 = 19.0
+#CY_NF_T2 = 31.0
+#CY_NF_T3 = 35.0
+#CY_NF_FOG1 = 170.0
+#CY_LOD0 = 80.0                         ; a block's level of detail by its distance (m; 100 and 180 until 2026-11-18:
+#CY_LOD1 = 140.0                        ; each stepped down one distance sooner for the pace)
+#CY_LAMP0 = 35.0                        ; the lamps' light on the ground fades out from here ...
+#CY_LAMP1 = 60.0                        ; ... to here (inside LOD 0's range: LOD 1 has no lamp light; 50 - 85 until
+                                        ; 2026-11-18: the lit cells are a 25 - 36-quad grid, five lights a vertex, a draw each)
+#CY_CLEAR_H = 5.0                       ; THE CLEARANCE: across (m) ...
+#CY_CLEAR_V = 6.0                       ; ... and above (m)
+#CY_AHEAD = 1.0                         ; the residency's look ahead (s)
+#CY_GEN_MAX = 3                         ; blocks made a frame at most
+#CY_GEN_TICKS = 93750                   ; ... and none started after 2 ms of making (CPU count ticks, 46.875 MHz)
+#CY_WIN = 7                             ; the blocks considered: 15 x 15 round the camera's
+
+; MEMORY - all of it the scene in play's, none a program variable, none kept after S16Teardown: the 2.5 MB at
+; $80400000 (the large pictures' place: free at 320 x 240, the scarecrow's scratch too) holds the Z buffer,
+; the block cache, the slots' records, the residency's table, the far ground's mesh, the budget's log and
+; the lamps' fall-off table; the scene's 640 KB (#SC_SCENE_RAM) the mixer, the textures, the frames, the
+; shared meshes and the state; the scene asset bank (ScSceneAlloc, below the song at #WK_RAM) Warden's pitch
+; table and the camera's samples.
+#CY_Z = $A0400000                       ; 320 x 240 x 2
+#CY_CACHE = $80428000                   ; the slots: LOD 0, then 1, then 2
+#CY_S0 = 26 : #CY_S0B = $6000           ; LOD 0: 26 slots of 24 KB
+#CY_S1 = 44 : #CY_S1B = $3800           ; LOD 1: 44 of 14 KB
+#CY_S2 = 96 : #CY_S2B = $2400           ; LOD 2: 96 of 9 KB
+#CY_SLOTS = 166
+#CY_CACHE_END = $80640000
+#CY_MIX = $A0740000                     ; the mixer (LpmMixerRamBytes(20): 50,328 <= $C800), the reverb's 184 bytes,
+#CY_REV = #CY_MIX + $C800               ; the synthesiser (LpmMixerSynthBytes(20): 346,072 <= $61200 - $C900)
+#CY_SYN = #CY_MIX + $C900
+#CY_TEX = $A07A1200                     ; 4 facade atlases (32 x 64 RGBA16, 4 KB each), the ground (32 x 32, 2 KB)
+#CY_FRAMES = $A07A6000                  ; 2 x 48 frame blocks of 768
+#CY_NFR = 48
+#CY_OBJS = $A07B8000                    ; 2 x 224 object blocks of 96
+#CY_NOB = 224
+#CY_LISTS = $A0670000                   ; the draw lists (lpm_t3d's T3D_DRAW + #T3D_LIST_FLAG): 2 x 32 KB, a picture's
+#CY_LISTB = $8000                       ;   lists one after another (in the large pictures' place, as #CY_SLOT)
+#CY_STATIC = $807C3000                  ; the shared meshes (sky, beacon, the 16 near ground cells), 44 KB
+#CY_INDEX = $807CE000                   ; the cache's index: 3 x 64 x 64 halfwords (slot + 1)
+#CY_SLOT = $80640000                    ; a slot's record, 64 bytes (CyMake): above the cache, in the large pictures' place
+#CY_SLOTB = 64
+#CY_GFAR = $80645000                    ; the far ground: one mesh of a 4 x 4 block square, a batch a cell (CyGroundFar)
+#CY_GVIEW = $80649000                   ; its runs as views (CyGroundViews, lpm_mesh's LpmMeshView): 256 words (run i .. j at
+#CY_GVIEWS = $80649400                  ;   4 (16 i + j)), then the 136 views (~24 KB, to below #CY_LOG)
+#CY_LOG = $80650000                     ; the budget's log: 16 bytes a picture (CyLog), 2,048 at most
+#CY_LOGN = 2048
+#CY_HIST = $80658000                    ; ... and its three histograms (CPU, RSP, RDP: 256 halfwords each, a % a bin)
+#CY_FALL = $8065A000                    ; the lamps' fall-off for the baked light: 2,816 words (CyFallInit)
+#CY_BLD = $807D6000                     ; CyPlan's boxes, 40 bytes each (up to 64)
+#CY_TRACK = $807D7C00                   ; the camera's track (LPT1, from the waypoint table), its two paths
+#CY_PATH = $807D8000
+#CY_PATH2 = $807D8100
+#CY_CAM = $807D8200                     ; LpmPathAt's 8 floats
+#CY_VIS = $807D8300                     ; this frame's visible blocks: slot, frame block (8 bytes), 256 at most
+#CY_TAB = $80643000                     ; CyResident's table for the draw: 15 x 15 x 32 bytes (CyResident)
+#CY_TABB = 32
+#CY_CAMI = $807D8B00                    ; the camera in whole numbers, three of them (CyCam: the view as it is, the
+                                        ; view a little wider for the residency, the view 1 s ahead)
+#CY_DUMP = $A07D9400
+#CY_STARS = $807D6C00                   ; 220 stars: x y z brightness (float32), 16 bytes (the program's variables
+                                        ; are short of room below the stack: the scene's state lives here)
+#CY_SP = $807D9500                      ; this frame's stars on screen: step << 20 | x << 10 | y, 220 words
+#CY_WANT = $807D9900                    ; CyResident's wanted blocks (64 words) and their distances (64 float32)
+#CY_WD = $807D9A00                    ; T3D_DUMP's counts: 2 slots x before / after, 16 bytes each (RspqArg + 640)
+#CY_STATE = $807D9C00                   ; the scene's state (CyState, a few KB: SizeOf checked at set-up)
+; the scene's tables (the compiler's structures hold no arrays): Peek / Poke, float32 by LpmPathF / PutF
+#CY_A_FENCE = $807DC800           ; fence: 2 words (8 bytes)
+#CY_A_TEX = $807DC810             ; tex: 5 words (8 bytes)
+#CY_A_SRT = $807DC840             ; srt: 9 float32
+#CY_A_MESH_GROUND = $807DC870     ; mesh_ground: 16 words (8 bytes)
+#CY_A_TW = $807DC8F0              ; tw: 64 float32
+#CY_A_PX0 = $807DC9F0             ; px0: 6 words (8 bytes)
+#CY_A_PZ0 = $807DCA20             ; pz0: 6 words (8 bytes)
+#CY_A_PX1 = $807DCA50             ; px1: 6 words (8 bytes)
+#CY_A_PZ1 = $807DCA80             ; pz1: 6 words (8 bytes)
+#CY_A_GX = $807DCB80              ; gx: 8 words (8 bytes) - a ground cell's lines across, 1/8 m
+#CY_A_GS = $807DCBC0              ; gs: 8 words - their S
+#CY_A_GZ = $807DCC00              ; gz: 8 words - its lines along
+#CY_A_GT = $807DCC40              ; gt: 8 words - their T
+#CY_A_LAMP = $807DCC80            ; the four lamps round the block being made: x, z (1/8 m, the block's own), r g b (x 256), 32 bytes each
+#CY_A_GLOW = $807DCD00            ; an atlas's lit window texel (S, T: s10.5), 16 bytes an atlas - the lamps' glow
+#CY_A_SORT = $807DCD40            ; the visible blocks in drawing order: 256 words (atlas << 28 | distance << 8 | index)
+; THE REPLAY AND THE MATERIAL (2026-11-17, lpm_t3d's LpmT3dListAgain / LpmT3dMaterial):
+#CY_SOB = $A0668000                     ; each slot's object block (96 bytes, 166 slots): made once, by CyMake - a block never moves
+#CY_RPL = $807DE000                     ; THE REPLAY's record, a picture half each (1,280 bytes): +0 the blocks drawn (0: none
+                                        ;   to replay), +4 the lists, +8 the list area's next byte after them, +16 the lists (atlas,
+                                        ;   address: 8 bytes, 16 at most), +160 each block's slot << 16 | its generation (256 words)
+#CY_RPLB = 1280
+#CY_A_MAT = $807DEA00                   ; a material record (LpmT3dMaterial: 48 bytes) CyMaterial fills
+; THE PACE'S TABLES (2026-11-18; the CPU's only, in S16Draw - the library keeps no pointer to any of them):
+#CY_STARR = $807D4000                   ; the stars' fill records (LpmRdpFillRects: 5 .i, 40 bytes), up to #CY_STARRN, to
+#CY_STARRN = 204                        ;   $807D6000 (between the cache's index and CyPlan's boxes: nothing else there)
+#CY_A_BEA = $807DEA40                   ; the beacons in view: level << 16 | the visible block's index, 256 words
+#CY_A_SQ = $807DEE40                    ; the far ground's squares, nearest first: distance << 8 | square, 64 words
+#CY_A_NC = $807DEF40                    ; the lamp-lit ground cells, nearest first: distance << 8 | cell, 64 words
+#CY_RAM_END = $807E0000
+#CY_REP = $A07F1340                     ; the scene's own report words
+
+#CY_BOXES = 64
+#CY_NSTARS = 220
+
+; THE SCENE'S STATE: every number the city keeps between calls, in ONE structure in the scene's own
+; memory (#CY_STATE) - no program variables (ruling 2026-11-10: "once a scene is over it no longer
+; owns its memory, give the memory up to the next scene"; the scene's code is to move into an overlay of
+; the shared region as it is). Every procedure reaches it through *cs (Protected *cs.CyState = #CY_STATE).
+Structure CyState Align #PB_Structure_AlignC
+  ok.i
+  slot.i
+  frames.i
+  objs.i
+  tris.i
+  tmax.i
+  dump.i
+  ex.d
+  ey.d
+  ez.d
+  tx.d
+  ty.d
+  tz.d
+  roll.d
+  fov.d
+  fx.d
+  fy.d
+  fz.d
+  rx.d
+  ry.d
+  rz.d
+  ux.d
+  uy.d
+  uz.d
+  th.d
+  tv.d
+  ax.d
+  ay.d
+  az.d
+  afx.d
+  afy.d
+  afz.d
+  arx.d
+  arz.d
+  ptx.d
+  pty.d
+  ptz.d
+  have_prev.i
+  nboxes.i
+  top.i
+  ground.i
+  sky.i
+  lamp.i
+  beacons.i
+  samples.i
+  nsamples.i
+  grid.i
+  refs.i
+  gx0.i
+  gz0.i
+  gw.i
+  gh.i
+  clear_min.d
+  capped.i
+  removed.i
+  gen.i
+  gen_max.i
+  missing.i
+  fallback.i
+  mesh_bad.i
+  draw_bad.i
+  lanes_max.i
+  wm.i
+  sub.i
+  frame.i
+  cpu_max.i
+  rsp_max.i
+  rdp_max.i
+  cpu_sum.i
+  rsp_sum.i
+  rdp_sum.i
+  meas.i
+  build_max.i
+  setup_us.i
+  peak0.i
+  peak1.i
+  peak2.i
+  atlas.i
+  build_at.i
+  build_gen.i
+  build_res.i
+  fgen.i
+  res_us.i
+  miss_first.i
+  gen_sum.i
+  want_max.i
+  mesh_sky.i
+  mesh_beacon.i
+  clear_n.i
+  drawn.i
+  t.d
+  k_th.d
+  k_tv.d
+  k_sh.d
+  k_sv.d
+  nx.i
+  ny.i
+  nz.i
+  rgb.i
+  nwant.i
+  iwant.i
+  b0x.i
+  b0z.i
+  tabok.i
+  bake.i
+  ps.i
+  pt.i
+  logn.i
+  busy0.i
+  smp0.i
+  rsp0.i
+  rdp0.i
+  tick0.i
+  draws.i
+  draws_max.i
+  late.i
+  vi0.i
+  nvis.i
+  seam.i
+  idle.i
+  pic0.i                                  ; the next display picture CyLog reads (sc_pic_n's count)
+  song0.i                                 ; sc_song_made at the last CyLog
+  old_rsp.i                               ; the old reading's maxima (a CPU loop's samples x 1.5), for the report
+  old_rdp.i
+  song_pic.i                              ; the most song buffers made in one loop
+  mk.i                                    ; blocks made ahead in this loop's waits (CyWait, CyIdle): one at most
+  vlanes.i                                ; THE TRAFFIC: a mesh's lanes and triangles (CyVehMesh's count)
+  vtris.i
+  vbad.i                                  ;   vehicle meshes or files refused
+  vmeshes.i                               ;   vehicle meshes made
+  vproof.i                                ;   the proof's overlaps (CyVehProof: 0) ...
+  vproofn.i                               ;   ... over this many combinations
+  vover.i                                 ;   vehicles in view past the list's #CY_VMAX
+  vmax.i                                  ;   the most vehicles drawn in a picture, at LOD 0, buses
+  vnear.i
+  vbus.i
+  vtot.i                                  ;   vehicles drawn over the scene
+  vtop.i                                  ;   the vehicles' meshes' two areas in the scene asset bank (CyVehAlloc): above the
+  vend.i                                  ;   song, then one taken below it - each a cursor and its end; the area the
+  v2top.i                                 ;   last mesh was made in (1 / 2), so its unused room is given back
+  v2end.i
+  vreg.i
+  vpic.i                                  ;   vehicles drawn in this picture (the log's row, +11's high half)
+  vrsp.i                                  ;   the RSP's % of the last displayed picture (CyLog): the traffic's cap
+  far.d                                   ; THE REACH this picture (CyReachAt): the fog's end (m) - nothing past it is drawn ...
+  fog0.d                                  ;   ... the fog's start (m) ...
+  vreach.d                                ;   ... the traffic's reach (m: the same share of the fog as 220 m of 80 - 300) ...
+  far8.i                                  ;   ... the fog's end in 1/8 m (the visible set) ...
+  far8r.i                                 ;   ... the larger of now and 1 s ahead's (the residency) ...
+  reach2.i                                ;   ... and (that + 60 m)^2, 1/8 m: a block past it is not looked at
+  gate.i                                  ; ticks this picture waited at the RDP's gate (CyGateWait): not the build
+  nstar.i                                 ; this picture's star records at #CY_STARR (CyStarsMake)
+  nbea.i                                  ; this picture's beacons at #CY_A_BEA (CyBeaconsMake)
+  vn.i                                    ; this picture's vehicles to draw at #CY_A_VLIST (CyVehList)
+EndStructure
+; THE CAMERA IN WHOLE NUMBERS (CyCamInt makes three a picture): the eye in 1/8 m, the basis in Q14, the
+; tangents of the half angles (with a margin) and 1 / their cosines in Q14 - what the block loop tests
+; a sphere against without a floating-point operation (the compiled floats live in the frame).
+Structure CyCam Align #PB_Structure_AlignC
+  ex.l
+  ey.l
+  ez.l
+  fx.l
+  fy.l
+  fz.l
+  rx.l
+  ry.l
+  rz.l
+  ux.l
+  uy.l
+  uz.l
+  kth.l
+  ktv.l
+  ksh.l
+  ksv.l
+EndStructure
+Declare CyReport()
+
+; ----------------------------------------------------------------------
+;  NUMBERS
+; ----------------------------------------------------------------------
+; The city's hash (31 bits; products kept to 31 bits, so the
+; word size does not matter).
+Procedure.i CyHash(a.i, b.i)
+  Protected n.i = (a * 1103515245 + b * 92837111 + 671209) & $7FFFFFFF
+  n = ((n ! (n >> 13)) * 1274126177) & $7FFFFFFF
+  ProcedureReturn n ! (n >> 16)
+EndProcedure
+
+; Block (bx, bz)'s k-th number (31 bits), and the same as a fraction 0 <= f < 1.
+Procedure.i CyR(bx.i, bz.i, k.i)
+  ProcedureReturn CyHash(bx * 7919 + k * 131, bz * 104729 + #CY_SEED * 17 + k)
+EndProcedure
+
+Procedure.d CyF(bx.i, bz.i, k.i)
+  ProcedureReturn (CyR(bx, bz, k) & $FFFF) / 65536.0
+EndProcedure
+
+; x / 48 rounded down (the block of a coordinate in metres, negative too).
+Procedure.i CyBlockOf(x.d)
+  Protected b.i = LpmT3dTrunc(x / 48.0)
+  If b * 48.0 > x : b = b - 1 : EndIf
+  ProcedureReturn b
+EndProcedure
+
+; Street line i's half width (m): the street at x (or z) = 48 i. Every 4th an avenue.
+Procedure.i CyHw(i.i)
+  If (i & 3) = 0 : ProcedureReturn 12 : EndIf
+  ProcedureReturn 6
+EndProcedure
+
+; Its sidewalk (m): 4 on an avenue, 2 on a street - a third of the half width either way, so the ground's
+; texture (road 5.33 texels, sidewalk to 8) is ONE straight stretch from the street's centre to the lot
+; (CyGroundMesh: a far cell is then 1, 2 or 4 quads, with the same texels as the near one's 25 or 36).
+Procedure.i CySw(i.i)
+  If (i & 3) = 0 : ProcedureReturn 4 : EndIf
+  ProcedureReturn 2
+EndProcedure
+
+; DOWNTOWN: 1 at the landmark tower's block, falling away with distance (a rational bump, no exp).
+Procedure.d CyDowntown(bx.i, bz.i)
+  Protected dx.d = bx * 48.0 + 24.0 - 27.0, dz.d = bz * 48.0 + 24.0 - 27.0, q.d
+  q = 1.0 + (dx * dx + dz * dz) / 25600.0
+  ProcedureReturn 1.0 / (q * q)
+EndProcedure
+
+; An upper bound of block (bx, bz)'s tallest point (m), without planning it: the plan's height formula at
+; its largest, its tiers inside it, the tallest roof detail, the landmark's spire.
+Procedure.d CyBlockBound(bx.i, bz.i)
+  If bx = 0 And bz = 0 : ProcedureReturn 236.0 : EndIf
+  ProcedureReturn 40.0 + 112.0 * CyDowntown(bx, bz) + 26.0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA: the waypoint table (metres x 10, degrees x 10, seconds x 10)
+; ----------------------------------------------------------------------
+DataSection
+CyWaypoints:
+  ;      t     eye x   eye y   eye z    tgt x   tgt y   tgt z   roll   fov
+  Data.l 0,    -3000,  1150,   -3400,   200,    350,    200,    0,     580
+  Data.l 60,   -2450,  820,    -2950,   -1920,  220,    -1500,  -40,   600
+  Data.l 100,  -1920,  380,    -2500,   -1920,  130,    -1500,  0,     620
+  Data.l 135,  -1920,  115,    -1950,   -1920,  100,    -1150,  0,     640
+  Data.l 170,  -1920,  92,     -1180,   -1920,  92,     -380,   20,    640
+  Data.l 200,  -1920,  90,     -520,    -1860,  92,     100,    60,    640
+  Data.l 222,  -1885,  95,     -70,     -1480,  100,    60,     150,   640
+  Data.l 245,  -1580,  100,    0,       -980,   120,    0,      40,    640
+  Data.l 280,  -900,   140,    0,       -200,   280,    100,    0,     620
+  Data.l 312,  -320,   330,    -40,     270,    520,    270,    40,    600
+  Data.l 345,  -150,   520,    150,     270,    620,    270,    80,    600
+  Data.l 378,  110,    560,    690,     270,    680,    270,    100,   600
+  Data.l 410,  640,    600,    640,     270,    700,    270,    80,    600
+  Data.l 440,  1130,   900,    720,     1800,   560,    1120,   -60,   600
+  Data.l 468,  1720,   1000,   1220,    2500,   500,    1700,   -40,   620
+  Data.l 496,  2300,   480,    1860,    2900,   140,    1920,   0,     640
+  Data.l 524,  2900,   120,    1920,    3600,   100,    1920,   0,     640
+  Data.l 556,  3480,   100,    1920,    4200,   200,    1920,   -30,   640
+  Data.l 594,  4000,   520,    1800,    3000,   350,    1200,   -80,   600
+  Data.l 640,  4300,   1050,   2300,    1000,   350,    300,    0,     580
+EndDataSection
+#CY_WAYPOINTS = 20
+
+; The track (LPT1: 8 channels - eye, target, roll, fov) built from the table, and its two paths.
+Procedure.i CyTrack()
+  Protected k.i, c.i, a.i, f.f
+  PokeL(#CY_TRACK, $4C505431) : PokeL(#CY_TRACK + 4, 8) : PokeL(#CY_TRACK + 8, #CY_WAYPOINTS) : PokeL(#CY_TRACK + 12, 0)
+  For k = 0 To #CY_WAYPOINTS - 1
+    a = ?CyWaypoints + k * 36
+    f = PeekL(a) / 10.0 : PokeL(#CY_TRACK + 16 + k * 4, PeekL(@f))
+    For c = 0 To 7
+      f = PeekL(a + 4 + c * 4) / 10.0
+      PokeL(#CY_TRACK + 16 + #CY_WAYPOINTS * 4 + (k * 8 + c) * 4, PeekL(@f))
+    Next
+  Next
+  If LpmPathBytes(#CY_TRACK) > $100 : ProcedureReturn 0 : EndIf
+  If LpmPathPrepare(#CY_TRACK, #CY_PATH) = 0 : ProcedureReturn 0 : EndIf
+  ProcedureReturn LpmPathPrepare(#CY_TRACK, #CY_PATH2)
+EndProcedure
+
+; The eye at time t (s), from path p: into *cs\ax / *cs\ay / *cs\az; the rest stays at #CY_CAM.
+Procedure CyEye(p.i, t.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected q.q = t * 65536.0
+  LpmPathAt(p, q, #CY_CAM)
+  *cs\ax = LpmPathF(#CY_CAM) : *cs\ay = LpmPathF(#CY_CAM + 4) : *cs\az = LpmPathF(#CY_CAM + 8)
+EndProcedure
+
+; THE CAMERA AT TIME t: eye, target (+ a slight handheld drift: three slow sines, a few tenths of a degree),
+; roll and fov; its basis (forward f, right r, up u with the roll) and the tangents of its half angles.
+Procedure CyCamera(t.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected d.d, wx.d, wy.d, wz.d, cr.d, sr.d, n.d
+  CyEye(#CY_PATH, t)
+  *cs\ex = *cs\ax : *cs\ey = *cs\ay : *cs\ez = *cs\az
+  *cs\tx = LpmPathF(#CY_CAM + 12) : *cs\ty = LpmPathF(#CY_CAM + 16) : *cs\tz = LpmPathF(#CY_CAM + 20)
+  *cs\roll = LpmPathF(#CY_CAM + 24) : *cs\fov = LpmPathF(#CY_CAM + 28)
+  *cs\fx = *cs\tx - *cs\ex : *cs\fy = *cs\ty - *cs\ey : *cs\fz = *cs\tz - *cs\ez
+  d = LpmT3dSqrt(*cs\fx * *cs\fx + *cs\fy * *cs\fy + *cs\fz * *cs\fz)
+  If d < 0.001 : d = 0.001 : EndIf
+  d = d * 0.0045                                   ; the drift: 0.26 degrees at most, any distance
+  *cs\tx = *cs\tx + d * (LpmT3dSin(t * 0.71) + 0.5 * LpmT3dSin(t * 1.93 + 1.0))
+  *cs\ty = *cs\ty + d * (LpmT3dSin(t * 0.53 + 2.0) + 0.4 * LpmT3dSin(t * 1.37))
+  *cs\tz = *cs\tz + d * (LpmT3dSin(t * 0.83 + 4.0) + 0.5 * LpmT3dSin(t * 2.11 + 3.0))
+  *cs\fx = *cs\tx - *cs\ex : *cs\fy = *cs\ty - *cs\ey : *cs\fz = *cs\tz - *cs\ez
+  n = 1.0 / LpmT3dSqrt(*cs\fx * *cs\fx + *cs\fy * *cs\fy + *cs\fz * *cs\fz)
+  *cs\fx = *cs\fx * n : *cs\fy = *cs\fy * n : *cs\fz = *cs\fz * n
+  ; right = forward x world up, normalised; up = right x forward; then both turned by the roll
+  wx = -*cs\fz : wz = *cs\fx
+  n = LpmT3dSqrt(wx * wx + wz * wz)
+  If n < 0.0001 : wx = 1.0 : wz = 0.0 : n = 1.0 : EndIf
+  wx = wx / n : wz = wz / n
+  ; (forward x up = (-fz, 0, fx): looking along +z, the right is -x; up = right x forward)
+  wy = 0.0
+  *cs\ux = wy * *cs\fz - wz * *cs\fy : *cs\uy = wz * *cs\fx - wx * *cs\fz : *cs\uz = wx * *cs\fy - wy * *cs\fx
+  cr = LpmT3dCos(LpmT3dRad(*cs\roll)) : sr = LpmT3dSin(LpmT3dRad(*cs\roll))
+  *cs\rx = wx * cr + *cs\ux * sr : *cs\ry = wy * cr + *cs\uy * sr : *cs\rz = wz * cr + *cs\uz * sr
+  *cs\ux = *cs\ux * cr - wx * sr : *cs\uy = *cs\uy * cr - wy * sr : *cs\uz = *cs\uz * cr - wz * sr
+  *cs\tv = LpmT3dSin(LpmT3dRad(*cs\fov * 0.5)) / LpmT3dCos(LpmT3dRad(*cs\fov * 0.5))
+  *cs\th = *cs\tv * 320.0 / 240.0
+EndProcedure
+
+; 1 when a sphere (centre, radius) can be in view of the camera now (cy_e*, cy_f*, cy_r*, cy_u*), out to
+; the fog's end in depth; with a margin of m (radians-ish: the tangents widened) for the look ahead.
+; THE VIEW'S SIDE PLANES for a margin m (the tangents widened by m): their tangents and 1 / cos (the
+; sphere's radius measured along a plane's normal) - made once a camera, for CySees.
+Procedure CyViewPlanes(m.d)
+  Protected *cs.CyState = #CY_STATE
+  *cs\k_th = *cs\th + m : *cs\k_tv = *cs\tv + m
+  *cs\k_sh = LpmT3dSqrt(1.0 + *cs\k_th * *cs\k_th) : *cs\k_sv = LpmT3dSqrt(1.0 + *cs\k_tv * *cs\k_tv)
+EndProcedure
+
+; 1 when a sphere (centre, radius) can be in view of the camera (cy_e*, cy_f*, cy_r*, cy_u*; the side
+; planes CyViewPlanes made), out to the fog's end in depth.
+Procedure.i CySees(cx.d, cy.d, cz.d, rad.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected dx.d = cx - *cs\ex, dy.d = cy - *cs\ey, dz.d = cz - *cs\ez, z.d, x.d, y.d
+  z = dx * *cs\fx + dy * *cs\fy + dz * *cs\fz
+  If z < -rad Or z - rad > #CY_FOG1 : ProcedureReturn 0 : EndIf
+  x = dx * *cs\rx + dy * *cs\ry + dz * *cs\rz
+  y = dx * *cs\ux + dy * *cs\uy + dz * *cs\uz
+  If x < 0.0 : x = -x : EndIf
+  If y < 0.0 : y = -y : EndIf
+  If x - *cs\k_th * z > rad * *cs\k_sh : ProcedureReturn 0 : EndIf
+  If y - *cs\k_tv * z > rad * *cs\k_sv : ProcedureReturn 0 : EndIf
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CLEARANCE: the eye at every picture, bucketed by block
+; ----------------------------------------------------------------------
+; Samples (3 floats, the eye at picture k's time 2k / 60 s), the blocks' grid over the samples' extent
+; (+1 all round), each cell (start, count) into a list of sample numbers (halfwords): the samples that
+; lie within #CY_CLEAR_H of the block's 48 m square; then 1 once its parcels' limits are worked out, and
+; the 6 limits (m, float: 1000 none) - a block is planned again whenever the camera comes back to it,
+; and its samples are scanned once.
+#CY_CELLB = 36
+; ----------------------------------------------------------------------
+;  THE CAMERA IN WHOLE NUMBERS, and a sphere against it
+; ----------------------------------------------------------------------
+; (the fog's end in 1/8 m, and (the fog's end + 60 m)^2 past which a block is not looked at, are *cs\far8 / *cs\far8r /
+; *cs\reach2 since 2026-11-18: they follow the slow stretch's nearer fog - CyReachAt)
+#CY_LOD0Q = 409600                      ; #CY_LOD0 squared, 1/8 m
+#CY_LOD1Q = 1254400                     ; #CY_LOD1 squared
+#CY_LAMP1Q = 230400                     ; #CY_LAMP1 squared: a ground cell nearer is lit by its lamps
+
+; The camera (*cs's eye, basis and tangents, as CyCamera left them) as a CyCam at c, its side planes
+; widened by m (the tangents' margin).
+Procedure CyCamInt(at.i, m.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected *c.CyCam = at
+  Protected kh.d = *cs\th + m, kv.d = *cs\tv + m
+  *c\ex = LpmT3dTrunc(*cs\ex * 8.0) : *c\ey = LpmT3dTrunc(*cs\ey * 8.0) : *c\ez = LpmT3dTrunc(*cs\ez * 8.0)
+  *c\fx = LpmT3dTrunc(*cs\fx * 16384.0) : *c\fy = LpmT3dTrunc(*cs\fy * 16384.0) : *c\fz = LpmT3dTrunc(*cs\fz * 16384.0)
+  *c\rx = LpmT3dTrunc(*cs\rx * 16384.0) : *c\ry = LpmT3dTrunc(*cs\ry * 16384.0) : *c\rz = LpmT3dTrunc(*cs\rz * 16384.0)
+  *c\ux = LpmT3dTrunc(*cs\ux * 16384.0) : *c\uy = LpmT3dTrunc(*cs\uy * 16384.0) : *c\uz = LpmT3dTrunc(*cs\uz * 16384.0)
+  *c\kth = LpmT3dTrunc(kh * 16384.0) + 1 : *c\ktv = LpmT3dTrunc(kv * 16384.0) + 1
+  *c\ksh = LpmT3dTrunc(LpmT3dSqrt(1.0 + kh * kh) * 16384.0) + 1
+  *c\ksv = LpmT3dTrunc(LpmT3dSqrt(1.0 + kv * kv) * 16384.0) + 1
+EndProcedure
+
+; The camera 1 s ahead (*cs\ax .. az its eye, afx .. afz its look, arx / arz its right: level, no roll)
+; as a CyCam at c, the same way.
+Procedure CyCamAhead(at.i, m.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected *c.CyCam = at
+  Protected kh.d = *cs\th + m, kv.d = *cs\tv + m
+  *c\ex = LpmT3dTrunc(*cs\ax * 8.0) : *c\ey = LpmT3dTrunc(*cs\ay * 8.0) : *c\ez = LpmT3dTrunc(*cs\az * 8.0)
+  *c\fx = LpmT3dTrunc(*cs\afx * 16384.0) : *c\fy = LpmT3dTrunc(*cs\afy * 16384.0) : *c\fz = LpmT3dTrunc(*cs\afz * 16384.0)
+  *c\rx = LpmT3dTrunc(*cs\arx * 16384.0) : *c\ry = 0 : *c\rz = LpmT3dTrunc(*cs\arz * 16384.0)
+  ; up = right x forward (right is level)
+  *c\ux = LpmT3dTrunc((0.0 - *cs\arz * *cs\afy) * 16384.0)
+  *c\uy = LpmT3dTrunc((*cs\arz * *cs\afx - *cs\arx * *cs\afz) * 16384.0)
+  *c\uz = LpmT3dTrunc((*cs\arx * *cs\afy) * 16384.0)
+  *c\kth = LpmT3dTrunc(kh * 16384.0) + 1 : *c\ktv = LpmT3dTrunc(kv * 16384.0) + 1
+  *c\ksh = LpmT3dTrunc(LpmT3dSqrt(1.0 + kh * kh) * 16384.0) + 1
+  *c\ksv = LpmT3dTrunc(LpmT3dSqrt(1.0 + kv * kv) * 16384.0) + 1
+EndProcedure
+
+; A smooth plateau at time t (s): 0 outside t0 .. t3, 1 from t1 to t2, a smoothstep between (no step anyone can see).
+Procedure.d CyNearFog(t.d, t0.d, t1.d, t2.d, t3.d)
+  Protected f.d
+  If t <= t0 Or t >= t3 : ProcedureReturn 0.0 : EndIf
+  If t >= t1 And t <= t2 : ProcedureReturn 1.0 : EndIf
+  If t < t1
+    f = (t - t0) / (t1 - t0)
+  Else
+    f = (t3 - t) / (t3 - t2)
+  EndIf
+  ProcedureReturn f * f * (3.0 - 2.0 * f)
+EndProcedure
+
+; The fog's end (m) at time t: 300, less the descent's plateau (to #CY_NA_FOG1) and the avenue's (on to #CY_NF_FOG1).
+Procedure.d CyFarAt(t.d)
+  Protected a.d = CyNearFog(t, #CY_NA_T0, #CY_NA_T1, #CY_NF_T2, #CY_NF_T3)
+  Protected b.d = CyNearFog(t, #CY_NF_T0, #CY_NF_T1, #CY_NF_T2, #CY_NF_T3)
+  ProcedureReturn #CY_FOG1 - (#CY_FOG1 - #CY_NA_FOG1) * a - (#CY_NA_FOG1 - #CY_NF_FOG1) * b
+EndProcedure
+
+; THE REACH for the picture at time t (2026-11-18): the fog (start, end) from CyFarAt - the start its share of the end,
+; 80 / 300 - and every distance that follows the fog's end: the visible set's (*cs\far8), the residency's (*cs\far8r and
+; *cs\reach2: the LARGER of now and #CY_AHEAD on, so the blocks a widening fog uncovers are made a second before they
+; show), the traffic's (*cs\vreach: 0.64 of the way through the fog, as 220 m was of 80 - 300). What lies past the end
+; is not drawn, and the fog's colour is the sky's at the horizon: nothing appears or vanishes - it comes out of the fog
+; or goes into it.
+Procedure CyReachAt(t.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected fr.d = CyFarAt(t + #CY_AHEAD)
+  *cs\far = CyFarAt(t)
+  *cs\fog0 = *cs\far * (#CY_FOG0 / #CY_FOG1)
+  *cs\vreach = *cs\fog0 + (*cs\far - *cs\fog0) * 0.64
+  *cs\far8 = LpmT3dTrunc(*cs\far * 8.0)
+  If fr < *cs\far : fr = *cs\far : EndIf
+  *cs\far8r = LpmT3dTrunc(fr * 8.0)
+  *cs\reach2 = (*cs\far8r + 480) * (*cs\far8r + 480)
+EndProcedure
+
+; res = 1 when a sphere (its centre dx dy dz from the eye, its radius rad: 1/8 m) can be in the view of
+; camera c (a *CyCam), out to the fog's end in depth - CySees in whole numbers, written in place (no call
+; a block: the residency tests 225 of them a picture). z x y: the caller's scratch. Every product stays
+; inside 32 bits (3,600 x 16,384 x 3 < 2^31); the shifts round down, so rad carries 3 units of slack. far: the fog's
+; end, 1/8 m (*cs\far8 or *cs\far8r: CyReachAt).
+Macro CySeesM(res, c, dx, dy, dz, rad, z, x, y, far)
+  res = 0
+  z = (dx * c\fx + dy * c\fy + dz * c\fz) >> 14
+  If z + rad >= 0 And z - rad <= far
+    x = (dx * c\rx + dy * c\ry + dz * c\rz) >> 14
+    If x < 0 : x = 0 - x : EndIf
+    If (x << 14) - c\kth * z <= rad * c\ksh
+      y = (dx * c\ux + dy * c\uy + dz * c\uz) >> 14
+      If y < 0 : y = 0 - y : EndIf
+      If (y << 14) - c\ktv * z <= rad * c\ksv : res = 1 : EndIf
+    EndIf
+  EndIf
+EndMacro
+
+Procedure.i CyClearInit()
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, n.i = #S16_FIELDS / 2 + 1, x0.i = 1000000, x1.i = -1000000, z0.i = 1000000, z1.i = -1000000
+  Protected bx.i, bz.i, i.i, j.i, c.i, a.i, x.d, z.d, f.f, tot.i
+  *cs\nsamples = n
+  *cs\samples = ScSceneAlloc(n * 12)
+  If *cs\samples = 0 : ProcedureReturn 0 : EndIf
+  For k = 0 To n - 1
+    If (k & 127) = 127 : ScMusicFeed() : EndIf                  ; (the song is playing: a buffer is 32 ms)
+    CyEye(#CY_PATH2, k / 30.0)
+    f = *cs\ax : PokeL(*cs\samples + k * 12, PeekL(@f))
+    f = *cs\ay : PokeL(*cs\samples + k * 12 + 4, PeekL(@f))
+    f = *cs\az : PokeL(*cs\samples + k * 12 + 8, PeekL(@f))
+    bx = CyBlockOf(*cs\ax) : bz = CyBlockOf(*cs\az)
+    If bx < x0 : x0 = bx : EndIf
+    If bx > x1 : x1 = bx : EndIf
+    If bz < z0 : z0 = bz : EndIf
+    If bz > z1 : z1 = bz : EndIf
+  Next
+  *cs\gx0 = x0 - 1 : *cs\gz0 = z0 - 1 : *cs\gw = x1 - x0 + 3 : *cs\gh = z1 - z0 + 3
+  *cs\grid = ScSceneAlloc(*cs\gw * *cs\gh * #CY_CELLB)
+  If *cs\grid = 0 : ProcedureReturn 0 : EndIf
+  For i = 0 To *cs\gw * *cs\gh * #CY_CELLB / 4 - 1 : PokeL(*cs\grid + i * 4, 0) : Next
+  ; two passes: count each cell's samples, then the starts, then the list
+  For a = 0 To 1
+    If a = 1
+      c = 0
+      For i = 0 To *cs\gw * *cs\gh - 1 : PokeL(*cs\grid + i * #CY_CELLB, c) : c = c + PeekL(*cs\grid + i * #CY_CELLB + 4) : PokeL(*cs\grid + i * #CY_CELLB + 4, 0) : Next
+      tot = c
+      *cs\refs = ScSceneAlloc(tot * 2 + 8)
+      If *cs\refs = 0 : ProcedureReturn 0 : EndIf
+    EndIf
+    For k = 0 To n - 1
+      If (k & 127) = 127 : ScMusicFeed() : EndIf                ; (the song is playing - as the sampling above; 2026-11-13:
+      ;  these two passes fed nothing, and with CyClearCheck's first row after them the song ran dry once, by layout)
+      x = LpmPathF(*cs\samples + k * 12) : z = LpmPathF(*cs\samples + k * 12 + 8)
+      For i = CyBlockOf(x - #CY_CLEAR_H) To CyBlockOf(x + #CY_CLEAR_H)
+        For j = CyBlockOf(z - #CY_CLEAR_H) To CyBlockOf(z + #CY_CLEAR_H)
+          c = *cs\grid + ((j - *cs\gz0) * *cs\gw + (i - *cs\gx0)) * #CY_CELLB
+          If a = 1 : PokeW(*cs\refs + (PeekL(c) + PeekL(c + 4)) * 2, k) : EndIf
+          PokeL(c + 4, PeekL(c + 4) + 1)
+        Next
+      Next
+    Next
+  Next
+  *cs\clear_min = 1000000.0
+  ProcedureReturn 1
+EndProcedure
+
+; The distance (m) from a point to a box (metres, world).
+Procedure.d CyBoxDist(px.d, py.d, pz.d, x0.d, y0.d, z0.d, x1.d, y1.d, z1.d)
+  Protected dx.d, dy.d, dz.d
+  If px < x0 : dx = x0 - px : ElseIf px > x1 : dx = px - x1 : EndIf
+  If py < y0 : dy = y0 - py : ElseIf py > y1 : dy = py - y1 : EndIf
+  If pz < z0 : dz = z0 - pz : ElseIf pz > z1 : dz = pz - z1 : EndIf
+  ProcedureReturn LpmT3dSqrt(dx * dx + dy * dy + dz * dz)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PLAN OF A BLOCK (its boxes, in 1/8 m, the block's own: x and z 0 .. 384 from its corner at
+;  (48 bx, 48 bz) m)
+; ----------------------------------------------------------------------
+; a box: +0 x0 +4 z0 +8 x1 +12 z1 +16 y0 +20 y1 (1/8 m), +24 kind (0 the building's base, walls in
+; bands at LOD 0; 1 a tier; 2 a roof detail, plain; 3 a mast), +28 its colour ($RRGGBB), +32 the
+; facade's S offset (s10.5) | mirror << 16, +36 its T offset (s10.5) | its building << 16
+Procedure CyBox(x0.i, z0.i, x1.i, z1.i, y0.i, y1.i, kind.i, rgb.i, s.i, t.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected a.i
+  If *cs\nboxes >= #CY_BOXES : ProcedureReturn : EndIf
+  a = #CY_BLD + *cs\nboxes * 40
+  PokeL(a, x0) : PokeL(a + 4, z0) : PokeL(a + 8, x1) : PokeL(a + 12, z1) : PokeL(a + 16, y0) : PokeL(a + 20, y1)
+  PokeL(a + 24, kind) : PokeL(a + 28, rgb) : PokeL(a + 32, s) : PokeL(a + 36, t)
+  *cs\nboxes = *cs\nboxes + 1
+EndProcedure
+
+; One building on the parcel (x0, z0) - (x1, z1) (1/8 m), its height hm (m), its numbers r and r2.
+; THE CLEARANCE: before it is made, every camera sample within #CY_CLEAR_H across of its footprint
+; lowers it to whole floors #CY_CLEAR_V below that sample; under 8 m it is not built.
+Procedure CyBuilding(bx.i, bz.i, x0.i, z0.i, x1.i, z1.i, hm.d, r.i, r2.i, b.i, style.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected h.i, top.i, b1.i, b2.i, i1.i, i2.i, k.i, n.i, w.i, d.i, rgb.i, s.i, t.i, g.i, capped.i
+  Protected wx0.d, wz0.d, wx1.d, wz1.d, px.d, py.d, pz.d, lim.d, c.i, j.i, dx.d, dz.d, cx.i, cz.i, m.i
+  w = x1 - x0 : d = z1 - z0
+  If w < 48 Or d < 48 : ProcedureReturn : EndIf
+  h = LpmT3dTrunc(hm / 4.0) * 32 : If h < 64 : h = 64 : EndIf
+  ; the clearance
+  wx0 = bx * 48.0 + x0 / 8.0 : wx1 = bx * 48.0 + x1 / 8.0 : wz0 = bz * 48.0 + z0 / 8.0 : wz1 = bz * 48.0 + z1 / 8.0
+  If *cs\grid And bx >= *cs\gx0 And bx < *cs\gx0 + *cs\gw And bz >= *cs\gz0 And bz < *cs\gz0 + *cs\gh
+    c = *cs\grid + ((bz - *cs\gz0) * *cs\gw + (bx - *cs\gx0)) * #CY_CELLB
+    lim = 1000.0
+    If PeekL(c + 8) & (1 << b) : lim = LpmPathF(c + 12 + b * 4) : j = PeekL(c + 4) : EndIf
+    While j < PeekL(c + 4)
+      k = PeekW(*cs\refs + (PeekL(c) + j) * 2) & $FFFF
+      px = LpmPathF(*cs\samples + k * 12) : py = LpmPathF(*cs\samples + k * 12 + 4) : pz = LpmPathF(*cs\samples + k * 12 + 8)
+      dx = 0.0 : dz = 0.0
+      If px < wx0 : dx = wx0 - px : ElseIf px > wx1 : dx = px - wx1 : EndIf
+      If pz < wz0 : dz = wz0 - pz : ElseIf pz > wz1 : dz = pz - wz1 : EndIf
+      If dx * dx + dz * dz < #CY_CLEAR_H * #CY_CLEAR_H
+        If py - #CY_CLEAR_V < lim : lim = py - #CY_CLEAR_V : EndIf
+      EndIf
+      j = j + 1
+      If j = PeekL(c + 4) : LpmPathPutF(c + 12 + b * 4, lim) : PokeL(c + 8, PeekL(c + 8) | (1 << b)) : EndIf
+    Wend
+    If lim < 300.0
+      ; the whole building, details and masts too, must stay under lim: whole floors
+      If lim < 8.0 : *cs\removed = *cs\removed + 1 : ProcedureReturn : EndIf
+      If h > LpmT3dTrunc(lim / 4.0) * 32 Or h + 240 > LpmT3dTrunc(lim * 8.0)
+        If h > LpmT3dTrunc(lim / 4.0) * 32 : h = LpmT3dTrunc(lim / 4.0) * 32 : EndIf
+        capped = 1 : *cs\capped = *cs\capped + 1
+      EndIf
+    EndIf
+  EndIf
+  ; the building's own look: a tint (warm or cool, light or dark), the atlas offset, a mirror
+  g = 200 + (r2 & 31) + 24
+  k = ((r2 >> 5) & 15) - 7
+  rgb = ((g + k) << 16) | (g << 8) | (g - k)
+  s = (((r2 >> 9) & 3) * 256) | (((r2 >> 11) & 1) << 16)
+  t = (((r2 >> 12) & 7) * 256) | (b << 16)
+  ; the tiers: a tower past 44 m on a broad base steps back once, past 88 m twice
+  b1 = h : b2 = h
+  If h > 352 And w > 160 And d > 160
+    b1 = LpmT3dTrunc(h * (0.55 + 0.2 * ((r >> 4) & 15) / 15.0) / 32.0) * 32
+    i1 = 16 + ((r >> 8) & 3) * 8
+    If h > 704 And w - 2 * i1 > 160 And d - 2 * i1 > 160
+      b2 = LpmT3dTrunc(h * (0.8 + 0.1 * ((r >> 10) & 7) / 7.0) / 32.0) * 32
+      i2 = i1 + 16 + ((r >> 13) & 3) * 8
+    EndIf
+  EndIf
+  CyBox(x0, z0, x1, z1, 0, b1, 0, rgb, s, t)
+  top = b1 : cx = (x0 + x1) / 2 : cz = (z0 + z1) / 2
+  If b1 < h
+    If b2 < h
+      CyBox(x0 + i1, z0 + i1, x1 - i1, z1 - i1, b1, b2, 1, rgb, s, t)
+      CyBox(x0 + i2, z0 + i2, x1 - i2, z1 - i2, b2, h, 1, rgb, s, t)
+      x0 = x0 + i2 : z0 = z0 + i2 : x1 = x1 - i2 : z1 = z1 - i2
+    Else
+      CyBox(x0 + i1, z0 + i1, x1 - i1, z1 - i1, b1, h, 1, rgb, s, t)
+      x0 = x0 + i1 : z0 = z0 + i1 : x1 = x1 - i1 : z1 = z1 - i1
+    EndIf
+  EndIf
+  top = h
+  If capped : ProcedureReturn : EndIf                      ; (a lowered building keeps a plain roof)
+  ; THE ROOF: plant rooms (1-2 boxes, 2.5-4.5 m, 1.5-2.5 m tall), a water tank on a low brick or stone
+  ; building, a mast on a tower past 100 m (its beacon blinks: CyDraw)
+  w = x1 - x0 : d = z1 - z0
+  If w > 80 And d > 80
+    n = 1 + ((r >> 16) & 1)
+    For k = 0 To n - 1
+      m = CyHash(r, k + 7)
+      i1 = 10 + (m & 7)                                     ; half sizes, 1/8 m (2.5 - 4.25 m across)
+      i2 = 8 + ((m >> 4) & 7)
+      If w - 16 - 2 * i1 > 0 And d - 16 - 2 * i2 > 0
+        cx = x0 + 8 + i1 + (((m >> 8) & 1023) % (w - 16 - 2 * i1 + 1))
+        cz = z0 + 8 + i2 + (((m >> 18) & 1023) % (d - 16 - 2 * i2 + 1))
+        CyBox(cx - i1, cz - i2, cx + i1, cz + i2, top, top + 12 + ((m >> 28) & 7), 2, $8A8C92, 0, 0)
+      EndIf
+    Next
+    If (style = 1 Or style = 3) And h < 400 And (r & $40000)
+      cx = x0 + w / 4 : cz = z0 + d / 4
+      CyBox(cx - 12, cz - 12, cx + 12, cz + 12, top + 12, top + 44, 2, $6E5848, 0, 0)
+    EndIf
+  EndIf
+  If h > 800
+    cx = (x0 + x1) / 2 : cz = (z0 + z1) / 2
+    k = 96 + ((r >> 20) & 7) * 16
+    If bx = 0 And bz = 0 : k = 240 : EndIf
+    CyBox(cx - 3, cz - 3, cx + 3, cz + 3, top, top + k, 3, $9A9AA2, 0, 0)
+  EndIf
+EndProcedure
+
+; The block's plan: its boxes at #CY_BLD (*cs\nboxes), *cs\top its tallest point (1/8 m), *cs\atlas its
+; facade atlas (0 glass, 1 brick, 2 office, 3 stone).
+Procedure CyPlan(bx.i, bz.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected lx0.i, lx1.i, lz0.i, lz1.i, r.i, p.i, f.d, base.d, sx.i, sz.i, k.i, n.i, style.i
+  Protected x0.i, z0.i, x1.i, z1.i, g.i, r2.i, hm.d, q.d
+  *cs\nboxes = 0
+  lx0 = CyHw(bx) * 8 : lx1 = 384 - CyHw(bx + 1) * 8
+  lz0 = CyHw(bz) * 8 : lz1 = 384 - CyHw(bz + 1) * 8
+  r = CyR(bx, bz, 0)
+  f = CyDowntown(bx, bz)
+  style = (CyR(bx, bz, 1) >> 7) & 3
+  If f > 0.4 And (r & $200) : style = (r >> 10) & 2 : EndIf  ; downtown: mostly glass and office
+  *cs\atlas = style
+  p = r & 7
+  If bx = 0 And bz = 0 : p = 8 : EndIf                       ; the landmark's plaza
+  sx = lx0 + LpmT3dTrunc((lx1 - lx0) * (0.4 + 0.2 * CyF(bx, bz, 2)))
+  sz = lz0 + LpmT3dTrunc((lz1 - lz0) * (0.4 + 0.2 * CyF(bx, bz, 3)))
+  Select p
+    Case 0
+      PokeI(#CY_A_PX0 + (0) * 8, lx0) : PokeI(#CY_A_PZ0 + (0) * 8, lz0) : PokeI(#CY_A_PX1 + (0) * 8, lx1) : PokeI(#CY_A_PZ1 + (0) * 8, lz1) : n = 1
+    Case 1, 2
+      If r & 8
+        PokeI(#CY_A_PX0 + (0) * 8, lx0) : PokeI(#CY_A_PZ0 + (0) * 8, lz0) : PokeI(#CY_A_PX1 + (0) * 8, sx) : PokeI(#CY_A_PZ1 + (0) * 8, lz1)
+        PokeI(#CY_A_PX0 + (1) * 8, sx) : PokeI(#CY_A_PZ0 + (1) * 8, lz0) : PokeI(#CY_A_PX1 + (1) * 8, lx1) : PokeI(#CY_A_PZ1 + (1) * 8, lz1)
+      Else
+        PokeI(#CY_A_PX0 + (0) * 8, lx0) : PokeI(#CY_A_PZ0 + (0) * 8, lz0) : PokeI(#CY_A_PX1 + (0) * 8, lx1) : PokeI(#CY_A_PZ1 + (0) * 8, sz)
+        PokeI(#CY_A_PX0 + (1) * 8, lx0) : PokeI(#CY_A_PZ0 + (1) * 8, sz) : PokeI(#CY_A_PX1 + (1) * 8, lx1) : PokeI(#CY_A_PZ1 + (1) * 8, lz1)
+      EndIf
+      n = 2
+    Case 3, 4
+      PokeI(#CY_A_PX0 + (0) * 8, lx0) : PokeI(#CY_A_PZ0 + (0) * 8, lz0) : PokeI(#CY_A_PX1 + (0) * 8, sx) : PokeI(#CY_A_PZ1 + (0) * 8, sz)
+      PokeI(#CY_A_PX0 + (1) * 8, sx) : PokeI(#CY_A_PZ0 + (1) * 8, lz0) : PokeI(#CY_A_PX1 + (1) * 8, lx1) : PokeI(#CY_A_PZ1 + (1) * 8, sz)
+      PokeI(#CY_A_PX0 + (2) * 8, lx0) : PokeI(#CY_A_PZ0 + (2) * 8, sz) : PokeI(#CY_A_PX1 + (2) * 8, sx) : PokeI(#CY_A_PZ1 + (2) * 8, lz1)
+      PokeI(#CY_A_PX0 + (3) * 8, sx) : PokeI(#CY_A_PZ0 + (3) * 8, sz) : PokeI(#CY_A_PX1 + (3) * 8, lx1) : PokeI(#CY_A_PZ1 + (3) * 8, lz1)
+      n = 4
+    Case 5
+      PokeI(#CY_A_PX0 + (0) * 8, lx0) : PokeI(#CY_A_PZ0 + (0) * 8, lz0) : PokeI(#CY_A_PX1 + (0) * 8, sx) : PokeI(#CY_A_PZ1 + (0) * 8, lz1)
+      PokeI(#CY_A_PX0 + (1) * 8, sx) : PokeI(#CY_A_PZ0 + (1) * 8, lz0) : PokeI(#CY_A_PX1 + (1) * 8, lx1) : PokeI(#CY_A_PZ1 + (1) * 8, sz)
+      PokeI(#CY_A_PX0 + (2) * 8, sx) : PokeI(#CY_A_PZ0 + (2) * 8, sz) : PokeI(#CY_A_PX1 + (2) * 8, lx1) : PokeI(#CY_A_PZ1 + (2) * 8, lz1)
+      n = 3
+    Case 6                                                    ; three in a row (lower, older)
+      k = (lz1 - lz0) / 3
+      For n = 0 To 2
+        PokeI(#CY_A_PX0 + (n) * 8, lx0) : PokeI(#CY_A_PX1 + (n) * 8, lx1) : PokeI(#CY_A_PZ0 + (n) * 8, lz0 + n * k) : PokeI(#CY_A_PZ1 + (n) * 8, lz0 + (n + 1) * k)
+      Next
+      PokeI(#CY_A_PZ1 + (2) * 8, lz1) : n = 3
+    Case 7                                                    ; a tower on a plaza
+      k = (lx1 - lx0) / 5 : g = (lz1 - lz0) / 5
+      PokeI(#CY_A_PX0 + (0) * 8, lx0 + k) : PokeI(#CY_A_PZ0 + (0) * 8, lz0 + g) : PokeI(#CY_A_PX1 + (0) * 8, lx1 - k) : PokeI(#CY_A_PZ1 + (0) * 8, lz1 - g) : n = 1
+    Default                                                   ; the landmark: 18 m square, centred
+      PokeI(#CY_A_PX0 + (0) * 8, 144 - 72 + 24) : PokeI(#CY_A_PZ0 + (0) * 8, 144 - 72 + 24) : PokeI(#CY_A_PX1 + (0) * 8, 144 + 72 + 24) : PokeI(#CY_A_PZ1 + (0) * 8, 144 + 72 + 24) : n = 1
+  EndSelect
+  For k = 0 To n - 1
+    r2 = CyR(bx, bz, 10 + k)
+    ; alleys: an inner edge in by 1-2.5 m, a street edge by 0-1 m
+    g = 8 + (r2 & 15) : x0 = PeekI(#CY_A_PX0 + (k) * 8) : z0 = PeekI(#CY_A_PZ0 + (k) * 8) : x1 = PeekI(#CY_A_PX1 + (k) * 8) : z1 = PeekI(#CY_A_PZ1 + (k) * 8)
+    If x0 = lx0 : x0 = x0 + ((r2 >> 4) & 7) : Else : x0 = x0 + g / 2 + 4 : EndIf
+    If x1 = lx1 : x1 = x1 - ((r2 >> 7) & 7) : Else : x1 = x1 - g / 2 - 4 : EndIf
+    If z0 = lz0 : z0 = z0 + ((r2 >> 10) & 7) : Else : z0 = z0 + g / 2 + 4 : EndIf
+    If z1 = lz1 : z1 = z1 - ((r2 >> 13) & 7) : Else : z1 = z1 - g / 2 - 4 : EndIf
+    q = ((r2 >> 16) & 255) / 255.0
+    base = 12.0 + 20.0 * ((r2 >> 24) & 127) / 127.0 + 112.0 * f * q * q
+    If p = 6 : base = base * 0.6 : EndIf
+    If p = 7 : base = base * 1.25 : EndIf
+    If p = 8 : base = 186.0 : EndIf
+    CyBuilding(bx, bz, x0, z0, x1, z1, base, CyHash(r2, 3), CyHash(r2, 5), k, style)
+  Next
+  *cs\top = 0
+  For k = 0 To *cs\nboxes - 1
+    If PeekL(#CY_BLD + k * 40 + 20) > *cs\top : *cs\top = PeekL(#CY_BLD + k * 40 + 20) : EndIf
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE MESHES
+; ----------------------------------------------------------------------
+
+; ----------------------------------------------------------------------
+;  THE LIGHT, BAKED (2026-11-12). Nothing in the city's light moves: the moon is a direction, the lamps
+;  stand at the intersections. So a building's light is worked out ONCE, when its block is made, into its
+;  vertices' colours - colour = emissive + tint x (ambient + moon x n.l + the four lamps round the block,
+;  each colour x n.l / (1 + (d / 9 m)^2)), the lit model the RSP ran before, a vertex at a time - and the
+;  block is drawn unlit: no light on the RSP for any building vertex, one frame block for every building,
+;  and the lamps' glow on the ground floors reaches as far as the buildings are drawn (it was faded out
+;  50 - 85 m from the camera, to hide the per-block lights being switched).
+; ----------------------------------------------------------------------
+DataSection
+CyBase:
+  ; ambient (0.11 0.10 0.15) + the moon (0.17 0.19 0.27, from (-0.42, 0.74, -0.52)) x n.l, x 256, for a face
+  ; turned to -z, +z, -x, +x and up
+  Data.l 51, 51, 74,  28, 26, 38,  46, 46, 67,  28, 26, 38,  60, 62, 90
+EndDataSection
+
+; The colour ($RRGGBB) of a building's vertex at (x, y, z) (1/8 m, the block's own) on a face turned d
+; (0 -z, 1 +z, 2 -x, 3 +x, 4 up), its tint *cs\rgb: see THE LIGHT, BAKED. The lamps (#CY_A_LAMP, CyLamps)
+; reach a wall below 40 m (past it their light is under 1/100) and no roof (every roof is above them).
+; IN WHOLE NUMBERS: a lamp's share n.l / (1 + (d / 9 m)^2) = n / (|d| (1 + d^2 / 5184)) (n the distance
+; along the face's normal, d^2 in 1/8 m squared) is n x #CY_FALL's entry for d^2 (CyFallInit: x 2^20, an
+; entry every 32 of d^2 - within 2% past 2 m; nearer, the entry is worked out for that d^2 itself), so a
+; vertex costs a few multiplies and no floating-point operation (a block's 300 vertices are made while the
+; scene plays).
+Procedure.i CyShade(x.i, y.i, z.i, d.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, a.i, c.i = *cs\rgb, r.i, g.i, b.i, lr.i, lg.i, lb.i, f.i
+  Protected dx.l, dy.l, dz.l, n.l, d2.l
+  a = ?CyBase + d * 12
+  lr = PeekL(a) << 8 : lg = PeekL(a + 4) << 8 : lb = PeekL(a + 8) << 8          ; x 65536
+  If d < 4 And y <= 320
+    For k = 0 To 3
+      a = #CY_A_LAMP + k * 32
+      dx = PeekL(a) - x : dz = PeekL(a + 4) - z : dy = 54 - y
+      Select d
+        Case 0 : n = 0 - dz
+        Case 1 : n = dz
+        Case 2 : n = 0 - dx
+        Default : n = dx
+      EndSelect
+      If n > 0
+        d2 = dx * dx + dy * dy + dz * dz
+        If d2 < 90000                                  ; (37.5 m: past it under 1/100)
+          If d2 < 2048
+            f = LpmT3dTrunc(1048576.0 / (LpmT3dSqrt(d2) * (1.0 + d2 / 5184.0)))
+          Else
+            f = PeekL(#CY_FALL + (d2 >> 5) * 4)
+          EndIf
+          f = (n * f) >> 12                              ; the share x 256
+          lr = lr + PeekL(a + 8) * f : lg = lg + PeekL(a + 12) * f : lb = lb + PeekL(a + 16) * f
+        EndIf
+      EndIf
+    Next
+  EndIf
+  r = 40 + ((((c >> 16) & 255) * lr) >> 16)
+  g = 34 + ((((c >> 8) & 255) * lg) >> 16)
+  b = 46 + (((c & 255) * lb) >> 16)
+  If r > 255 : r = 255 : EndIf
+  If g > 255 : g = 255 : EndIf
+  If b > 255 : b = 255 : EndIf
+  ProcedureReturn (r << 16) | (g << 8) | b
+EndProcedure
+
+; #CY_FALL: 2^20 / (|d| (1 + d^2 / 5184)) for d^2 = 32 k + 16, k = 0 .. 2,815 (CyShade), once at set-up.
+Procedure CyFallInit()
+  Protected k.i, d2.d
+  For k = 0 To 2815
+    d2 = k * 32 + 16
+    PokeL(#CY_FALL + k * 4, LpmT3dTrunc(1048576.0 / (LpmT3dSqrt(d2) * (1.0 + d2 / 5184.0))))
+  Next
+EndProcedure
+
+; The four lamps round block (bx, bz) for CyShade: lamp (i, j) stands by intersection (bx + i, bz + j), its
+; head (CyLights' place: 1.1 m in from the post, 6.8 m up) in the block's own 1/8 m, its colour x 256
+; (sodium; now and then a white LED - the same hash as the ground's lights).
+Procedure CyLamps(bx.i, bz.i)
+  Protected i.i, j.i, a.i, h.i
+  For j = 0 To 1
+    For i = 0 To 1
+      a = #CY_A_LAMP + (j * 2 + i) * 32
+      PokeL(a, i * 384 + CyHw(bx + i) * 8 - 17) : PokeL(a + 4, j * 384 + CyHw(bz + j) * 8 - 17)
+      h = CyR(bx + i, bz + j, 40)
+      If (h & 7) = 0
+        PokeL(a + 8, 243) : PokeL(a + 12, 256) : PokeL(a + 16, 294)
+      Else
+        PokeL(a + 8, 333) : PokeL(a + 12, 205) : PokeL(a + 16, 92)
+      EndIf
+    Next
+  Next
+EndProcedure
+
+; A vertex with the mesh's current normal and colour (*cs\nx ny nz, *cs\rgb).
+Procedure.i CyV(x.i, y.i, z.i, s.i, t.i)
+  Protected *cs.CyState = #CY_STATE
+  ProcedureReturn LpmMeshVertex(x, y, z, *cs\nx, *cs\ny, *cs\nz, *cs\rgb, s, t)
+EndProcedure
+
+; A vertex on a face turned d (CyShade's): its colour the baked light while a block is made (*cs\bake),
+; else the mesh's current colour.
+Procedure.i CyVS(x.i, y.i, z.i, s.i, t.i, d.i)
+  Protected *cs.CyState = #CY_STATE
+  If *cs\bake : ProcedureReturn LpmMeshVertex(x, y, z, *cs\nx, *cs\ny, *cs\nz, CyShade(x, y, z, d), s, t) : EndIf
+  ProcedureReturn LpmMeshVertex(x, y, z, *cs\nx, *cs\ny, *cs\nz, *cs\rgb, s, t)
+EndProcedure
+
+; A quad from four vertices made just before (v .. v + 3).
+Procedure CyQ(v.i)
+  If v >= 0 : LpmMeshQuad(v, v + 1, v + 2, v + 3) : EndIf
+EndProcedure
+
+; The four walls of a box from y0 to y1 (1/8 m): facade-mapped (2 texels a metre, s10.5: 8 an eighth;
+; T falls as y rises, the floors on whole 8-texel rows from the ground: T = K - 8 y, K the whole atlas
+; heights (2,048: the atlas repeats, so any K is the same picture) that keep T nearest 0 over the wall -
+; small numbers for the RDP's perspective divide) - or, plain, every vertex on one texel (*cs\ps, *cs\pt:
+; (0, 0) the atlas's wall colour, or a lit window for a lamp's glow).
+Procedure CyWalls(x0.i, z0.i, x1.i, z1.i, y0.i, y1.i, plain.i, so.i, mir.i, tt.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected ta.i, tb.i, sg.i = 8, v.i, sa.i, sb.i, sc.i
+  If mir : sg = -8 : EndIf
+  ta = (((4 * (y0 + y1) + 1024) >> 11) << 11) + tt
+  tb = ta - 8 * y1 : ta = ta - 8 * y0
+  sa = so + sg * (x1 - x0) : sb = so : sc = so + sg * (z1 - z0)
+  If plain : ta = *cs\pt : tb = ta : sa = *cs\ps : sb = sa : sc = sa : EndIf
+  *cs\nx = 0 : *cs\ny = 0 : *cs\nz = -32767                     ; -z: seen from -z, x falls to the right
+  v = CyVS(x0, y0, z0, sa, ta, 0) : CyVS(x0, y1, z0, sa, tb, 0)
+  CyVS(x1, y1, z0, sb, tb, 0) : CyVS(x1, y0, z0, sb, ta, 0) : CyQ(v)
+  *cs\nz = 32767                                              ; +z
+  v = CyVS(x1, y0, z1, sa, ta, 1) : CyVS(x1, y1, z1, sa, tb, 1)
+  CyVS(x0, y1, z1, sb, tb, 1) : CyVS(x0, y0, z1, sb, ta, 1) : CyQ(v)
+  *cs\nz = 0 : *cs\nx = -32767                                 ; -x
+  v = CyVS(x0, y0, z1, sc, ta, 2) : CyVS(x0, y1, z1, sc, tb, 2)
+  CyVS(x0, y1, z0, sb, tb, 2) : CyVS(x0, y0, z0, sb, ta, 2) : CyQ(v)
+  *cs\nx = 32767                                              ; +x
+  v = CyVS(x1, y0, z0, sc, ta, 3) : CyVS(x1, y1, z0, sc, tb, 3)
+  CyVS(x1, y1, z1, sb, tb, 3) : CyVS(x1, y0, z1, sb, ta, 3) : CyQ(v)
+EndProcedure
+
+; THE FOUR WALLS WITH THE GROUND FLOOR'S BAND (2026-11-17): as CyWalls
+; (facade-mapped) from y0 to y1, each face a strip of THREE rows - y0, ym, y1 - so the row at ym (the band's top, for
+; the lamps' baked light) is ONE set of vertices for both quads. It was two CyWalls, y0 .. ym and ym .. y1, each with
+; its own row at ym: identical vertices made twice whenever the two bands' T offsets agreed (104 of them on CityRsp's
+; frozen picture - the census), and two rows that differed only by the offset (a whole 2,048: the same texel) when not.
+; tiny3d's converter keeps one number for identical vertices (tools/gltf_importer/src/converter/
+; meshConverter.cpp:18-27, getVertexIndex); here the generator shares the row itself, so the batches stay as tight.
+; ONE T offset for the whole wall (K for y0 .. y1, as a wall drawn as one band): the same texture (the atlas repeats
+; every 2,048), 8 vertices fewer a box. Faces as CyWalls: -z, +z, -x, +x; counter-clockwise from the front.
+Procedure CyWallsBand(x0.i, z0.i, x1.i, z1.i, y0.i, ym.i, y1.i, so.i, mir.i, tt.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, ta.i, tm.i, tb.i, sg.i = 8, v.i, sa.i, sb.i, sc.i, s0.i, s1.i, xa.i, za.i, xb.i, zb.i
+  If mir : sg = -8 : EndIf
+  k = (((4 * (y0 + y1) + 1024) >> 11) << 11) + tt
+  ta = k - 8 * y0 : tm = k - 8 * ym : tb = k - 8 * y1
+  sa = so + sg * (x1 - x0) : sb = so : sc = so + sg * (z1 - z0)
+  For v = 0 To 3
+    Select v
+      Case 0 : *cs\nx = 0 : *cs\nz = -32767 : xa = x0 : za = z0 : xb = x1 : zb = z0 : s0 = sa : s1 = sb   ; -z
+      Case 1 : *cs\nz = 32767 : xa = x1 : za = z1 : xb = x0 : zb = z1                                       ; +z
+      Case 2 : *cs\nz = 0 : *cs\nx = -32767 : xa = x0 : za = z1 : xb = x0 : zb = z0 : s0 = sc : s1 = sb   ; -x
+      Default : *cs\nx = 32767 : xa = x1 : za = z0 : xb = x1 : zb = z1                                      ; +x
+    EndSelect
+    ; the face's six: a's column bottom to top, then b's top to bottom - quads (a0 a1 b1 b0) and (a1 a2 b2 b1)
+    k = CyVS(xa, y0, za, s0, ta, v) : CyVS(xa, ym, za, s0, tm, v) : CyVS(xa, y1, za, s0, tb, v)
+    CyVS(xb, y1, zb, s1, tb, v) : CyVS(xb, ym, zb, s1, tm, v) : CyVS(xb, y0, zb, s1, ta, v)
+    If k >= 0
+      LpmMeshQuad(k, k + 1, k + 4, k + 5)
+      LpmMeshQuad(k + 1, k + 2, k + 3, k + 4)
+    EndIf
+  Next
+  *cs\nx = 0 : *cs\nz = 0
+EndProcedure
+
+; A box's roof at y (the plain texel: the atlas's wall colour, tinted).
+Procedure CyRoof(x0.i, z0.i, x1.i, z1.i, y.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected v.i, s.i = *cs\ps, t.i = *cs\pt
+  *cs\nx = 0 : *cs\ny = 32767 : *cs\nz = 0
+  v = CyVS(x0, y, z0, s, t, 4) : CyVS(x0, y, z1, s, t, 4) : CyVS(x1, y, z1, s, t, 4) : CyVS(x1, y, z0, s, t, 4) : CyQ(v)
+  *cs\ny = 0
+EndProcedure
+
+; THE LAMP of a block, in its mesh (2026-11-12: it was a mesh and a draw of its own, a lamp a draw): at
+; (ox, oz), the low corner of the lot (1/8 m, the block's own) - a post (7.2 m), an arm over the street
+; towards its intersection (diagonal), the head; its own colours (not the baked light: the head glows),
+; every vertex on the atlas's lit window texel (the textured draw multiplies by it: the glow is a window's
+; light, the post and arm near black). LOD 0: all of it; LOD 1: the head alone (the post is under a pixel
+; there); LOD 2: none (the head is under a pixel past 180 m).
+Procedure CyLampGeom(ox.i, oz.i, lod.i, atlas.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected v.i, keep.i = *cs\rgb
+  If lod > 1 : ProcedureReturn : EndIf
+  *cs\bake = 0 : *cs\ps = PeekI(#CY_A_GLOW + atlas * 16) : *cs\pt = PeekI(#CY_A_GLOW + atlas * 16 + 8)
+  If lod = 0
+    *cs\rgb = $1C1A22
+    CyWalls(ox - 1, oz - 1, ox + 1, oz + 1, 0, 58, 1, 0, 0, 0)       ; the post, 0.25 m square
+    CyWalls(ox - 8, oz - 8, ox + 1, oz + 1, 56, 58, 1, 0, 0, 0)      ; the arm, out over the corner
+    *cs\rgb = $2A2630 : CyRoof(ox - 8, oz - 8, ox + 1, oz + 1, 58)
+  EndIf
+  ; the head: its sides and top lit, its underside glowing
+  *cs\rgb = $E8D8C0
+  CyWalls(ox - 12, oz - 12, ox - 6, oz - 6, 53, 57, 1, 0, 0, 0)
+  CyRoof(ox - 12, oz - 12, ox - 6, oz - 6, 57)
+  If lod = 0
+    *cs\nx = 0 : *cs\ny = -32767 : *cs\nz = 0 : *cs\rgb = $FFFFFF
+    v = CyV(ox - 12, 53, oz - 12, *cs\ps, *cs\pt) : CyV(ox - 6, 53, oz - 12, *cs\ps, *cs\pt)
+    CyV(ox - 6, 53, oz - 6, *cs\ps, *cs\pt) : CyV(ox - 12, 53, oz - 6, *cs\ps, *cs\pt) : CyQ(v)
+    *cs\ny = 0
+  EndIf
+  *cs\bake = 1 : *cs\ps = 0 : *cs\pt = 0 : *cs\rgb = keep
+EndProcedure
+
+; THE BLOCK'S MESH at level lod into ram (bytes): from its plan (CyPlan first), its light baked into its
+; colours (CyShade: CyLamps first), its lamp with it. The mesh, or 0.
+Procedure.i CyBlockMesh(lod.i, ram.i, bytes.i, bx.i, bz.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, a.i, x0.i, z0.i, x1.i, z1.i, y0.i, y1.i, kind.i, so.i, mir.i, tt.i, m.i, big.i
+  If LpmMeshBegin(ram, bytes, 3) = 0 : ProcedureReturn 0 : EndIf
+  CyLamps(bx, bz)
+  *cs\bake = 1 : *cs\ps = 0 : *cs\pt = 0
+  For k = 0 To *cs\nboxes - 1
+    a = #CY_BLD + k * 40
+    x0 = PeekL(a) : z0 = PeekL(a + 4) : x1 = PeekL(a + 8) : z1 = PeekL(a + 12) : y0 = PeekL(a + 16) : y1 = PeekL(a + 20)
+    kind = PeekL(a + 24) : *cs\rgb = PeekL(a + 28)
+    so = PeekL(a + 32) & $FFFF : mir = PeekL(a + 32) >> 16 : tt = PeekL(a + 36) & $FFFF
+    big = Bool(x1 - x0 >= 24 And z1 - z0 >= 24)
+    Select kind
+      Case 0, 1
+        If lod = 0 And kind = 0 And y1 > 48
+          CyWallsBand(x0, z0, x1, z1, y0, 32, y1, so, mir, tt)     ; the ground floor: its own band, for the lamps
+        Else
+          CyWalls(x0, z0, x1, z1, y0, y1, 0, so, mir, tt)
+        EndIf
+        *cs\rgb = ((*cs\rgb >> 1) & $7F7F7F) + $202024                 ; (roofs: darker than the walls)
+        CyRoof(x0, z0, x1, z1, y1)
+      Case 2
+        If lod = 0 Or (lod = 1 And big)
+          CyWalls(x0, z0, x1, z1, y0, y1, 1, 0, 0, 0) : CyRoof(x0, z0, x1, z1, y1)
+        EndIf
+      Case 3
+        If lod < 2
+          CyWalls(x0, z0, x1, z1, y0, y1, 1, 0, 0, 0) : CyRoof(x0, z0, x1, z1, y1)
+        EndIf
+    EndSelect
+  Next
+  CyLampGeom(CyHw(bx) * 8 - 8, CyHw(bz) * 8 - 8, lod, *cs\atlas)
+  If LpmMeshTriangles() = 0
+    ; an empty lot (every building removed for the camera) past the lamps' level: one quad of the plaza, out of sight
+    *cs\rgb = $404040 : CyRoof(160, 160, 168, 168, 0)
+  EndIf
+  *cs\bake = 0
+  If LpmMeshVertices() > *cs\lanes_max And lod = 0 : *cs\lanes_max = LpmMeshVertices() : EndIf
+  m = LpmMeshEnd()
+  If m = 0 : *cs\mesh_bad = *cs\mesh_bad + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; THE GROUND. A cell is a block's 48 m square, from street centre to street centre; its texture (32 x 32,
+; mirrored: 64 texels a cell) has the road's centre at texel 0, the curb at 5.33, the lot from 8. Across a
+; cell (and the same along it) the texture is laid in STRAIGHT STRETCHES (CyGroundLines): a street's half
+; (6 m) and an avenue's (12 m) each take texels 0 - 8, the road two thirds of it either way (CySw); the
+; lot and a street's half beyond it run on at the street's 5.33 texels a metre. So a cell with no avenue is
+; ONE stretch each way, and a cell with one has two (the avenue's half, then the rest: the lot starts 8
+; texels further into its paving there, a seam between two paving texels).
+;  - THE NEAR CELL, variant v (bit 0: the street at its x0 an avenue, 1 at x1, 2 at z0, 3 at z1): a grid of
+;    6 or 7 lines each way - 0, the road's edge, the curb, (the seam's second line,) the far curb, road's
+;    edge, 48 m - so its lamps' light (four point lights, CyLights) pools on the vertices round the
+;    intersections. 25 to 36 quads; drawn a cell a draw, within the lamps' reach of the camera.
+;  - THE FAR GROUND (CyGroundFar): the same texels from the stretches' ends alone - 1, 2 or 4 quads a cell.
+;    One mesh holds a whole 4 x 4 block square (the avenues' period: every such square is the same), each
+;    cell a batch of its own, and a run of cells is one draw (LpmT3dDrawBatches). Past the lamps' reach the
+;    ground has no light but the moon's, the same at every vertex: nothing is lost with the vertices.
+;    (It was the near cell's 50 triangles for every cell in view: 68% of the RDP's time by itself.)
+; The lines across a cell whose low street is an avenue (lo) or whose high one is (hi) - never both - into
+; xs (their places, 1/8 m) and ss (their S, s10.5), 8 words each; near: the road's edges and curbs too.
+; Answers the lines; *cs\gw the line that starts the second stretch (no quad ends on it; 0: one stretch).
+Procedure.i CyGroundLines(lo.i, hi.i, near.i, xs.i, ss.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected n.i
+  *cs\gw = 0
+  PokeI(xs, 0) : PokeI(ss, 0) : n = 1
+  If lo
+    If near : PokeI(xs + n * 8, 64) : PokeI(ss + n * 8, 171) : n = n + 1 : EndIf
+    PokeI(xs + n * 8, 96) : PokeI(ss + n * 8, 256) : n = n + 1
+    *cs\gw = n
+    PokeI(xs + n * 8, 96) : PokeI(ss + n * 8, 512) : n = n + 1
+  ElseIf near
+    PokeI(xs + n * 8, 32) : PokeI(ss + n * 8, 171) : n = n + 1
+    PokeI(xs + n * 8, 48) : PokeI(ss + n * 8, 256) : n = n + 1
+  EndIf
+  If hi
+    PokeI(xs + n * 8, 288) : PokeI(ss + n * 8, 1536) : n = n + 1
+    *cs\gw = n
+    PokeI(xs + n * 8, 288) : PokeI(ss + n * 8, 1792) : n = n + 1
+    If near : PokeI(xs + n * 8, 320) : PokeI(ss + n * 8, 1877) : n = n + 1 : EndIf
+  ElseIf near
+    PokeI(xs + n * 8, 336) : PokeI(ss + n * 8, 1792) : n = n + 1
+    PokeI(xs + n * 8, 352) : PokeI(ss + n * 8, 1877) : n = n + 1
+  EndIf
+  PokeI(xs + n * 8, 384) : PokeI(ss + n * 8, 2048) : n = n + 1
+  ProcedureReturn n
+EndProcedure
+
+; The quads of a ground cell whose corner is at (ox, oz): its lines from CyGroundLines (near or not).
+Procedure CyGroundCell(lox.i, hix.i, loz.i, hiz.i, near.i, ox.i, oz.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected i.i, j.i, nx.i, nz.i, wx.i, wz.i, v.i
+  nx = CyGroundLines(lox, hix, near, #CY_A_GX, #CY_A_GS) : wx = *cs\gw
+  nz = CyGroundLines(loz, hiz, near, #CY_A_GZ, #CY_A_GT) : wz = *cs\gw
+  *cs\nx = 0 : *cs\ny = 32767 : *cs\nz = 0 : *cs\rgb = $FFFFFF
+  v = LpmMeshVertices()
+  For j = 0 To nz - 1
+    For i = 0 To nx - 1 : CyV(ox + PeekI(#CY_A_GX + i * 8), 0, oz + PeekI(#CY_A_GZ + j * 8), PeekI(#CY_A_GS + i * 8), PeekI(#CY_A_GT + j * 8)) : Next
+  Next
+  For j = 0 To nz - 2
+    If j + 1 <> wz
+      For i = 0 To nx - 2
+        If i + 1 <> wx
+          LpmMeshQuad(v + j * nx + i, v + (j + 1) * nx + i, v + (j + 1) * nx + i + 1, v + j * nx + i + 1)
+        EndIf
+      Next
+    EndIf
+  Next
+  *cs\ny = 0 : *cs\gw = 0
+EndProcedure
+
+Procedure.i CyGroundMesh(v.i, ram.i, bytes.i)
+  If LpmMeshBegin(ram, bytes, 3) = 0 : ProcedureReturn 0 : EndIf
+  CyGroundCell(v & 1, (v >> 1) & 1, (v >> 2) & 1, (v >> 3) & 1, 1, 0, 0)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; THE FAR GROUND's mesh: the 16 cells of a 4 x 4 block square whose low corner is on avenues (block
+; numbers multiples of 4), cell (i, j) batch 4 j + i. The mesh, or 0 (also when it is not 16 batches).
+Procedure.i CyGroundFar(ram.i, bytes.i)
+  Protected i.i, j.i, m.i
+  If LpmMeshBegin(ram, bytes, 3) = 0 : ProcedureReturn 0 : EndIf
+  For j = 0 To 3
+    For i = 0 To 3
+      LpmMeshBreak()
+      CyGroundCell(Bool(i = 0), Bool(i = 3), Bool(j = 0), Bool(j = 3), 0, i * 384, j * 384)
+    Next
+  Next
+  m = LpmMeshEnd()
+  If LpmMeshBatches() <> 16 : ProcedureReturn 0 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; THE FAR GROUND'S RUNS AS PARTS (2026-11-17): a run of cells i .. j
+; of a square is drawn as a VIEW of the far ground (lpm_mesh's LpmMeshView: its batches i .. j and only the vertex
+; blocks they reach), so the RSP transforms that run's vertices and not the square's 16 cells' - tiny3d's one vertex
+; load a part. Measured on CityRsp's frozen picture (the census): the 10 runs transformed 1,440 lanes, 516 of them
+; reached. All 136 runs a square can have (0 <= i <= j < 16), made once here, at #CY_GVIEWS; their table at #CY_GVIEW.
+; 1, or 0 (a view refused, or the area too small).
+Procedure.i CyGroundViews()
+  Protected *cs.CyState = #CY_STATE
+  Protected i.i, j.i, at.i = #CY_GVIEWS, v.i
+  For i = 0 To 15
+    For j = i To 15
+      If at + LpmMeshViewBytes(j - i + 1) > #CY_LOG : ProcedureReturn 0 : EndIf
+      v = LpmMeshView(*cs\ground, i, j - i + 1, at)
+      If v = 0 : ProcedureReturn 0 : EndIf
+      PokeL(#CY_GVIEW + (16 * i + j) * 4, v)
+      at = at + LpmMeshViewBytes(j - i + 1)
+    Next
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; THE SKY DOME: 10 rings of 16 (elevation -30 .. 89.5 degrees), radius 300 m, its colours the gradient,
+; below the horizon the fog's colour (what lies past the fog is that colour: the horizon has no seam).
+DataSection
+CySkyRings:
+  ;      elevation x 10, colour
+  Data.l -300, $2A2238, -60, $2A2238, -10, $2A2238, 20, $30263E, 60, $26203E, 120, $1C1A3A
+  Data.l 220, $141634, 380, $0E102C, 600, $090B24, 895, $05071A
+EndDataSection
+#CY_FOG_RGB = $2A2238
+
+Procedure.i CySkyMesh(ram.i, bytes.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected i.i, j.i, e.d, a.d, ce.d, se.d, r.d = 300.0 * 8.0
+  If LpmMeshBegin(ram, bytes, 3) = 0 : ProcedureReturn 0 : EndIf
+  For j = 0 To 9
+    e = LpmT3dRad(PeekL(?CySkyRings + j * 8) / 10.0)
+    ce = LpmT3dCos(e) : se = LpmT3dSin(e)
+    *cs\rgb = PeekL(?CySkyRings + j * 8 + 4)
+    For i = 0 To 15
+      a = i * 3.14159265358979 / 8.0
+      LpmMeshVertex(LpmT3dS16(r * ce * LpmT3dCos(a)), LpmT3dS16(r * se), LpmT3dS16(r * ce * LpmT3dSin(a)), 0, 0, 0, *cs\rgb, 0, 0)
+    Next
+  Next
+  ; seen from inside: counter-clockwise from the centre
+  For j = 0 To 8
+    For i = 0 To 15
+      LpmMeshQuad(j * 16 + i, j * 16 + (i + 1) % 16, (j + 1) * 16 + (i + 1) % 16, (j + 1) * 16 + i)
+    Next
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TEXTURES (RGBA16, written by the CPU into uncached RDRAM)
+; ----------------------------------------------------------------------
+Procedure.i CyRgb16(r.i, g.i, b.i)
+  If r < 0 : r = 0 : EndIf
+  If g < 0 : g = 0 : EndIf
+  If b < 0 : b = 0 : EndIf
+  If r > 255 : r = 255 : EndIf
+  If g > 255 : g = 255 : EndIf
+  If b > 255 : b = 255 : EndIf
+  ProcedureReturn ((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1
+EndProcedure
+
+; Facade atlas `style` (32 x 64: 4 bays of 4 m by 8 floors of 4 m, 8 texels each; column 0 and row 0 of
+; every cell the wall - texel (0, 0) the roofs' and the details' colour), its windows lit from a seed.
+Procedure CyFacade(style.i, ram.i)
+  Protected x.i, y.i, cx.i, cy.i, lit.i, n.i, c.i, wr.i, wg.i, wb.i, gr.i, gg.i, gb.i, lr.i, lg.i, lb.i, win.i, k.i
+  Protected h.i
+  Select style
+    Case 0 : wr = 40 : wg = 44 : wb = 52                        ; glass curtain wall: dark mullions
+    Case 1 : wr = 92 : wg = 46 : wb = 36                        ; brick
+    Case 2 : wr = 86 : wg = 88 : wb = 92                        ; office concrete
+    Default : wr = 104 : wg = 96 : wb = 80                      ; stone
+  EndSelect
+  For y = 0 To 63
+    For x = 0 To 31
+      cx = x & 7 : cy = y & 7
+      h = CyHash(style * 4096 + (y >> 3) * 4 + (x >> 3), #CY_SEED)
+      lit = Bool((h & 255) < 70 + style * 12)
+      If ((h >> 20) & 15) = 0 : lit = 0 : EndIf
+      Select style
+        Case 0 : win = Bool(cx >= 1 And cy >= 1)
+        Case 1 : win = Bool(cx >= 2 And cx <= 5 And cy >= 2 And cy <= 6)
+        Case 2 : win = Bool(cx >= 1 And cy >= 3 And cy <= 6)
+        Default : win = Bool(cx >= 3 And cx <= 5 And cy >= 1 And cy <= 6 And cx <> 4)
+      EndSelect
+      n = CyHash(style * 9000 + y * 32 + x, 77) & 15
+      If win
+        If lit
+          k = (h >> 8) & 3
+          Select k
+            Case 0 : lr = 255 : lg = 214 : lb = 150
+            Case 1 : lr = 236 : lg = 196 : lb = 128
+            Case 2 : lr = 200 : lg = 214 : lb = 236
+            Default : lr = 150 : lg = 170 : lb = 220             ; a screen's blue
+          EndSelect
+          If cy = 1 Or (style <> 0 And cy = 2) : lr = lr * 7 / 8 : lg = lg * 7 / 8 : lb = lb * 7 / 8 : EndIf
+          c = CyRgb16(lr - n, lg - n, lb - n)
+        Else
+          gr = 14 + cy * 2 : gg = 18 + cy * 2 : gb = 30 + cy * 3        ; dark glass, a faint sky reflection
+          If style = 0 : gr = gr + 6 : gg = gg + 8 : gb = gb + 12 : EndIf
+          c = CyRgb16(gr + n / 2, gg + n / 2, gb + n / 2)
+        EndIf
+      Else
+        c = CyRgb16(wr + n - 8, wg + n - 8, wb + n - 8)
+        If x = 0 And y = 0 : c = CyRgb16(wr, wg, wb) : EndIf
+      EndIf
+      PokeW(ram + (y * 32 + x) * 2, c)
+    Next
+  Next
+EndProcedure
+
+; An atlas's LIT WINDOW TEXEL for the lamps' glow (#CY_A_GLOW: S, T in s10.5, the texel's own place - a
+; whole texel, so the RDP's filter reads it alone): the first lit window of the warm white kind (CyFacade's
+; k = 0), its texel at column 4 or 5 and row 4 of its cell (inside every style's window); failing that any
+; lit one; failing that texel (0, 0), the wall.
+Procedure CyGlow(style.i, ram.i)
+  Protected c.i, h.i, x.i, pass.i
+  PokeI(#CY_A_GLOW + style * 16, 0) : PokeI(#CY_A_GLOW + style * 16 + 8, 0)
+  For pass = 0 To 1
+    For c = 0 To 31                                          ; the cell: 4 across (c & 3), 8 down (c >> 2)
+      h = CyHash(style * 4096 + c, #CY_SEED)
+      If (h & 255) < 70 + style * 12 And ((h >> 20) & 15) <> 0 And (pass = 1 Or ((h >> 8) & 3) = 0)
+        x = 4 : If style = 3 : x = 5 : EndIf
+        PokeI(#CY_A_GLOW + style * 16, ((c & 3) * 8 + x) * 32) : PokeI(#CY_A_GLOW + style * 16 + 8, ((c >> 2) * 8 + 4) * 32)
+        ProcedureReturn
+      EndIf
+    Next
+  Next
+EndProcedure
+
+; The ground (32 x 32 of a 24 m quarter, mirrored both ways: texel 0 the road's centre): asphalt, a
+; dashed centre line, crosswalk stripes, the curb, the sidewalk's joints, the lot's paving.
+Procedure CyGroundTex(ram.i)
+  Protected x.i, y.i, a.i, b.i, c.i, n.i
+  For y = 0 To 31
+    For x = 0 To 31
+      n = CyHash(x * 37 + y * 1013, 41) & 15
+      a = x : b = y
+      If a < 6 And b < 6
+        c = CyRgb16(30 + n / 2, 30 + n / 2, 36 + n / 2)            ; the intersection
+      ElseIf a < 6
+        c = CyRgb16(30 + n / 2, 30 + n / 2, 36 + n / 2)
+        If b < 9 And (b & 1) = 0 And a >= 1 : c = CyRgb16(150, 150, 150) : EndIf      ; the crosswalk
+        If b >= 9 And a = 0 And (b & 15) >= 4 And (b & 15) < 12 : c = CyRgb16(150, 124, 52) : EndIf
+        If a = 5 : c = CyRgb16(70, 70, 74) : EndIf                  ; the gutter
+      ElseIf b < 6
+        c = CyRgb16(30 + n / 2, 30 + n / 2, 36 + n / 2)
+        If a < 9 And (a & 1) = 0 And b >= 1 : c = CyRgb16(150, 150, 150) : EndIf
+        If a >= 9 And b = 0 And (a & 15) >= 4 And (a & 15) < 12 : c = CyRgb16(150, 124, 52) : EndIf
+        If b = 5 : c = CyRgb16(70, 70, 74) : EndIf
+      ElseIf a < 8 Or b < 8
+        c = CyRgb16(96 + n, 94 + n, 98 + n)                         ; the sidewalk
+        If a = 6 Or b = 6 : c = CyRgb16(130, 128, 128) : EndIf      ; the curb
+        If (a < 8 And b % 4 = 3) Or (b < 8 And a % 4 = 3) : c = CyRgb16(70, 70, 74) : EndIf
+      Else
+        c = CyRgb16(56 + n, 54 + n, 58 + n)                         ; the lot's paving
+        If a % 6 = 0 Or b % 6 = 0 : c = CyRgb16(46, 44, 48) : EndIf
+      EndIf
+      PokeW(ram + (y * 32 + x) * 2, c)
+    Next
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CACHE OF BLOCKS (CyResident)
+; ----------------------------------------------------------------------
+; slot record (64 bytes): +0 bx, +4 bz, +8 lod (-1 free), +12 the mesh, +16 its tallest point (m, float),
+; +20 its atlas, +24 the last frame it was needed, +28 its lanes, +32 1 when it has a mast (its beacon:
+; the tallest mast's top, x y z +36 +40 +44, m, float), +48 / +52 the sphere of what was made (its radius
+; and its centre's height, 1/8 m: CyVisible's test), +56 the last picture CyVisible put it in the set drawn,
+; +60 its generation (one more at every CyMake: the replay's test that a slot still holds what a list drew).
+; Its object block (2026-11-17) is #CY_SOB + 96 x slot, written by CyMake with the block's place: a block never
+; moves, so no picture writes it again. The index: lod's 64 x 64 halfwords,
+; (bx & 63, bz & 63) -> slot + 1 (0: none).
+Procedure.i CySlotRam(s.i)
+  If s < #CY_S0 : ProcedureReturn #CY_CACHE + s * #CY_S0B : EndIf
+  If s < #CY_S0 + #CY_S1 : ProcedureReturn #CY_CACHE + #CY_S0 * #CY_S0B + (s - #CY_S0) * #CY_S1B : EndIf
+  ProcedureReturn #CY_CACHE + #CY_S0 * #CY_S0B + #CY_S1 * #CY_S1B + (s - #CY_S0 - #CY_S1) * #CY_S2B
+EndProcedure
+
+Procedure.i CySlotBytes(s.i)
+  If s < #CY_S0 : ProcedureReturn #CY_S0B : EndIf
+  If s < #CY_S0 + #CY_S1 : ProcedureReturn #CY_S1B : EndIf
+  ProcedureReturn #CY_S2B
+EndProcedure
+
+Procedure.i CyIndex(lod.i, bx.i, bz.i)
+  ProcedureReturn #CY_INDEX + lod * 8192 + ((bz & 63) * 64 + (bx & 63)) * 2
+EndProcedure
+
+; Block (bx, bz)'s slot at lod, or -1.
+Procedure.i CyFind(lod.i, bx.i, bz.i)
+  Protected s.i = (PeekW(CyIndex(lod, bx, bz)) & $FFFF) - 1, a.i
+  If s < 0 : ProcedureReturn -1 : EndIf
+  a = #CY_SLOT + s * #CY_SLOTB
+  If PeekL(a) <> bx Or PeekL(a + 4) <> bz Or PeekL(a + 8) <> lod : ProcedureReturn -1 : EndIf
+  ProcedureReturn s
+EndProcedure
+
+; Makes block (bx, bz) at lod in a free slot of that level (or the one needed longest ago, not needed
+; this frame). 1, or 0 (no slot: counted as missing by the draw).
+Procedure.i CyMake(lod.i, bx.i, bz.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected s.i, s0.i, s1.i, best.i = -1, old.i = 2147483647, a.i, m.i, t0.i, f.f
+  Select lod
+    Case 0 : s0 = 0 : s1 = #CY_S0 - 1
+    Case 1 : s0 = #CY_S0 : s1 = #CY_S0 + #CY_S1 - 1
+    Default : s0 = #CY_S0 + #CY_S1 : s1 = #CY_SLOTS - 1
+  EndSelect
+  ; A SLOT LAST NEEDED THREE PICTURES AGO OR MORE (2026-11-17; it was two): CyWait and CyIdle make blocks while the
+  ; RSP may still be drawing the picture two before this one (CyWait waits for that picture's fence; CyIdle runs
+  ; before it), so a slot that picture drew - its mesh, now its object block - is not made over until it is done
+  For s = s0 To s1
+    a = #CY_SLOT + s * #CY_SLOTB
+    If PeekL(a + 8) < 0 : best = s : Break : EndIf
+    If PeekL(a + 24) < *cs\frame - 2 And PeekL(a + 24) < old : old = PeekL(a + 24) : best = s : EndIf
+  Next
+  If best < 0 : ProcedureReturn 0 : EndIf
+  a = #CY_SLOT + best * #CY_SLOTB
+  If PeekL(a + 8) >= 0 : PokeW(CyIndex(PeekL(a + 8), PeekL(a), PeekL(a + 4)), 0) : EndIf
+  PokeL(a + 8, -1) : PokeL(a + 60, PeekL(a + 60) + 1)
+  t0 = LpmTicks()
+  CyPlan(bx, bz)
+  m = CyBlockMesh(lod, CySlotRam(best), CySlotBytes(best), bx, bz)
+  t0 = LpmMicrosFromTicks(LpmTicks() - t0)
+  If t0 > *cs\gen_max : *cs\gen_max = t0 : EndIf
+  *cs\gen_sum = *cs\gen_sum + t0
+  *cs\gen = *cs\gen + 1
+  If m = 0 : ProcedureReturn 0 : EndIf
+  PokeL(a, bx) : PokeL(a + 4, bz) : PokeL(a + 8, lod) : PokeL(a + 12, m)
+  ; its object block, once: the block's place (the RSP's 1/16 m), #CY_A_SRT's scale and angles (set-up's)
+  LpmPathPutF(#CY_A_SRT + 24, bx * 768.0) : LpmPathPutF(#CY_A_SRT + 28, 0.0) : LpmPathPutF(#CY_A_SRT + 32, bz * 768.0)
+  LpmT3dObjectSRT(#CY_SOB + best * #T3D_OBJECT_BYTES, #CY_A_SRT)
+  f = *cs\top / 8.0 : PokeL(a + 16, PeekL(@f))
+  PokeL(a + 48, LpmT3dTrunc(LpmT3dSqrt(73728.0 + *cs\top * *cs\top * 0.25)) + 3) : PokeL(a + 52, *cs\top / 2)
+  PokeL(a + 20, *cs\atlas) : PokeL(a + 24, *cs\frame) : PokeL(a + 28, LpmMeshVertices())
+  PokeL(a + 32, 0) : t0 = -1
+  For s = 0 To *cs\nboxes - 1
+    If PeekL(#CY_BLD + s * 40 + 24) = 3
+      If t0 < 0 Or PeekL(#CY_BLD + s * 40 + 20) > PeekL(#CY_BLD + t0 * 40 + 20) : t0 = s : EndIf
+    EndIf
+  Next
+  If t0 >= 0
+    PokeL(a + 32, 1)
+    f = bx * 48.0 + (PeekL(#CY_BLD + t0 * 40) + PeekL(#CY_BLD + t0 * 40 + 8)) / 16.0 : PokeL(a + 36, PeekL(@f))
+    f = PeekL(#CY_BLD + t0 * 40 + 20) / 8.0 + 0.5 : PokeL(a + 40, PeekL(@f))
+    f = bz * 48.0 + (PeekL(#CY_BLD + t0 * 40 + 4) + PeekL(#CY_BLD + t0 * 40 + 12)) / 16.0 : PokeL(a + 44, PeekL(@f))
+  EndIf
+  PokeW(CyIndex(lod, bx, bz), best + 1)
+  ProcedureReturn 1
+EndProcedure
+
+; The next wanted block (#CY_WANT's *cs\iwant-th, CyResident's list in order of distance) made, unless it was
+; made since (the idle time between the residency and the fence: CyWait).
+Procedure CyMakeNext()
+  Protected *cs.CyState = #CY_STATE
+  Protected bx.i, bz.i, w.i = PeekL(#CY_WANT + *cs\iwant * 4)
+  *cs\iwant = *cs\iwant + 1
+  bx = (w >> 20) & $FFF : If bx & $800 : bx = bx - $1000 : EndIf
+  bz = (w >> 8) & $FFF : If bz & $800 : bz = bz - $1000 : EndIf
+  If CyFind(w & 255, bx, bz) < 0 : CyMake(w & 255, bx, bz) : EndIf
+EndProcedure
+
+; The table's lasting half, made when the camera's block changes (*cs\b0x / b0z): for each of the 15 x 15
+; blocks round it, the sphere the residency tests - an upper bound of the block's tallest point
+; (CyBlockBound) as its radius (+0) and its centre's height (+4), 1/8 m.
+Procedure CyTabStatic()
+  Protected *cs.CyState = #CY_STATE
+  Protected bx.i, bz.i, k.i = #CY_TAB, top.d
+  For bz = *cs\b0z - #CY_WIN To *cs\b0z + #CY_WIN
+    For bx = *cs\b0x - #CY_WIN To *cs\b0x + #CY_WIN
+      top = CyBlockBound(bx, bz) * 4.0                       ; half its height, 1/8 m
+      PokeL(k, LpmT3dTrunc(LpmT3dSqrt(73728.0 + top * top)) + 3) : PokeL(k + 4, LpmT3dTrunc(top))
+      k = k + #CY_TABB
+    Next
+  Next
+EndProcedure
+
+; Block (bx, bz) at level lod marked needed (its slot's frame stamped), or - not made yet - put on the
+; wanted list at its place by key (the nearest first; a key from $1000000 up: wanted for later, not for
+; this picture). n the list's length; answers it after.
+Procedure.i CyWant(lod.i, bx.i, bz.i, key.i, n.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected s.i = CyFind(lod, bx, bz), i.i
+  If s >= 0 : PokeL(#CY_SLOT + s * #CY_SLOTB + 24, *cs\frame) : ProcedureReturn n : EndIf
+  If n >= 64 : ProcedureReturn n : EndIf
+  i = n
+  While i > 0
+    If PeekL(#CY_WD + (i - 1) * 4) <= key : Break : EndIf
+    PokeL(#CY_WD + i * 4, PeekL(#CY_WD + (i - 1) * 4)) : PokeL(#CY_WANT + i * 4, PeekL(#CY_WANT + (i - 1) * 4)) : i = i - 1
+  Wend
+  PokeL(#CY_WD + i * 4, key) : PokeL(#CY_WANT + i * 4, ((bx & $FFF) << 20) | ((bz & $FFF) << 8) | lod)
+  ProcedureReturn n + 1
+EndProcedure
+
+; THE RESIDENCY, once a frame: every block within the fog's reach that the camera can see now (a little
+; wider than the view), or 1 s ahead, marked needed at its level (its slot's frame stamped) - and a block
+; in view now ALSO at the level it will have 1 s ahead, when that is another (2026-11-12: a level changing
+; under the camera was made in the picture that first needed it - three at once made a picture late);
+; then the missing ones made: those this picture draws at once, the rest (for later) one a frame at most
+; here and otherwise in the show's wait for a buffer (CyIdle) - all of them at the scene's start (force = 1).
+; IN WHOLE NUMBERS (2026-11-12; it was 18% of the CPU's time in doubles through the state block): the three
+; cameras as CyCam (CyCamInt), a block's sphere from the table (CyTabStatic), the test written in place
+; (CySeesM) - a block is a few dozen integer instructions, no call, no floating-point operation.
+; THE TABLE it leaves for the draw (#CY_TAB, the 15 x 15 blocks round *cs\b0x / *cs\b0z, 32 bytes each):
+; +0 / +4 the bound's sphere (CyTabStatic); +8 the level a block in view now is drawn at (-1: not in
+; view); +12 its slot at that level (-1: not made yet); +16 bit 0: within the fog's reach (CyVisible adds
+; bit 1: its ground cell is in view, bit 2: within the lamps' reach); +24 its distance squared (1/8 m).
+Procedure CyResident(force.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected *c.CyCam = #CY_CAMI + 64, *a.CyCam = #CY_CAMI + 128
+  Protected bx.i, bz.i, b0x.i, b0z.i, k.i, n.i, s.i, lod.i, lod2.i
+  Protected dx.l, dy.l, dz.l, rad.l, z.l, x.l, y.l, seen.l, ahead.l, d2.l, da.l, e.l
+  Protected reach.l = *cs\reach2, far.l = *cs\far8r           ; (CyReachAt's: the larger of now and 1 s ahead)
+  b0x = CyBlockOf(*cs\ex) : b0z = CyBlockOf(*cs\ez)
+  If *cs\tabok = 0 Or b0x <> *cs\b0x Or b0z <> *cs\b0z
+    *cs\b0x = b0x : *cs\b0z = b0z : CyTabStatic() : *cs\tabok = 1
+  EndIf
+  k = #CY_TAB
+  For bz = b0z - #CY_WIN To b0z + #CY_WIN
+    For bx = b0x - #CY_WIN To b0x + #CY_WIN
+      PokeL(k + 8, -1) : PokeL(k + 12, -1) : PokeL(k + 16, 0)
+      dx = bx * 384 + 192 - *c\ex : dz = bz * 384 + 192 - *c\ez
+      d2 = dx * dx + dz * dz
+      x = bx * 384 + 192 - *a\ex : z = bz * 384 + 192 - *a\ez
+      da = x * x + z * z
+      ; in reach now, or 1 s on (a block the camera is flying towards is made before it comes into reach)
+      If d2 <= reach Or da <= reach
+        rad = PeekL(k)
+        seen = 0
+        If d2 <= reach
+          PokeL(k + 16, 1)                                  ; (in reach: its ground may be seen)
+          dy = PeekL(k + 4) - *c\ey
+          CySeesM(seen, *c, dx, dy, dz, rad, z, x, y, far)
+          e = (PeekL(k + 4) * 3) / 5 - *c\ey                ; (the level's distance: to 0.3 of its height)
+          d2 = d2 + e * e
+        EndIf
+        ; 1 s on: the same test from the camera then, and the distance then
+        ahead = 0
+        If da <= reach
+          dx = bx * 384 + 192 - *a\ex : dz = bz * 384 + 192 - *a\ez : dy = PeekL(k + 4) - *a\ey
+          CySeesM(ahead, *a, dx, dy, dz, rad, z, x, y, far)
+          e = (PeekL(k + 4) * 3) / 5 - *a\ey
+          da = da + e * e
+        EndIf
+        If seen
+          lod = 2
+          If d2 < #CY_LOD0Q : lod = 0 : ElseIf d2 < #CY_LOD1Q : lod = 1 : EndIf
+          s = CyFind(lod, bx, bz)
+          PokeL(k + 8, lod) : PokeL(k + 12, s) : PokeL(k + 24, d2)
+          n = CyWant(lod, bx, bz, d2 >> 6, n)
+        Else
+          lod = -1
+        EndIf
+        If ahead
+          lod2 = 2
+          If da < #CY_LOD0Q : lod2 = 0 : ElseIf da < #CY_LOD1Q : lod2 = 1 : EndIf
+          If lod2 <> lod : n = CyWant(lod2, bx, bz, (da >> 6) + $1000000, n) : EndIf
+        EndIf
+      EndIf
+      k = k + #CY_TABB
+    Next
+  Next
+  If n > *cs\want_max And force = 0 : *cs\want_max = n : EndIf
+  *cs\nwant = n : *cs\iwant = 0
+  k = 0
+  While *cs\iwant < *cs\nwant
+    ; a block this picture draws is always made (else it would be missing from it); one for later is NOT
+    ; made here (2026-11-13: it was, one a picture - ~6 ms in the build, which handed the RSP its work late
+    ; and bunched two pictures' RSP work into one displayed picture, 88%): the waits make them (CyWait, CyIdle)
+    If force = 0 And PeekL(#CY_WD + *cs\iwant * 4) >= $1000000 And k >= 0 : Break : EndIf
+    CyMakeNext()
+    k = k + 1
+    ScMusicFeed()
+  Wend
+EndProcedure
+
+; The slots in use, at their peak (the report's; every 16th picture).
+Procedure CyPeaks()
+  Protected *cs.CyState = #CY_STATE
+  Protected j.i, k.i, n.i, s.i
+  For s = 0 To #CY_SLOTS - 1
+    If PeekL(#CY_SLOT + s * #CY_SLOTB + 24) >= *cs\frame - 1 And PeekL(#CY_SLOT + s * #CY_SLOTB + 8) >= 0
+      Select PeekL(#CY_SLOT + s * #CY_SLOTB + 8)
+        Case 0 : j = j + 1
+        Case 1 : k = k + 1
+        Default : n = n + 1
+      EndSelect
+    EndIf
+  Next
+  If j > *cs\peak0 : *cs\peak0 = j : EndIf
+  If k > *cs\peak1 : *cs\peak1 = k : EndIf
+  If n > *cs\peak2 : *cs\peak2 = n : EndIf
+EndProcedure
+
+; WHAT THIS PICTURE DRAWS, from the residency's table (after the blocks it wanted are made), against the
+; view as it is (CyCam 0, no margin):
+;  - the blocks in view, each with the sphere of what was MADE (its slot's: +48 / +52), listed at #CY_VIS
+;    (its slot) and at #CY_A_SORT in drawing order - an atlas at a time (one texture load each), the
+;    nearest first inside it (front to back: the RDP's depth test then drops what a nearer wall covers
+;    before it is textured);
+;  - each ground cell in view (a sphere of 34 m at its centre): the table's bit 1, and bit 2 when it is
+;    within the lamps' reach (drawn by itself, lit; the others in the far ground's runs).
+; A block in view not made at its level falls back to another (counted), or is missing (counted).
+; FRONT TO BACK ACROSS THE ATLASES TOO (2026-11-18; on the console a pixel that passes its depth test costs ~2.7 times
+; one that fails, run 58): the drawing order's top bits are the atlas's RANK - the atlas whose nearest block is nearest
+; first - not the atlas's number, so the group holding the walls next to the camera is drawn before the groups behind
+; them (the same four texture loads and lists; S16Draw reads each block's atlas from its slot, +20).
+Procedure CyVisible()
+  Protected *cs.CyState = #CY_STATE
+  Protected *c.CyCam = #CY_CAMI
+  Protected bx.i, bz.i, b0x.i = *cs\b0x, b0z.i = *cs\b0z, k.i = #CY_TAB, s.i, lod.i, j.i, a.i, nvis.i, f.i
+  Protected dx.l, dy.l, dz.l, rad.l, z.l, x.l, y.l, seen.l, d2.l, far.l = *cs\far8
+  Protected n0.i = $FFFFF, n1.i = $FFFFF, n2.i = $FFFFF, n3.i = $FFFFF, r0.i, r1.i, r2.i, r3.i
+  For bz = b0z - #CY_WIN To b0z + #CY_WIN
+    For bx = b0x - #CY_WIN To b0x + #CY_WIN
+      f = PeekL(k + 16)
+      If f
+        dx = bx * 384 + 192 - *c\ex : dz = bz * 384 + 192 - *c\ez
+        lod = PeekL(k + 8)
+        If lod >= 0
+          s = PeekL(k + 12)
+          If s < 0
+            s = CyFind(lod, bx, bz)                         ; (made since the residency looked: CyMakeNext)
+            If s < 0
+              For j = 0 To 2
+                s = CyFind(j, bx, bz)
+                If s >= 0 : *cs\fallback = *cs\fallback + 1 : Break : EndIf
+              Next
+              If s < 0
+                If *cs\missing = 0 : *cs\miss_first = *cs\frame : EndIf
+                *cs\missing = *cs\missing + 1
+              EndIf
+            EndIf
+          EndIf
+          If s >= 0 And nvis < 256
+            a = #CY_SLOT + s * #CY_SLOTB
+            rad = PeekL(a + 48) : dy = PeekL(a + 52) - *c\ey
+            CySeesM(seen, *c, dx, dy, dz, rad, z, x, y, far)
+            If seen
+              d2 = PeekL(k + 24) >> 4 : If d2 > $FFFFF : d2 = $FFFFF : EndIf
+              PokeL(#CY_VIS + nvis * 8, s)
+              PokeL(#CY_A_SORT + nvis * 4, (PeekL(a + 20) << 28) | (d2 << 8) | nvis)   ; (the atlas: made its rank below)
+              Select PeekL(a + 20) & 3                 ; (each atlas's nearest block)
+                Case 0 : If d2 < n0 : n0 = d2 : EndIf
+                Case 1 : If d2 < n1 : n1 = d2 : EndIf
+                Case 2 : If d2 < n2 : n2 = d2 : EndIf
+                Default : If d2 < n3 : n3 = d2 : EndIf
+              EndSelect
+              PokeL(a + 56, *cs\frame)               ; (in this picture's set: the replay's test, CyReplaySame)
+              nvis = nvis + 1
+            EndIf
+          EndIf
+        EndIf
+        dy = 0 - *c\ey
+        rad = 275
+        CySeesM(seen, *c, dx, dy, dz, rad, z, x, y, far)
+        If seen
+          f = f | 2
+          If dx * dx + dz * dz + dy * dy < #CY_LAMP1Q : f = f | 4 : EndIf
+          PokeL(k + 16, f)
+        EndIf
+      EndIf
+      k = k + #CY_TABB
+    Next
+  Next
+  *cs\nvis = nvis
+  ; each atlas's rank: how many atlases have a nearer nearest block (a tie: the lower number first)
+  r0 = Bool(n1 < n0) + Bool(n2 < n0) + Bool(n3 < n0)
+  r1 = Bool(n0 <= n1) + Bool(n2 < n1) + Bool(n3 < n1)
+  r2 = Bool(n0 <= n2) + Bool(n1 <= n2) + Bool(n3 < n2)
+  r3 = Bool(n0 <= n3) + Bool(n1 <= n3) + Bool(n2 <= n3)
+  For j = 0 To nvis - 1
+    a = PeekL(#CY_A_SORT + j * 4)
+    Select (a >> 28) & 3
+      Case 0 : s = r0
+      Case 1 : s = r1
+      Case 2 : s = r2
+      Default : s = r3
+    EndSelect
+    PokeL(#CY_A_SORT + j * 4, (a & $0FFFFFFF) | (s << 28))
+  Next
+  For j = 1 To nvis - 1
+    a = PeekL(#CY_A_SORT + j * 4) : s = j
+    While s > 0
+      If PeekL(#CY_A_SORT + (s - 1) * 4) <= a : Break : EndIf
+      PokeL(#CY_A_SORT + s * 4, PeekL(#CY_A_SORT + (s - 1) * 4)) : s = s - 1
+    Wend
+    PokeL(#CY_A_SORT + s * 4, a)
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE MUSIC: Warden's March at 20000 samples a second (its own synthesiser and reverb on the RSP)
+; ----------------------------------------------------------------------
+; THE SHOW FEEDS IT (2026-11-12): S16Setup starts it (WmStart, in the scene's memory) and names it
+; (ScSongWarden); from then the show's producer, ScMusicFeed, makes its buffers - in the show's loop, its wait
+; for a display buffer and every library wait for a fence (LpmWaitIdle), as for every other scene's music. The
+; scene feeds it itself only in its long stretches of CPU work with no wait in them (the set-up, the residency's
+; blocks), by the same call. (Until 2026-11-12 it fed the song itself, through a stored address the library's
+; waits cannot call: with the RDP slowed it ran dry while the main loop stood in them - 111 underruns in one
+; visit; 0 with the show feeding it.)
+
+; THE SHOW'S IDLE HOOK (sc_scene_idle: its loop and its wait for a display buffer, after the music): with no
+; music to make, ONE of the blocks the residency wants for later (*cs\idle of them a picture: 2 after
+; a short build, 1 after a middling one, none after a long one - S16Draw sets it), so they are made in the
+; time the CPU would wait, not in a picture's build. Answers non-zero when it did work (the show counts
+; that time as the CPU's).
+Procedure.i CyIdle()
+  Protected *cs.CyState = #CY_STATE
+  If *cs\ok And *cs\idle > 0 And *cs\iwant < *cs\nwant And *cs\mk < 1
+    *cs\idle = *cs\idle - 1 : *cs\mk = *cs\mk + 1
+    CyMakeNext()
+    ProcedureReturn 1
+  EndIf
+  ProcedureReturn 0
+EndProcedure
+
+; Waits for fence f, feeding the music meanwhile (the scene's own wait: LpmWaitIdle is the library's).
+; THE IDLE TIME: while the RSP and the RDP finish the last picture, the blocks the residency wanted and
+; did not make yet are made (a block is ~1.4 ms of CPU, up to ~6; the wait is the RSP's lead over the CPU) -
+; ONE a picture at most here and in CyIdle together (*cs\mk, 2026-11-13: several in one wait took a picture's
+; CPU to 83%; 704 blocks in 1,898 pictures need 0.37 a picture, and they are wanted a second ahead).
+; AN EVENT WAIT (2026-11-18): the block first (if one is wanted and none was made in this loop), then the library's
+; LpmRspqWait - it SLEEPS until the fence (or the SP / AI interrupt), and feeds the song through the show's LpmWaitIdle
+; on each wake. Until then this went round as fast as it could turn, feeding the song on every turn. With the picture
+; ended through the queue (S16Setup's kick hook) the fence is normally reached before S16Draw asks.
+Procedure CyWait(f.i)
+  Protected *cs.CyState = #CY_STATE
+  If f = 0 Or LpmRspqFenceDone(f) : ProcedureReturn : EndIf
+  If *cs\iwant < *cs\nwant And *cs\mk < 1 : *cs\mk = *cs\mk + 1 : CyMakeNext() : EndIf
+  ScMusicFeed()
+  LpmRspqWait(f)
+EndProcedure
+
+; THE RDP'S GATE, WAITED FOR BY THE SCENE (2026-11-18). The library hands nothing more to the RSP queue for the RDP
+; after a SYNC_FULL until that SYNC_FULL's DP interrupt is taken (lpm_rdp.n64, THE DP INTERRUPT TAKEN BEFORE THE RDP IS
+; GIVEN MORE: the console hangs otherwise), so a picture's first material waits until the RDP has drawn the LAST
+; picture - spinning in LpmRdpSyncFullWait, feeding no song. With the picture ended through the queue that is where the
+; CPU waits now: here it does it itself, before the first material, with everything the picture needs that touches
+; neither the RDP nor the queue already done (S16Draw). While the gate is shut: ONE wanted block (the residency's list
+; for later, at most one a loop with CyWait and CyIdle: *cs\mk), the song fed on every wake, and otherwise ASLEEP
+; (LpmIrqSleep: the DP interrupt opens the gate; the AI's is the song's). After 100 ms it leaves the wait to the library's
+; own, which has the hang deadline. The ticks it waited are kept (*cs\gate): they are the RDP's lead, not the build.
+#CY_GATE_TICKS = 4687500                    ; 100 ms
+Procedure CyGateWait()
+  Protected *cs.CyState = #CY_STATE
+  Protected t0.i = LpmTicks(), seen.i
+  *cs\gate = 0
+  If lpm_rdp_frames_done >= lpm_rdp_sf_handed : ProcedureReturn : EndIf
+  seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_AI | #LPM_WAKE_SP)   ; (before the look: an interrupt after it is not missed)
+  While lpm_rdp_frames_done < lpm_rdp_sf_handed And LpmTicks() - t0 < #CY_GATE_TICKS
+    ScMusicFeed()
+    If LpmRspHalted() And LpmRspqRead() <> lpm_rq_wr : LpmRspqWake() : EndIf   ; (the RSP asleep with the SYNC_FULL unread)
+    If *cs\iwant < *cs\nwant And *cs\mk < 1
+      *cs\mk = *cs\mk + 1 : CyMakeNext()
+      seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_AI | #LPM_WAKE_SP)
+      Continue
+    EndIf
+    seen = LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_AI | #LPM_WAKE_SP, seen, #LPM_WAIT_TICK, 0, 0)
+  Wend
+  *cs\gate = LpmTicks() - t0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  A FRAME'S DRAWS
+; ----------------------------------------------------------------------
+; The next frame block of this picture's half (0 when its half is full: counted).
+Procedure.i CyFrameBlock()
+  Protected *cs.CyState = #CY_STATE
+  If *cs\frames >= #CY_NFR : *cs\draw_bad = *cs\draw_bad + 1 : ProcedureReturn 0 : EndIf
+  *cs\frames = *cs\frames + 1
+  CompilerIf #CY_RSPBENCH
+    If cy_rb_cull : lpm_t3d_flags = lpm_t3d_flags | #T3D_F_CULL_BACK | #T3D_F_CULL_FRONT : EndIf   ; (bench job 3: every triangle culled)
+  CompilerEndIf
+  ProcedureReturn #CY_FRAMES + (*cs\slot * #CY_NFR + *cs\frames - 1) * #T3D_FRAME_BYTES
+EndProcedure
+
+CompilerIf #CY_RSPBENCH
+; THE LANE CENSUS (#CY_RSPBENCH, 2026-11-17): while the bench's
+; picture is built for job 1's first rep, every draw's mesh is counted by kind (0 sky, 1 block, 2 near ground cell, 3 far
+; ground run, 4 vehicle, 5 beacon) - kind k at cy_rb_ln(8k): the draws, the lanes the RSP's vertex pass transforms (the
+; mesh's V: segment 4 does every lane of the mesh), the triangles of the batches drawn, the lanes those batches' windows
+; reach, the vertices made (before the padding to 16), and the vertices that repeat an earlier one exactly (all 12
+; halfwords). Printed once ("RSB LANES ..."). It reads the meshes only; nothing drawn changes.
+Global Dim cy_rb_ln.i(64)
+Global Dim cy_rb_blk.i(128)
+Procedure CyRbCensus(m.i, first.i, n.i, kind.i)
+  Protected nb.i, tab.i, b.i, k.i, w.i, nblk.i, used.i, tris.i, nv.i, i.i, j.i, r.i, same.i, dup.i, at.i, gi.i, gj.i
+  If cy_rb_job <> 1 Or cy_rb_rep <> 0 Or cy_rb_on = 0 Or m = 0 : ProcedureReturn : EndIf
+  nb = PeekL(m + 12) : tab = m + PeekL(m + 16)
+  If n = 0 : first = 0 : n = nb : EndIf
+  For b = 0 To 127 : cy_rb_blk(b) = 0 : Next
+  For b = first To first + n - 1
+    w = PeekL(tab + 16 * b) : nblk = PeekL(tab + 16 * b + 4) : tris = tris + PeekL(tab + 16 * b + 8)
+    For k = w To w + 16 * nblk - 1 Step 4 : cy_rb_blk(k >> 4) = cy_rb_blk(k >> 4) | (1 << ((k >> 2) & 3)) : Next
+  Next
+  For b = 0 To 127
+    For k = 0 To 3
+      If cy_rb_blk(b) & (1 << k) : used = used + 4 : EndIf
+    Next
+  Next
+  nv = PeekL(m + 20)
+  If PeekL(m + 4) = #T3D_MESH_CHECKED4 : nv = PeekL(m + 60) : EndIf
+  at = m + PeekL(m + 56)
+  For i = 1 To nv - 1
+    gi = at + (i >> 3) * 192 + (i & 7) * 2
+    For j = 0 To i - 1
+      gj = at + (j >> 3) * 192 + (j & 7) * 2
+      same = 1
+      For r = 0 To 11
+        If PeekW(gi + r * 16) <> PeekW(gj + r * 16) : same = 0 : Break : EndIf
+      Next
+      If same : dup = dup + 1 : Break : EndIf
+    Next
+  Next
+  k = kind * 8
+  cy_rb_ln(k) = cy_rb_ln(k) + 1 : cy_rb_ln(k + 1) = cy_rb_ln(k + 1) + PeekL(m + 20) : cy_rb_ln(k + 2) = cy_rb_ln(k + 2) + tris
+  cy_rb_ln(k + 3) = cy_rb_ln(k + 3) + used : cy_rb_ln(k + 4) = cy_rb_ln(k + 4) + nv : cy_rb_ln(k + 5) = cy_rb_ln(k + 5) + dup
+EndProcedure
+
+; The census's kind of a mesh drawn alone (CyDraw): the sky, a beacon, a near ground cell, else a vehicle. (CyListObj's
+; draws are the blocks' and the far ground's runs.)
+Procedure.i CyRbKind(m.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i
+  If m = *cs\mesh_sky : ProcedureReturn 0 : EndIf
+  If m = *cs\mesh_beacon : ProcedureReturn 5 : EndIf
+  For k = 0 To 15
+    If m = PeekI(#CY_A_MESH_GROUND + k * 8) : ProcedureReturn 2 : EndIf
+  Next
+  ProcedureReturn 4
+EndProcedure
+CompilerEndIf
+
+; THE DRAW LISTS (2026-11-13): the draws that share a frame block - the blocks of one atlas (frame frl), the far
+; ground's runs (frg) - go to the RSP as one list each (lpm_t3d: LpmT3dListBegin / Add / Draw), so its code
+; segments are loaded once a list, not once a draw (~1,400 RSP cycles a draw saved). The
+; RDP's words are the same as the draws'. A list is drawn (CyListClose) before anything else is: another
+; frame's draw, a material, the next list. cy_lst: this picture's next free byte in #CY_LISTS (its slot's half),
+; cy_lcur the open list (0: none), cy_lfr its frame block.
+Global cy_lst.i, cy_lend.i, cy_lcur.i, cy_lfr.i
+; THE REPLAY (2026-11-17, lpm_t3d's LpmT3dListAgain): the buildings' lists of a picture are recorded in its half's
+; record (#CY_RPL: which lists, for which atlas, and the blocks - slot and generation - they drew); the next picture of
+; that half that draws THE SAME SET of blocks, of the same generations, sends those lists again as they are (the
+; order kept from two pictures ago: still nearest first) - no object block, no list written. Every block's object
+; block is its slot's own (CyMake), so a list holds nothing a picture changes but its frame block and texture word,
+; which LpmT3dListAgain rewrites. cy_rrec: the record being written (0: none), cy_ratl the atlas of the lists being
+; opened, cy_rbad 1 when an object of the recording was drawn outside a list (then it is not replayed).
+Global cy_rrec.i, cy_ratl.i, cy_rbad.i
+CompilerIf #CY_COSTLOG
+  ; THE COST LOG (#CY_COSTLOG): ticks summed over a second's pictures - [0] the loop (one S16Draw to the next), [1] the
+  ; wait for the fence (CyWait), [2] the camera, [3] the residency (CyResident), [4] CyVisible, [5] the draws to the
+  ; hand-over, [6] the end of S16Draw; [7] blocks made in CyWait, [8] in CyResident, [9] pictures, [10] the
+  ; previous S16Draw's start, [11] the second's last show CPU % / RSP % / RDP %, [12] late pictures at its start,
+  ; [15] the pictures whose buildings were sent again (THE REPLAY)
+  Global Dim cy_cost.i(16)
+CompilerEndIf
+Procedure CyListClose()
+  Protected *cs.CyState = #CY_STATE
+  If cy_lcur
+    If LpmT3dListDraw(sc_rq, cy_lcur) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+    cy_lst = cy_lst + LpmT3dListBytes(PeekL(cy_lcur + 4))
+    cy_lcur = 0
+  EndIf
+EndProcedure
+
+Procedure.i CyListOpen(fr.i)
+  CyListClose()
+  If fr = 0 Or cy_lend - cy_lst < LpmT3dListBytes(2) : ProcedureReturn 0 : EndIf
+  If LpmT3dListBegin(cy_lst, cy_lend - cy_lst, fr) = 0 : ProcedureReturn 0 : EndIf
+  cy_lcur = cy_lst : cy_lfr = fr
+  If cy_rrec                                      ; (recording the buildings: the list and its atlas)
+    If PeekL(cy_rrec + 4) < 16
+      PokeL(cy_rrec + 16 + PeekL(cy_rrec + 4) * 8, cy_ratl) : PokeL(cy_rrec + 20 + PeekL(cy_rrec + 4) * 8, cy_lcur)
+      PokeL(cy_rrec + 4, PeekL(cy_rrec + 4) + 1)
+    Else
+      cy_rbad = 1
+    EndIf
+  EndIf
+  ProcedureReturn 1
+EndProcedure
+
+; As CyDraw (n = 0: every batch) or CyDrawRun (batches first .. first + n - 1), on the open list of frame fr:
+; one is opened when none is open for fr, and again when it is full (its objects or the work buffer); with no
+; room for a list at all the object is drawn alone.
+Declare CyListObjOb(fr.i, m.i, ob.i, first.i, n.i)
+Procedure CyListObj(fr.i, m.i, x.d, y.d, z.d, first.i, n.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected ob.i
+  If fr = 0 Or m = 0 : ProcedureReturn : EndIf
+  If *cs\objs >= #CY_NOB : *cs\draw_bad = *cs\draw_bad + 1 : ProcedureReturn : EndIf
+  ob = #CY_OBJS + (*cs\slot * #CY_NOB + *cs\objs) * #T3D_OBJECT_BYTES
+  *cs\objs = *cs\objs + 1
+  LpmPathPutF(#CY_A_SRT + 24, x * 16.0) : LpmPathPutF(#CY_A_SRT + 28, y * 16.0) : LpmPathPutF(#CY_A_SRT + 32, z * 16.0)
+  LpmT3dObjectSRT(ob, #CY_A_SRT)
+  CyListObjOb(fr, m, ob, first, n)
+EndProcedure
+
+; The same with an object block already made (a block's: its slot's own, #CY_SOB).
+Procedure CyListObjOb(fr.i, m.i, ob.i, first.i, n.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected ok.i
+  If fr = 0 Or m = 0 : ProcedureReturn : EndIf
+  If n = 0 : n = LpmT3dBatches(m) : EndIf
+  CompilerIf #CY_RSPBENCH : CyRbCensus(m, first, n, 1 + 2 * Bool(m = *cs\ground Or ((m & $1FFFFFFF) >= (#CY_GVIEWS & $1FFFFFFF) And (m & $1FFFFFFF) < (#CY_LOG & $1FFFFFFF)))) : CompilerEndIf
+  If cy_lcur = 0 Or cy_lfr <> fr : CyListOpen(fr) : EndIf
+  If cy_lcur : ok = LpmT3dListAddBatches(cy_lcur, ob, m, first, n) : EndIf
+  If ok = 0 And cy_lcur
+    If PeekL(cy_lcur + 4) > 0 And CyListOpen(fr) : ok = LpmT3dListAddBatches(cy_lcur, ob, m, first, n) : EndIf
+  EndIf
+  If ok = 0
+    CyListClose()
+    If LpmT3dDrawBatches(sc_rq, fr, ob, m, first, n) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+    cy_rbad = 1                                   ; (drawn outside a list: a recording with it is not replayed)
+  EndIf
+  *cs\drawn = *cs\drawn + 1
+EndProcedure
+
+; 1 when this picture's set of blocks (CyVisible stamped each slot's +56 with the picture) is the one the record at r
+; drew - as many, each slot in the set with the generation it had (a slot made again since holds another mesh).
+Procedure.i CyReplaySame(r.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected n.i = PeekL(r), k.i, w.i, a.i
+  If n = 0 Or n <> *cs\nvis : ProcedureReturn 0 : EndIf
+  For k = 0 To n - 1
+    w = PeekL(r + 160 + k * 4) : a = #CY_SLOT + (w >> 16) * #CY_SLOTB
+    If PeekL(a + 56) <> *cs\frame Or (PeekL(a + 60) & $FFFF) <> (w & $FFFF) Or PeekL(a + 8) < 0 : ProcedureReturn 0 : EndIf
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; Draws mesh m with frame fr, scaled to the RSP's 1/16 m and placed at (x, y, z) m. (The scale and the
+; angles of #CY_A_SRT are written once, at set-up: a draw writes its place alone.)
+Procedure CyDraw(fr.i, m.i, x.d, y.d, z.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected ob.i
+  If cy_lcur : CyListClose() : EndIf
+  If fr = 0 Or m = 0 : ProcedureReturn : EndIf
+  If *cs\objs >= #CY_NOB : *cs\draw_bad = *cs\draw_bad + 1 : ProcedureReturn : EndIf
+  ob = #CY_OBJS + (*cs\slot * #CY_NOB + *cs\objs) * #T3D_OBJECT_BYTES
+  *cs\objs = *cs\objs + 1
+  LpmPathPutF(#CY_A_SRT + 24, x * 16.0) : LpmPathPutF(#CY_A_SRT + 28, y * 16.0) : LpmPathPutF(#CY_A_SRT + 32, z * 16.0)
+  LpmT3dObjectSRT(ob, #CY_A_SRT)
+  CompilerIf #CY_RSPBENCH : CyRbCensus(m, 0, 0, CyRbKind(m)) : CompilerEndIf
+  If LpmT3dDrawObject(sc_rq, fr, ob, m) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+  *cs\drawn = *cs\drawn + 1
+EndProcedure
+
+; Draws cells first .. first + n - 1 (batches) of the far ground's square whose low corner is at (x, 0, z) m (their
+; view: CyGroundViews).
+Procedure CyDrawRun(fr.i, x.d, z.d, first.i, n.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected ob.i, m.i
+  If cy_lcur : CyListClose() : EndIf
+  If fr = 0 Or *cs\ground = 0 : ProcedureReturn : EndIf
+  If *cs\objs >= #CY_NOB : *cs\draw_bad = *cs\draw_bad + 1 : ProcedureReturn : EndIf
+  ob = #CY_OBJS + (*cs\slot * #CY_NOB + *cs\objs) * #T3D_OBJECT_BYTES
+  *cs\objs = *cs\objs + 1
+  LpmPathPutF(#CY_A_SRT + 24, x * 16.0) : LpmPathPutF(#CY_A_SRT + 28, 0.0) : LpmPathPutF(#CY_A_SRT + 32, z * 16.0)
+  LpmT3dObjectSRT(ob, #CY_A_SRT)
+  m = PeekL(#CY_GVIEW + (16 * first + first + n - 1) * 4)
+  CompilerIf #CY_RSPBENCH : CyRbCensus(m, 0, 0, 3) : CompilerEndIf
+  If LpmT3dDrawObject(sc_rq, fr, ob, m) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+  *cs\drawn = *cs\drawn + 1
+EndProcedure
+
+; The RDP's mode for the next draws: textured with texture tex (w x h RGBA16, fmt's repeat bits) or plain;
+; fogged (the blender mixes the fog colour by the shade's alpha) unless fog = 0.
+; THROUGH lpm_t3d's MATERIAL AND ITS STATE CACHE (2026-11-17, LpmT3dMaterial: tiny3d's T3DModelState): what the last
+; material set - the texture already in TMEM, the same modes, combiner or colours - is not sent again, and the RDP is
+; handed commands (LpmT3dRdpFlush) only when there are any (it queued a fence for every material before).
+; (A list still open is drawn first, 2026-11-18: the material's commands must reach the RDP after the draws before it.)
+Procedure CyMaterial(tex.i, w.i, h.i, fmt.i, fog.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected m.i = #CY_A_MAT, f.i
+  If cy_lcur : CyListClose() : EndIf
+  If tex : f = #LPM_T3D_MAT_TEX | #LPM_T3D_MAT_FILTER : EndIf
+  If fog : f = f | #LPM_T3D_MAT_FOG : EndIf
+  PokeL(m, f) : PokeL(m + 4, tex) : PokeL(m + 8, w) : PokeL(m + 12, h) : PokeL(m + 16, #LPM_TEX_RGBA16 | fmt)
+  PokeL(m + 20, 0) : PokeL(m + 44, 0)
+  If LpmT3dMaterial(sc_rq, m) = 0 And tex : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+EndProcedure
+
+; The RDP's mode for the next draws: textured with the .lpmt at t (its format, size and palette from its header;
+; repeated both ways), fogged as CyMaterial's. TEXEL0 x SHADE: the texel multiplies the corner's colour.
+Procedure CyMaterialLpmt(t.i)
+  Protected *cs.CyState = #CY_STATE
+  If cy_lcur : CyListClose() : EndIf
+  LpmT3dMaterialLpmt(#CY_A_MAT, t, #LPM_TEX_WRAP, #LPM_T3D_MAT_FOG)
+  If LpmT3dMaterial(sc_rq, #CY_A_MAT) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+EndProcedure
+
+; THE LAMP at the low corner of block (bx, bz)'s lot (on the sidewalk; its arm reaches over the
+; intersection at (48 bx, 48 bz)): its post's foot (m), on either axis.
+Procedure.d CyLampX(bx.i)
+  ProcedureReturn bx * 48.0 + CyHw(bx) - 1.0
+EndProcedure
+
+; The lights of block (bx, bz)'s frame: the moon (a cool key from high in the west) and the four lamps
+; round it, their colour faded by fade (0 .. 1: the camera's distance), each at its head; a lamp's light
+; falls as 1 / (1 + (d / 9 m)^2). Answers the lights set.
+Procedure.i CyLights(bx.i, bz.i, fade.d)
+  Protected n.i = 1, i.i, j.i, h.i, r.d, g.d, b.d
+  LpmT3dLightDir(0, -0.42, 0.74, -0.52, 0.17, 0.19, 0.27, 0.0, 0.0, 0.0)
+  If fade > 0.002
+    For j = 0 To 1
+      For i = 0 To 1
+        h = CyR(bx + i, bz + j, 40)
+        r = 1.30 : g = 0.80 : b = 0.36                          ; sodium
+        If (h & 7) = 0 : r = 0.95 : g = 1.0 : b = 1.15 : EndIf  ; now and then a white LED
+        LpmT3dLightPoint(n, (CyLampX(bx + i) - 1.1) * 16.0, 6.8 * 16.0, (CyLampX(bz + j) - 1.1) * 16.0, r * fade, g * fade, b * fade, 0.0, 0.0, 0.0, 1.0, 0.0000482)
+        n = n + 1
+      Next
+    Next
+  EndIf
+  LpmT3dLights(n)
+  ProcedureReturn n
+EndProcedure
+
+; A frame block for the current lights and look: buildings (their windows glow: emissive) or the ground.
+Procedure.i CyFrameFor(ground.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected fr.i = CyFrameBlock()
+  If fr = 0 : ProcedureReturn 0 : EndIf
+  If ground
+    LpmT3dAmbient(0.10, 0.09, 0.13) : LpmT3dEmissive(0, 0, 0)
+  Else
+    LpmT3dAmbient(0.11, 0.10, 0.15) : LpmT3dEmissive(40, 34, 46)
+  EndIf
+  If LpmT3dFrame(fr, 0, 1) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : ProcedureReturn 0 : EndIf
+  ProcedureReturn fr
+EndProcedure
+
+; The stars: projected with the camera (its roll too), twinkling, faded towards the horizon; four
+; brightness steps, a colour each. Before the buildings, which cover them.
+; ONE BATCH (2026-11-18): CyStarsMake (before the RDP's gate: the CPU's part) writes the fill records - brightest step
+; first, its colour on its first record, #LPM_RDP_KEEP on the rest - at #CY_STARR; CyStarsDraw is ONE LpmRdpFillRects
+; (fill mode: a 1 x 1 rectangle a star, the colour as each step's LpmRdpModeFlat had it). It was four modes and a
+; LpmRdpFillRect call a star, up to 220 calls.
+Procedure CyStarsMake()
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, lvl.i, n.i, x.d, y.d, z.d, f.d = 120.0 / *cs\tv, sx.i, sy.i, b.d, e.d, q.i, q2.i, r.i, a.i
+  ; one pass: each star in front projected, its brightness step (0-3) and place kept; then a mode a step
+  For k = 0 To #CY_NSTARS - 1
+    x = LpmPathF(#CY_STARS + k * 16) : y = LpmPathF(#CY_STARS + k * 16 + 4) : z = LpmPathF(#CY_STARS + k * 16 + 8)
+    e = x * *cs\fx + y * *cs\fy + z * *cs\fz
+    If e < 0.05 : Continue : EndIf
+    b = LpmPathF(#CY_STARS + k * 16 + 12) * LpmPathF(#CY_A_TW + ((LpmT3dTrunc(*cs\t * (13 + (k & 7) * 4)) + k * 11) & 63) * 4)
+    If y < 0.2 : b = b * y * 5.0 : EndIf
+    e = f / e
+    sx = 160 + LpmT3dTrunc((x * *cs\rx + y * *cs\ry + z * *cs\rz) * e)
+    sy = 120 - LpmT3dTrunc((x * *cs\ux + y * *cs\uy + z * *cs\uz) * e)
+    If sx >= 0 And sx < 319 And sy >= 0 And sy < 239
+      PokeL(#CY_SP + n * 4, (LpmT3dTrunc(b * 3.99) << 20) | (sx << 10) | sy) : n = n + 1
+    EndIf
+  Next
+  r = 0
+  For lvl = 3 To 0 Step -1
+    q = 0
+    For k = 0 To n - 1
+      q2 = PeekL(#CY_SP + k * 4)
+      If q2 >> 20 = lvl And r < #CY_STARRN
+        sx = (q2 >> 10) & 1023 : sy = q2 & 1023
+        a = #CY_STARR + r * 40
+        PokeI(a, sx) : PokeI(a + 8, sy) : PokeI(a + 16, sx + 1) : PokeI(a + 24, sy + 1)
+        If q = 0
+          PokeI(a + 32, LpmRgb16(70 + lvl * 50, 72 + lvl * 50, 90 + lvl * 46)) : q = 1
+        Else
+          PokeI(a + 32, #LPM_RDP_KEEP)
+        EndIf
+        r = r + 1
+      EndIf
+    Next
+  Next
+  *cs\nstar = r
+EndProcedure
+
+Procedure CyStarsDraw()
+  Protected *cs.CyState = #CY_STATE
+  If *cs\nstar > 0 : LpmRdpFillRects(#CY_STARR, *cs\nstar) : EndIf
+EndProcedure
+
+; The ground cell variant of block (bx, bz): which of its four streets are avenues.
+Procedure.i CyGroundVariant(bx.i, bz.i)
+  Protected v.i
+  If (bx & 3) = 0 : v = v | 1 : EndIf
+  If ((bx + 1) & 3) = 0 : v = v | 2 : EndIf
+  If (bz & 3) = 0 : v = v | 4 : EndIf
+  If ((bz + 1) & 3) = 0 : v = v | 8 : EndIf
+  ProcedureReturn v
+EndProcedure
+
+; The lamps' fade at distance d (m): 1 near, 0 from #CY_LAMP1, smoothstep between.
+Procedure.d CyLampFade(d.d)
+  Protected f.d
+  If d >= #CY_LAMP1 : ProcedureReturn 0.0 : EndIf
+  If d <= #CY_LAMP0 : ProcedureReturn 1.0 : EndIf
+  f = (d - #CY_LAMP0) / (#CY_LAMP1 - #CY_LAMP0)
+  ProcedureReturn 1.0 - f * f * (3.0 - 2.0 * f)
+EndProcedure
+
+; THE BUDGET'S LOG (2026-11-12): what each picture cost, from the show's own meters read a picture at a
+; time - the CPU's busy time (the show's: a frame less its wait for a buffer), the 2 kHz samples that found
+; the RSP running and the RDP's command buffer busy - 16 bytes a picture at #CY_LOG (+0 the scene's field,
+; +2 CPU busy us / 2, +4 the scene's build us / 2, +6 triangles drawn, +8 samples, +9 RSP busy samples, +10
+; RDP busy samples, +11 blocks made, +12 draws, +14 0), and three histograms of them as % of a picture's
+; 33,333 us (a sample is 500 us: 1.5%), from which CyStats takes the mean, the 99th percentile and the
+; maximum. A picture's numbers are the main loop's last turn's (the show adds a turn's time at its end).
+; A PICTURE AT A TIME (2026-11-13). The CPU: this loop's busy time (the show's sc_busy_all: the build, the
+; song made, the blocks made in the waits) against a picture's 33,333 us - one loop is one picture's work.
+; The RSP and the RDP: each DISPLAYED picture since the last call (sc_runtime.pmi's sc_pic_ring, recorded by
+; the VI interrupt as each picture goes up), its busy samples against that picture's own samples.
+; THE FIRST PICTURE IS NOT JUDGED (2026-12-14): the scene begins with its other two buffers empty, so while the first
+; picture is up the RSP and the RDP make the next two - two pictures' work in one picture's time, 99 % read of a job
+; that takes 50 %. From the second on one picture is made for each one shown.
+; The CPU loop's own samples stay in the row, and their old reading (x 1.5, as if every loop were 66.7 samples) is
+; kept as a maximum, so the change of method shows beside the result.
+; THE ROW (16 bytes): +0 the field, +2 CPU busy us / 2, +4 the build us / 2, +6 triangles, +8 the loop's samples,
+; +9 its RSP busy ones, +10 its RDP ones, +11 blocks made | vehicles drawn << 4, +12 draws | song buffers made in the loop << 12,
+; +14 the most RSP % of a displayed picture in the loop, +15 the most RDP %.
+Procedure CyLog(build.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected a.i, busy.i, smp.i, rsp.i, rdp.i, c.i, n.i, k0.i, k1.i, s.i, prsp.i, prdp.i, pr.i, pd.i, song.i
+  busy = LpmMicrosFromTicks(sc_busy_all - *cs\busy0)
+  smp = sc_samples_all - *cs\smp0 : rsp = sc_rsp_all - *cs\rsp0 : rdp = sc_rdp_all - *cs\rdp0
+  *cs\busy0 = sc_busy_all : *cs\smp0 = sc_samples_all : *cs\rsp0 = sc_rsp_all : *cs\rdp0 = sc_rdp_all
+  song = sc_song_made - *cs\song0 : *cs\song0 = sc_song_made
+  If *cs\drawn > *cs\draws_max : *cs\draws_max = *cs\drawn : EndIf
+  ; the displayed pictures complete since the last call: record k and k + 1 bound picture k (the ring holds 8;
+  ; the interrupt writes slot sc_pic_n & 7 next, so at most the last 7 records are read)
+  n = sc_pic_n
+  If n - *cs\pic0 > 7 : *cs\pic0 = n - 7 : EndIf
+  prsp = 0 : prdp = 0
+  While *cs\pic0 + 1 < n
+    k0 = (*cs\pic0 & 7) * 3 : k1 = ((*cs\pic0 + 1) & 7) * 3
+    s = sc_pic_ring(k1) - sc_pic_ring(k0)
+    If s > 0
+      pr = ((sc_pic_ring(k1 + 1) - sc_pic_ring(k0 + 1)) * 100 + (s >> 1)) / s
+      pd = ((sc_pic_ring(k1 + 2) - sc_pic_ring(k0 + 2)) * 100 + (s >> 1)) / s
+      If pr > prsp : prsp = pr : EndIf
+      *cs\vrsp = pr
+      If pd > prdp : prdp = pd : EndIf
+      If *cs\frame >= 2
+        If pr > 255 : pr = 255 : EndIf
+        If pd > 255 : pd = 255 : EndIf
+        PokeW(#CY_HIST + 512 + pr * 2, PeekW(#CY_HIST + 512 + pr * 2) + 1)
+        PokeW(#CY_HIST + 1024 + pd * 2, PeekW(#CY_HIST + 1024 + pd * 2) + 1)
+      EndIf
+    EndIf
+    *cs\pic0 = *cs\pic0 + 1
+  Wend
+  If *cs\frame < 2 Or *cs\logn >= #CY_LOGN : ProcedureReturn : EndIf
+  If busy > 131000 : busy = 131000 : EndIf
+  If smp > 255 : smp = 255 : EndIf
+  If rsp > 255 : rsp = 255 : EndIf
+  If rdp > 255 : rdp = 255 : EndIf
+  If prsp > 255 : prsp = 255 : EndIf
+  If prdp > 255 : prdp = 255 : EndIf
+  If song > 15 : song = 15 : EndIf
+  If song > *cs\song_pic : *cs\song_pic = song : EndIf
+  c = (rsp * 3) / 2 : If c > *cs\old_rsp : *cs\old_rsp = c : EndIf
+  c = (rdp * 3) / 2 : If c > *cs\old_rdp : *cs\old_rdp = c : EndIf
+  a = #CY_LOG + *cs\logn * 16
+  PokeW(a, sc_scene_frame) : PokeW(a + 2, busy >> 1) : PokeW(a + 4, build >> 1) : PokeW(a + 6, *cs\tris)
+  PokeB(a + 8, smp) : PokeB(a + 9, rsp) : PokeB(a + 10, rdp) : PokeB(a + 11, (*cs\fgen & 15) | (*cs\vpic << 4))
+  PokeW(a + 12, *cs\drawn | (song << 12)) : PokeB(a + 14, prsp) : PokeB(a + 15, prdp)
+  *cs\logn = *cs\logn + 1
+  c = (busy * 3) / 1000 : If c > 255 : c = 255 : EndIf
+  PokeW(#CY_HIST + c * 2, PeekW(#CY_HIST + c * 2) + 1)
+EndProcedure
+
+; The log's figures: for the CPU, the RSP and the RDP the mean
+; x 100, the 99th percentile and the maximum, in % of a picture's time; the pictures logged.
+Procedure CyStats()
+  Protected *cs.CyState = #CY_STATE
+  Protected m.i, c.i, n.i, sum.i, h.i, cum.i, p99.i, max.i, a.i
+  For m = 0 To 2
+    n = 0 : sum = 0 : max = 0
+    For c = 0 To 255
+      h = PeekW(#CY_HIST + m * 512 + c * 2) & $FFFF
+      If h : n = n + h : sum = sum + h * c : max = c : EndIf
+    Next
+    p99 = 0 : cum = 0
+    For c = 0 To 255
+      cum = cum + (PeekW(#CY_HIST + m * 512 + c * 2) & $FFFF)
+      If cum * 100 >= n * 99 : p99 = c : Break : EndIf
+    Next
+    a = #CY_REP + $8C + m * 12
+    If n : PokeL(a, sum * 100 / n) : EndIf
+    PokeL(a + 4, p99) : PokeL(a + 8, max)
+  Next
+  PokeL(#CY_REP + $B0, *cs\logn) : PokeL(#CY_REP + $B4, *cs\draws_max)
+  ; the OLD reading's maxima - a CPU loop's
+  ; RSP / RDP samples x 1.5, as CyLog judged until 2026-11-13 - and the most song buffers made in one loop
+  PokeL(#CY_REP + $B8, (*cs\old_rsp & 1023) | ((*cs\old_rdp & 1023) << 10) | ((*cs\song_pic & 15) << 20))
+  ; (a copy of the scene's report words after the histograms: one peek of the log's place reads it all)
+  For c = 0 To 47 : PokeL(#CY_HIST + $600 + c * 4, PeekL(#CY_REP + c * 4)) : Next
+  ; (and the show's pacing of this scene: pictures shown, late, judder, the longest hold, the largest step)
+  For c = 0 To 4 : PokeL(#CY_HIST + $6C0 + c * 4, PeekL(ScRs(16) + #SC_RS_SHOWN + c * 4)) : Next
+  ; (and the traffic's four words, CyReport's)
+  For c = 0 To 3 : PokeL(#CY_HIST + $6E0 + c * 4, PeekL(#CY_TRAFFIC_REP + c * 4)) : Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TRAFFIC (2026-11-13)
+; ----------------------------------------------------------------------
+;  THE MODELS are Blender's, exported at build time to data/city_car.lpmv, data/city_bus.lpmv in the
+;  PMFS image: flat polygons with a colour a corner, a body and one axle a wheel pair, each polygon's levels of
+;  detail and flags (PAINT, LIGHT). The set-up makes lpm_t3d meshes of them with lpm_mesh, as the blocks are
+;  made (CyVehMeshes): a model's colour variants (the PAINT polygons recoloured) at three levels - LOD 0 the
+;  body (its axles drawn apart, TURNING), LOD 1 body and still wheels without rims, LOD 2 the big boxes - and
+;  its axles. Their light is BAKED as the buildings' is (nothing in the city's light moves): ambient and the
+;  normal's up part (a vehicle's yaw does not change it), a moonlit tint; the LIGHT polygons at full colour.
+;  THE TRAFFIC is a rule, no data: every street line carries lanes (an avenue two each way: the inner ones
+;  1.75 m from its centre, buses and cars; the outer 5.25 m, cars; a street one each way at 2 m, cars), and
+;  each lane a vehicle-or-none every #CY_VSLOT m, from the seed (present, model, colour). ALL AT ONE SPEED, so
+;  a lane never closes up; the lines along x have their slots on the 48 m grid at t = 0 and the lines along z
+;  half a block (24 m) on, so cross traffic reaches an intersection half a period after the other - with
+;  these lanes no two vehicles ever overlap (the half-period is 24 m; a crossing needs at most 8.7 + 8.7 of
+;  it). The set-up checks every combination of line, lane and model at an intersection over a whole period
+;  and counts the overlaps (CyVehProof: must be 0). The camera is never below 9 m (the
+;  clearance): it cannot meet a vehicle.
+;  A PICTURE (CyVehicles): the lines within #CY_VWIN blocks of the camera, the slots within the fog's reach,
+;  each vehicle tested against the view (a sphere: its depth to the fog's end, its sides against the
+;  tangents); the #CY_VNEAR nearest within #CY_VLOD0 at LOD 0 (body + its axles), the rest to #CY_VLOD1 at
+;  LOD 1 (1 draw), then LOD 2 (1 draw). Unlit (the buildings' frame), fogged.
+;  TEXTURED AT LOD 0 (2026-11-13): the models' materials name their texture kinds (n64_tex: paint_flake,
+;  glass_reflect, tyre_tread ...), made from rules at build time (textures/<kind>_32.lpmt, 32 x 32,
+;  I4: a texel MULTIPLIES the corner's colour, the material's tint). The LOD 0 vehicle - within 30 m, where a texel
+;  is a few pixels - is drawn a texture kind at a time: its body one mesh a kind, each axle one a kind (car: 4 + 2 x 2
+;  draws, bus: 5 + 2 x 2, against 3 untextured). LOD 1 and 2 stay one untextured draw each (at 30 - 220 m a 32 x 32
+;  texel is under a pixel): their corners are the tint TIMES THE KIND'S MEAN (worked out from the loaded texture
+;  at set-up), so a vehicle keeps its brightness when it changes level. Measured inside the per-picture budget.
+;  MEMORY: the meshes in the scene asset bank (ScSceneAlloc: released with the scene), the files read into
+;  the log's place while the set-up runs (unused until the first picture), the tables below in the scene's
+;  RAM. No Globals.
+#CY_VSPEED = 10.0                       ; m/s, every vehicle
+#CY_VSLOT = 96                          ; m between a lane's slots
+#CY_VPERIOD = 9.6                       ; s: #CY_VSLOT / #CY_VSPEED, the traffic's period
+#CY_VWIN = 6                            ; the lines considered: within 6 blocks of the camera's
+#CY_VREACH = 220.0                      ; m: no vehicle past this is looked at - since 2026-11-18 *cs\vreach, the same
+                                        ; share of the fog as this (CyReachAt: 220.8 m outside the slow stretch) - (the fog, linear from 80 m to 300 m,
+                                        ; leaves a 4 m car there under 4 pixels at 55% fog)
+#CY_VDENSE = 15                         ; % of a lane's slots with a vehicle
+#CY_VLOD0 = 30.0                        ; m: LOD 0 (turning wheels) nearer, at most #CY_VNEAR of them
+#CY_VNEAR = 1
+#CY_VLOD1 = 60.0                        ; m: LOD 1 nearer (at most #CY_VMID of them, the nearest), LOD 2 past it (80 m
+#CY_VMID = 2                            ;   and 3 until 2026-11-18: a LOD 1 vehicle is ~300 vertex lanes on the RSP)
+#CY_VDRAW = 12                          ; vehicles drawn a picture at most: the nearest (the RSP's budget: a draw is
+                                        ; ~3,000 cycles before its first vertex)
+#CY_VMAX = 40                           ; vehicles in view a picture at most (the list)
+#CY_VSEED = 7177
+#CY_A_VEH = $807DD200                   ; per model (2 x 256 bytes): +0 its file, +8 variants, +16 axles, +24 + 32k axle k
+                                        ; (mesh, centre x y z in 1/256 m), +152 + 24v variant v's LOD 0 / 1 / 2 meshes
+; THE TEXTURES AND THE TEXTURED MESHES (2026-11-13): per model #CY_VTXB bytes from #CY_A_VTX - +0 + 16 k kind k's
+; texture (.lpmt in the asset bank; 0 none), +8 + 16 k its mean texel x 256 (r << 20 | g << 10 | b: 0 .. 256 each);
+; +160 + 72 v + 8 k variant v's LOD 0 body mesh of kind k; +448 + 72 a + 8 k axle a's mesh of kind k. Kind 8 is
+; the polygons with no texture (255 in the file), drawn untextured.
+#CY_A_VTX = $807DD400
+#CY_VTXB = $260
+#CY_VKINDS = 9
+#CY_A_VLIST = $807DDA00                 ; this picture's vehicles, 32 bytes each: x z yaw spin (float32), distance (m,
+                                        ; float32), model << 8 | variant, lod
+#CY_VFILES = #CY_LOG                    ; the two files while the set-up makes the meshes, 20 KB each (the log's and the
+                                        ; histograms' place, 40 KB to #CY_FALL: both unused until later in the set-up)
+
+; The vehicle's colours: a model's variants (sRGB; variant 0 keeps the model's own paint)
+DataSection
+CyVehPaint:
+  Data.l -1, $26449A, $AEB0B6, $DCA61E   ; the car: its own red, blue, silver, a taxi's yellow
+  Data.l -1, $2E7A48, 0, 0               ; the bus: its own, green
+EndDataSection
+
+; A corner's baked colour: rgb (sRGB bytes) times the light (ambient and the normal's up part, ny in Q15) and
+; a moonlit tint - or the colour itself for a LIGHT polygon.
+Procedure.i CyVehShade(rgb.i, ny.i, light.i)
+  Protected f.i, r.i, g.i, b.i
+  If light : ProcedureReturn rgb : EndIf
+  f = 150 + (ny * 106) / 32767                     ; 44 .. 256 of 256
+  r = (((rgb >> 16) & 255) * f * 205) >> 16 : g = (((rgb >> 8) & 255) * f * 218) >> 16 : b = ((rgb & 255) * f) >> 8
+  If r > 255 : r = 255 : EndIf
+  If g > 255 : g = 255 : EndIf
+  If b > 255 : b = 255 : EndIf
+  ProcedureReturn (r << 16) | (g << 8) | b
+EndProcedure
+
+; rgb times texture kind k's mean texel (#CY_A_VTX's, model table tm): an untextured corner as bright as a
+; textured one of the same tint.
+Procedure.i CyVehMean(rgb.i, tm.i, k.i)
+  Protected m.i = PeekI(tm + 8 + k * 16)
+  If PeekI(tm + k * 16) = 0 : ProcedureReturn rgb : EndIf
+  ProcedureReturn (((((rgb >> 16) & 255) * ((m >> 20) & 1023)) >> 8) << 16) | (((((rgb >> 8) & 255) * ((m >> 10) & 1023)) >> 8) << 8) | (((rgb & 255) * (m & 1023)) >> 8)
+EndProcedure
+
+; One part of a model's file into the mesh being made (emit = 1) or counted (emit = 0: *cs\vlanes, *cs\vtris):
+; the polygons in level lod (bit lod of their mask), their corners moved by (ox, oy, oz) (1/256 m), PAINT ones
+; in colour paint (-1: their own). A polygon is fanned from its first corner (its corners are consecutive lanes).
+; kind >= 0: only the polygons of that texture kind (8: those with none), their corners the tint the texture
+; multiplies; kind = -1: every kind, each corner the tint times its kind's mean (an untextured level). tm: the
+; model's #CY_A_VTX table.
+; Part k's record in model file f (.lpmv version 2's header): +16 its centre x y z, +28 its
+; polygons, +32 their offset.
+Procedure.i CyVehRec(f.i, k.i)
+  ProcedureReturn f + 32 + PeekL(f + 20) * 32 + k * 36
+EndProcedure
+
+Procedure CyVehPart(f.i, part.i, lod.i, ox.i, oy.i, oz.i, paint.i, emit.i, kind.i, tm.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected n.i, at.i, k.i, c.i, m.i, fl.i, nx.i, ny.i, nz.i, v0.i, v.i, rgb.i, a.i, r.i, pk.i
+  r = CyVehRec(f, part)
+  n = PeekL(r + 28) : at = f + PeekL(r + 32)
+  For k = 1 To n
+    c = PeekB(at) & 255 : m = PeekB(at + 1) & 255 : fl = PeekB(at + 2) & 255
+    nx = PeekW(at + 4) : ny = PeekW(at + 6) : nz = PeekW(at + 8)
+    pk = PeekB(at + 3) & 255 : If pk >= 8 : pk = 8 : EndIf
+    If (m >> lod) & 1 And (kind < 0 Or kind = pk)
+      If emit
+        v0 = -1
+        For a = 0 To c - 1
+          rgb = ((PeekB(at + 12 + a * 14 + 6) & 255) << 16) | ((PeekB(at + 12 + a * 14 + 7) & 255) << 8) | (PeekB(at + 12 + a * 14 + 8) & 255)
+          If (fl & 1) And paint >= 0 : rgb = paint : EndIf
+          If kind < 0 : rgb = CyVehMean(rgb, tm, pk) : EndIf
+          rgb = CyVehShade(rgb, ny, fl & 2)
+          v = LpmMeshVertex(PeekW(at + 12 + a * 14) + ox, PeekW(at + 14 + a * 14) + oy, PeekW(at + 16 + a * 14) + oz, nx, ny, nz, rgb, PeekW(at + 22 + a * 14), PeekW(at + 24 + a * 14))
+          If a = 0 : v0 = v : EndIf
+        Next
+        For a = 1 To c - 2
+          If LpmMeshTriangle(v0, v0 + a, v0 + a + 1) = 0 : *cs\vbad = *cs\vbad + 1 : EndIf
+        Next
+      Else
+        *cs\vlanes = *cs\vlanes + c : *cs\vtris = *cs\vtris + c - 2
+      EndIf
+    EndIf
+    at = at + 12 + c * 14
+  Next
+EndProcedure
+
+; Memory for a vehicle mesh in the scene asset bank: the area above the song first (#WK_RAM + its length ..
+; the bank's end: the scene's while it plays, as the whole bank is), then the one taken below it (#CY_VAREA2
+; bytes, ScSceneAlloc). The mesh is made in `bytes` (lpm_mesh's room for its triangles while it waits) and then
+; only LpmMeshUsed() of it is kept (CyVehTrim): the meshes take ~205 KB, their making ~380. 0: no room.
+#CY_VAREA2 = $30000
+Procedure.i CyVehAlloc(bytes.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected p.i
+  bytes = (bytes + 63) & ~63
+  p = *cs\vtop
+  If p And p + bytes <= *cs\vend : *cs\vreg = 1 : ProcedureReturn p : EndIf
+  p = *cs\v2top
+  If p And p + bytes <= *cs\v2end : *cs\vreg = 2 : ProcedureReturn p : EndIf
+  *cs\vreg = 0
+  ProcedureReturn 0
+EndProcedure
+
+; The mesh just made at ram keeps LpmMeshUsed() bytes of its area; the rest is the next mesh's.
+Procedure CyVehTrim(ram.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected e.i = ram + ((LpmMeshUsed() + 63) & ~63)
+  If *cs\vreg = 1 : *cs\vtop = e : ElseIf *cs\vreg = 2 : *cs\v2top = e : EndIf
+EndProcedure
+
+; A mesh of model file f: axle > 0 that axle alone (about its centre); else level lod in colour paint (LOD 1
+; with the axles' still wheels at their places). kind >= 0: that texture kind's polygons only, as the texture's
+; tint (LOD 0, textured); -1: all, untextured (CyVehPart). Made in the scene asset bank. The mesh; 0 when the kind
+; has no polygons there (not counted bad), or refused (counted bad).
+Procedure.i CyVehMesh(f.i, lod.i, axle.i, paint.i, kind.i, tm.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, e.i, ram.i, bytes.i, np.i = PeekL(f + 8), m.i
+  For e = 0 To 1
+    ; pass 0 counts the lanes and triangles (the area's size); pass 1 makes the mesh there
+    If e
+      bytes = LpmMeshBytes(*cs\vlanes, *cs\vtris)
+      ram = CyVehAlloc(bytes)
+      If *cs\vtris = 0 And kind >= 0 : ProcedureReturn 0 : EndIf
+      If ram = 0 Or *cs\vtris = 0 Or LpmMeshBegin(ram, bytes, 8) = 0 : *cs\vbad = *cs\vbad + 1 : ProcedureReturn 0 : EndIf
+    Else
+      *cs\vlanes = 0 : *cs\vtris = 0
+    EndIf
+    If axle > 0
+      CyVehPart(f, axle, 0, 0, 0, 0, -1, e, kind, tm)
+    Else
+      CyVehPart(f, 0, lod, 0, 0, 0, paint, e, kind, tm)
+      If lod = 1
+        For k = 1 To np - 1
+          CyVehPart(f, k, 1, PeekL(CyVehRec(f, k) + 16), PeekL(CyVehRec(f, k) + 20), PeekL(CyVehRec(f, k) + 24), paint, e, kind, tm)
+        Next
+      EndIf
+    EndIf
+  Next
+  m = LpmMeshEnd()
+  If m = 0 : *cs\vbad = *cs\vbad + 1 : ProcedureReturn 0 : EndIf
+  *cs\vmeshes = *cs\vmeshes + 1
+  CyVehTrim(ram)
+  ScMusicFeed()                                    ; (the song is playing: a mesh is up to ~30 ms of making)
+  ProcedureReturn m
+EndProcedure
+
+; Model file f's texture kinds (+20 their count, +24 the texsize, the 32-byte records from +32: the name) loaded
+; into the asset bank - textures/<kind>_<texsize>.lpmt - with each one's mean texel, into its #CY_A_VTX table tm.
+; I4: every texel's intensity (r = g = b); CI4: its palette entry's colour. 1, or 0 (a texture missing or not one).
+Procedure.i CyVehTextures(f.i, tm.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, i.i, nk.i = PeekL(f + 20), sz.i = PeekL(f + 24), name.s, a.i, n.i, fmt.i, tx.i, c.i, r.i, g.i, b.i, e.i
+  If nk > 8 Or sz < 8 Or sz > 64 : ProcedureReturn 0 : EndIf
+  For k = 0 To nk - 1
+    name = ""
+    For i = 0 To 23
+      c = PeekA(f + 32 + k * 32 + i) & 255
+      If c = 0 : Break : EndIf
+      name = name + ChrA(c)
+    Next
+    a = ScSceneAlloc(64 + (sz * sz) / 2 + 64)
+    If a = 0 : ProcedureReturn 0 : EndIf
+    n = LpmFsLoad("textures/" + name + "_" + Str(sz) + ".lpmt", a, 64 + (sz * sz) / 2 + 64)
+    If n < 64 Or PeekL(a) <> $4C504D54 Or PeekL(a + 8) <> sz Or PeekL(a + 12) <> sz : ProcedureReturn 0 : EndIf
+    fmt = PeekL(a + 4) : tx = a + PeekL(a + 16)
+    r = 0 : g = 0 : b = 0
+    For i = 0 To (sz * sz) / 2 - 1                  ; two 4-bit texels a byte
+      c = PeekA(tx + i) & 255
+      For e = 0 To 1
+        If e = 0 : n = c >> 4 : Else : n = c & 15 : EndIf
+        If PeekL(a + 24)                            ; CI4: the palette's RGBA16 entry
+          n = PeekW(a + PeekL(a + 24) + n * 2) & $FFFF
+          r = r + ((n >> 11) & 31) * 255 / 31 : g = g + ((n >> 6) & 31) * 255 / 31 : b = b + ((n >> 1) & 31) * 255 / 31
+        Else                                        ; I4: the intensity, n x 17
+          r = r + n * 17 : g = g + n * 17 : b = b + n * 17
+        EndIf
+      Next
+    Next
+    n = sz * sz * 255
+    PokeI(tm + k * 16, a)
+    PokeI(tm + 8 + k * 16, (((r * 256 + n / 2) / n) << 20) | (((g * 256 + n / 2) / n) << 10) | ((b * 256 + n / 2) / n))
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; THE SET-UP'S PART: both files read, their textures loaded, every mesh made, the traffic's proof run. 1, or 0.
+Procedure.i CyVehMeshes()
+  Protected *cs.CyState = #CY_STATE
+  Protected t.i, f.i, v.i, k.i, a.i, n.i, nv.i, at.i, tm.i, kk.i
+  *cs\v2top = ScSceneAlloc(#CY_VAREA2) : *cs\v2end = *cs\v2top + #CY_VAREA2       ; (the second area, below the song)
+  If *cs\v2top = 0 : *cs\v2end = 0 : EndIf
+  at = #CY_VFILES | $A0000000
+  For t = 0 To 1
+    If t = 0 : n = LpmFsLoad("data/city_car.lpmv", at, $5000) : Else : n = LpmFsLoad("data/city_bus.lpmv", at, $5000) : EndIf
+    If n < 40 Or PeekL(at) <> $4C504D56 Or PeekL(at + 4) <> 2 Or PeekL(at + 8) < 1 Or PeekL(at + 8) > 5 : *cs\vbad = *cs\vbad + 1 : ProcedureReturn 0 : EndIf
+    a = #CY_A_VEH + t * 256
+    For k = 0 To 31 : PokeQ(a + k * 8, 0) : Next
+    tm = #CY_A_VTX + t * #CY_VTXB
+    For k = 0 To #CY_VTXB / 8 - 1 : PokeQ(tm + k * 8, 0) : Next
+    If CyVehTextures(at, tm) = 0 : *cs\vbad = *cs\vbad + 1 : ProcedureReturn 0 : EndIf
+    PokeI(a, at) : nv = 4 : If t = 1 : nv = 2 : EndIf
+    PokeI(a + 8, nv) : PokeI(a + 16, PeekL(at + 8) - 1)
+    If PeekL(at + 8) - 1 > 2 : *cs\vbad = *cs\vbad + 1 : ProcedureReturn 0 : EndIf
+    For k = 1 To PeekL(at + 8) - 1                  ; the axles (LOD 0 only: drawn turning), a mesh a texture kind
+      For kk = 0 To #CY_VKINDS - 1
+        PokeI(tm + 448 + (k - 1) * 72 + kk * 8, CyVehMesh(at, 0, k, -1, kk, tm))
+      Next
+      PokeL(a + 32 + (k - 1) * 32, PeekL(CyVehRec(at, k) + 16)) : PokeL(a + 36 + (k - 1) * 32, PeekL(CyVehRec(at, k) + 20))
+      PokeL(a + 40 + (k - 1) * 32, PeekL(CyVehRec(at, k) + 24))
+      ScMusicFeed()
+    Next
+    For v = 0 To nv - 1
+      For kk = 0 To #CY_VKINDS - 1                  ; LOD 0: the body a texture kind at a time
+        PokeI(tm + 160 + v * 72 + kk * 8, CyVehMesh(at, 0, 0, PeekL(?CyVehPaint + (t * 4 + v) * 4), kk, tm))
+      Next
+      For k = 1 To 2                                ; LOD 1 and 2: one untextured mesh each
+        PokeI(a + 152 + v * 24 + k * 8, CyVehMesh(at, k, 0, PeekL(?CyVehPaint + (t * 4 + v) * 4), -1, tm))
+      Next
+      ScMusicFeed()
+    Next
+    PokeL(a + 120, PeekL(at + 12)) : PokeL(a + 124, PeekL(at + 16))      ; (its length and width, for the proof)
+    at = at + $5000
+  Next
+  ProcedureReturn Bool(*cs\vbad = 0)
+EndProcedure
+
+; The lane l of line j (an avenue when j & 3 = 0): its side offset from the line's centre (m, + on the right
+; of travel) and its direction (+1 / -1); 0 offset when the line has no such lane.
+Procedure.d CyLaneO(j.i, l.i)
+  If (j & 3) = 0
+    If l < 2 : ProcedureReturn 1.75 : EndIf
+    ProcedureReturn 5.25
+  EndIf
+  If l < 2 : ProcedureReturn 2.0 : EndIf
+  ProcedureReturn 0.0
+EndProcedure
+
+; Slot k of lane l of line j along axis ax (0: the line z = 48 j, travel along x; 1: x = 48 j, along z): 0
+; when empty, else model << 8 | variant | $10000 (from the seed: present 40%, a bus one inner avenue vehicle in 4).
+Procedure.i CyVehSlot(ax.i, j.i, l.i, k.i)
+  Protected h.i = CyHash(ax * 8192 + (j & 4095) + #CY_VSEED, l * 1048576 + (k & $FFFFF))
+  If h % 100 >= #CY_VDENSE : ProcedureReturn 0 : EndIf
+  If (j & 3) = 0 And l < 2 And ((h >> 8) & 3) = 0 : ProcedureReturn $10100 | ((h >> 12) % 2) : EndIf
+  ProcedureReturn $10000 | ((h >> 12) & 3)
+EndProcedure
+
+; THE PROOF (set-up): at an intersection of each kind of line with each (avenue or street, both ways round),
+; every lane of one against every lane of the other, every model a lane may carry, the three slots nearest the
+; crossing each way, over one whole period in steps of 1/50 s: the vehicles' footprints (length x width, from
+; the files) must never overlap. Returns the overlaps (0) - and the combinations tried in *cs\vproofn.
+Procedure.i CyVehProof()
+  Protected *cs.CyState = #CY_STATE
+  Protected ja.i, jb.i, la.i, lb.i, ma.i, mb.i, ka.i, kb.i, st.i, over.i, da.i, db.i
+  Protected t.d, oa.d, ob.d, sa.d, sb.d, ha.d, wa.d, hb.d, wb.d, xa.d, za.d, xb.d, zb.d
+  For ja = 0 To 1
+    For jb = 0 To 1
+      For la = 0 To 3
+        oa = CyLaneO(ja, la) : If oa = 0.0 : Continue : EndIf
+        da = 1 - 2 * (la & 1)
+        For lb = 0 To 3
+          ob = CyLaneO(jb, lb) : If ob = 0.0 : Continue : EndIf
+          db = 1 - 2 * (lb & 1)
+          For ma = 0 To 1
+            If ma = 1 And (ja <> 0 Or la >= 2) : Continue : EndIf
+            For mb = 0 To 1
+              If mb = 1 And (jb <> 0 Or lb >= 2) : Continue : EndIf
+              *cs\vproofn = *cs\vproofn + 1
+              ScMusicFeed()
+              ha = PeekL(#CY_A_VEH + ma * 256 + 120) / 512.0 : wa = PeekL(#CY_A_VEH + ma * 256 + 124) / 512.0
+              hb = PeekL(#CY_A_VEH + mb * 256 + 120) / 512.0 : wb = PeekL(#CY_A_VEH + mb * 256 + 124) / 512.0
+              For st = 0 To 479
+                t = st / 50.0
+                ; A: along x on the line z = 0 (lane on its right: z = da x oa); B: along z on the line x = 0
+                za = da * oa : xb = -db * ob
+                For ka = -1 To 1
+                  xa = ka * #CY_VSLOT + da * #CY_VSPEED * t
+                  For kb = -1 To 1
+                    zb = kb * #CY_VSLOT + 24 + db * #CY_VSPEED * t
+                    If xa - ha < xb + wb And xb - wb < xa + ha And za - wa < zb + hb And zb - hb < za + wa : over = over + 1 : EndIf
+                  Next
+                Next
+              Next
+            Next
+          Next
+        Next
+      Next
+    Next
+  Next
+  ProcedureReturn over
+EndProcedure
+
+; A draw of mesh m at (x, y, z) m turned yaw about y after spin about x (M = T Ry Rx S): the buildings' frame.
+Procedure CyDrawTurned(fr.i, m.i, x.d, y.d, z.d, yaw.d, spin.d)
+  LpmPathPutF(#CY_A_SRT + 12, spin) : LpmPathPutF(#CY_A_SRT + 16, yaw)
+  CyDraw(fr, m, x, y, z)
+  LpmPathPutF(#CY_A_SRT + 12, 0.0) : LpmPathPutF(#CY_A_SRT + 16, 0.0)
+EndProcedure
+
+; A PICTURE'S TRAFFIC: every vehicle in reach and in view, listed (#CY_A_VLIST), then drawn nearest first at
+; its level (the frame fr: the buildings' unlit one; the plain fogged material is set here).
+; IN TWO PARTS (2026-11-18): CyVehList - the CPU's part, before the RDP's gate (S16Draw): the list, nearest first, its
+; levels and the cap - and CyVehDraw. The reach is the fog's (*cs\vreach: CyReachAt). The LOD 1 / 2 vehicles go to the
+; RSP as ONE draw list (they share the frame and the plain fogged material; each its own object block with its yaw):
+; ~1,400 RSP cycles a draw saved (the segments loaded once a list). The textured LOD 0 one stays a draw a piece (a
+; material between its pieces).
+Procedure CyVehList(t.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected ax.i, j.i, l.i, k.i, k0.i, k1.i, s.i, n.i, i.i, best.i, mdl.i
+  Protected o.d, d.d, base.d, s0.d, along.d, x.d, z.d, y.d, dx.d, dy.d, dz.d, e.d, rad.d, yaw.d, dist.d, q.d, vr.d = *cs\vreach
+  n = 0
+  For ax = 0 To 1
+    For j = (1 - ax) * *cs\b0z + ax * *cs\b0x - #CY_VWIN To (1 - ax) * *cs\b0z + ax * *cs\b0x + #CY_VWIN
+      For l = 0 To 3
+        o = CyLaneO(j, l) : If o = 0.0 : Continue : EndIf
+        d = 1 - 2 * (l & 1)
+        base = 24.0 * ax + d * #CY_VSPEED * t
+        If ax = 0 : along = *cs\ex : Else : along = *cs\ez : EndIf
+        k0 = LpmT3dTrunc((along - vr - base) / #CY_VSLOT) - 1 : k1 = LpmT3dTrunc((along + vr - base) / #CY_VSLOT) + 1
+        For k = k0 To k1
+          s = CyVehSlot(ax, j, l, k)
+          If s = 0 : Continue : EndIf
+          mdl = (s >> 8) & 1
+          s0 = k * #CY_VSLOT + base
+          If ax = 0
+            x = s0 : z = 48.0 * j + d * o : yaw = d * 1.5707963267948966
+          Else
+            z = s0 : x = 48.0 * j - d * o : yaw = 0.0 : If d < 0 : yaw = 3.141592653589793 : EndIf
+          EndIf
+          rad = 3.0 : y = 0.8 : If mdl : rad = 6.5 : y = 1.7 : EndIf
+          dx = x - *cs\ex : dy = y - *cs\ey : dz = z - *cs\ez
+          e = dx * *cs\fx + dy * *cs\fy + dz * *cs\fz
+          If e < -rad Or e > vr + rad : Continue : EndIf
+          q = dx * *cs\rx + dy * *cs\ry + dz * *cs\rz : If q < 0 : q = -q : EndIf
+          If q > e * *cs\th + rad * 1.3 : Continue : EndIf
+          q = dx * *cs\ux + dy * *cs\uy + dz * *cs\uz : If q < 0 : q = -q : EndIf
+          If q > e * *cs\tv + rad * 1.3 : Continue : EndIf
+          If n >= #CY_VMAX : *cs\vover = *cs\vover + 1 : Continue : EndIf
+          dist = LpmT3dSqrt(dx * dx + dy * dy + dz * dz)
+          i = #CY_A_VLIST + n * 32
+          LpmPathPutF(i, x) : LpmPathPutF(i + 4, z) : LpmPathPutF(i + 8, yaw)
+          LpmPathPutF(i + 12, #CY_VSPEED * t)                 ; (the distance it has rolled: the wheels' angle)
+          LpmPathPutF(i + 16, dist) : PokeL(i + 20, s & $1FF) : PokeL(i + 24, 2)
+          n = n + 1
+        Next
+      Next
+    Next
+  Next
+  ; nearest first (the levels go to the nearest; and the depth test then rejects more behind them)
+  For i = 0 To n - 2
+    best = i : dist = LpmPathF(#CY_A_VLIST + i * 32 + 16)
+    For k = i + 1 To n - 1
+      If LpmPathF(#CY_A_VLIST + k * 32 + 16) < dist : dist = LpmPathF(#CY_A_VLIST + k * 32 + 16) : best = k : EndIf
+    Next
+    If best <> i
+      For k = 0 To 3
+        s = PeekQ(#CY_A_VLIST + i * 32 + k * 8) : PokeQ(#CY_A_VLIST + i * 32 + k * 8, PeekQ(#CY_A_VLIST + best * 32 + k * 8))
+        PokeQ(#CY_A_VLIST + best * 32 + k * 8, s)
+      Next
+    EndIf
+  Next
+  ; the levels: the #CY_VNEAR nearest within #CY_VLOD0 at LOD 0 (the rest as they are drawn, below)
+  For i = 0 To n - 1
+    ; (none at LOD 0 when the last picture's RSP was at 82% or more: its turning wheels are two more draws)
+    If i < #CY_VNEAR And LpmPathF(#CY_A_VLIST + i * 32 + 16) < #CY_VLOD0 And *cs\vrsp < 82 : PokeL(#CY_A_VLIST + i * 32 + 24, 0) : EndIf
+  Next
+  ; THE CAP, by the RSP's load: the last displayed picture's RSP share (CyLog) - under 75%: #CY_VDRAW; under 82%:
+  ; 8; else 4 (2026-11-13: downtown, with 9 vehicles, one picture read 93% of the 95; the buildings there are the
+  ; RSP's heaviest and a vehicle is ~2-3% of a picture, mostly per draw)
+  k = #CY_VDRAW
+  If *cs\vrsp >= 82 : k = 4 : ElseIf *cs\vrsp >= 75 : k = 8 : EndIf
+  If n > k : *cs\vover = *cs\vover + n - k : n = k : EndIf
+  ; the levels past LOD 0: LOD 1 for the #CY_VMID nearest within #CY_VLOD1, LOD 2 for the rest
+  j = 0
+  For i = 0 To n - 1
+    k = #CY_A_VLIST + i * 32
+    If PeekL(k + 24) = 2 And LpmPathF(k + 16) < #CY_VLOD1 And j < #CY_VMID : PokeL(k + 24, 1) : j = j + 1 : EndIf
+  Next
+  *cs\vn = n
+EndProcedure
+
+; The listed vehicles drawn (CyVehList's, nearest first): the LOD 0 one textured, a draw a piece; the rest one list.
+Procedure CyVehDraw(fr.i)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, n.i = *cs\vn, i.i, lod.i, near.i, a.i, mdl.i, var.i, m.i, bus.i, tm.i, kk.i
+  Protected x.d, z.d, y.d, yaw.d, spin.d, cx.d, cz.d, sy.d, cy.d
+  CyMaterial(0, 0, 0, 0, 1)
+  near = 0 : bus = 0
+  For i = 0 To n - 1
+    a = #CY_A_VLIST + i * 32
+    lod = PeekL(a + 24)
+    mdl = (PeekL(a + 20) >> 8) & 1 : var = PeekL(a + 20) & 255
+    x = LpmPathF(a) : z = LpmPathF(a + 4) : yaw = LpmPathF(a + 8)
+    m = #CY_A_VEH + mdl * 256
+    tm = #CY_A_VTX + mdl * #CY_VTXB
+    If var >= PeekI(m + 8) : var = 0 : EndIf
+    If lod = 0
+      ; TEXTURED (the nearest, within 30 m): the body and each axle a texture kind at a time, each kind's texture
+      ; loaded once for all of its pieces; the plain material again after
+      near = near + 1
+      sy = LpmT3dSin(yaw) : cy = LpmT3dCos(yaw)
+      For kk = 0 To #CY_VKINDS - 1
+        If PeekI(tm + 160 + var * 72 + kk * 8) = 0 And PeekI(tm + 448 + kk * 8) = 0 And PeekI(tm + 520 + kk * 8) = 0 : Continue : EndIf
+        If kk < 8 : CyMaterialLpmt(PeekI(tm + kk * 16)) : Else : CyMaterial(0, 0, 0, 0, 1) : EndIf
+        If PeekI(tm + 160 + var * 72 + kk * 8) : CyDrawTurned(fr, PeekI(tm + 160 + var * 72 + kk * 8), x, 0.0, z, yaw, 0.0) : EndIf
+        For k = 0 To PeekI(m + 16) - 1
+          If PeekI(tm + 448 + k * 72 + kk * 8) = 0 : Continue : EndIf
+          ; the axle's centre turned with the vehicle (Ry: x' = x cos + z sin, z' = -x sin + z cos), its spin the
+          ; distance rolled over the wheel's radius (the axle's height)
+          cx = PeekL(m + 32 + k * 32) / 256.0 : cz = PeekL(m + 40 + k * 32) / 256.0 : y = PeekL(m + 36 + k * 32) / 256.0
+          spin = LpmPathF(a + 12) / y
+          spin = spin - LpmT3dTrunc(spin / 6.283185307179586) * 6.283185307179586
+          CyDrawTurned(fr, PeekI(tm + 448 + k * 72 + kk * 8), x + cx * cy + cz * sy, y, z - cx * sy + cz * cy, yaw, spin)
+        Next
+      Next
+      CyMaterial(0, 0, 0, 0, 1)
+    Else
+      ; on the frame's list (opened at the first; the object block made from #CY_A_SRT with the vehicle's yaw)
+      LpmPathPutF(#CY_A_SRT + 16, yaw)
+      CyListObj(fr, PeekI(m + 152 + var * 24 + lod * 8), x, 0.0, z, 0, 0)
+      LpmPathPutF(#CY_A_SRT + 16, 0.0)
+    EndIf
+    If mdl : bus = bus + 1 : EndIf
+  Next
+  CyListClose()
+  If n > *cs\vmax : *cs\vmax = n : EndIf
+  *cs\vpic = n : If n > 15 : *cs\vpic = 15 : EndIf
+  If near > *cs\vnear : *cs\vnear = near : EndIf
+  If bus > *cs\vbus : *cs\vbus = bus : EndIf
+  *cs\vtot = *cs\vtot + n
+EndProcedure
+
+; THE BEACONS (red, blinking: a slow eased pulse, each its own phase). IN 8 STEPS, A LIST A STEP (2026-11-18): the
+; pulse is the frame's ambient, so it was a frame block and a draw a beacon; now each beacon's pulse is rounded to one of
+; 8 steps (CyBeaconsMake, before the RDP's gate) and each step in use is ONE frame block and ONE draw list of its
+; beacons (CyBeaconsDraw) - at most 8 of each, whatever the towers in view.
+#CY_BSTEPS = 8
+Procedure CyBeaconsMake(t.d)
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, a.i, n.i, q.i, blink.d
+  For k = 0 To *cs\nvis - 1
+    a = #CY_SLOT + PeekL(#CY_VIS + k * 8) * #CY_SLOTB
+    If PeekL(a + 32) And n < 256
+      blink = 0.5 + 0.5 * LpmT3dSin(t * 2.6 + (PeekL(a) * 7 + PeekL(a + 4) * 3))
+      blink = blink * blink * blink
+      q = LpmT3dTrunc(blink * (#CY_BSTEPS - 1) + 0.5)
+      If q < 0 : q = 0 : ElseIf q > #CY_BSTEPS - 1 : q = #CY_BSTEPS - 1 : EndIf
+      PokeL(#CY_A_BEA + n * 4, (q << 16) | k) : n = n + 1
+    EndIf
+  Next
+  *cs\nbea = n
+EndProcedure
+
+Procedure CyBeaconsDraw()
+  Protected *cs.CyState = #CY_STATE
+  Protected q.i, j.i, w.i, a.i, fr.i, amb.d
+  If *cs\nbea = 0 : ProcedureReturn : EndIf
+  CyMaterial(0, 0, 0, 0, 1)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_FOG)
+  LpmT3dLights(0) : LpmT3dEmissive(0, 0, 0)
+  For q = 0 To #CY_BSTEPS - 1
+    fr = 0
+    For j = 0 To *cs\nbea - 1
+      w = PeekL(#CY_A_BEA + j * 4)
+      If (w >> 16) = q
+        If fr = 0
+          amb = 0.25 + 1.5 * q / (#CY_BSTEPS - 1.0)
+          LpmT3dAmbient(amb, amb, amb)
+          fr = CyFrameBlock()
+          If fr = 0 : Break : EndIf
+          If LpmT3dFrame(fr, 0, 1) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : fr = 0 : Break : EndIf
+        EndIf
+        a = #CY_SLOT + PeekL(#CY_VIS + (w & $FFFF) * 8) * #CY_SLOTB
+        If (#CY_DIAG & 8) = 0 : CyListObj(fr, *cs\mesh_beacon, LpmPathF(a + 36), LpmPathF(a + 40), LpmPathF(a + 44), 0, 0) : EndIf
+      EndIf
+    Next
+  Next
+  CyListClose()
+EndProcedure
+
+; n longs at a sorted ascending in place (an insertion sort: the near cells and the squares, a few dozen at most).
+Procedure CySortL(a.i, n.i)
+  Protected j.i, s.i, w.i
+  For j = 1 To n - 1
+    w = PeekL(a + j * 4) : s = j
+    While s > 0
+      If PeekL(a + (s - 1) * 4) <= w : Break : EndIf
+      PokeL(a + s * 4, PeekL(a + (s - 1) * 4)) : s = s - 1
+    Wend
+    PokeL(a + s * 4, w)
+  Next
+EndProcedure
+
+; THE PICTURE (the show's SceneDraw, every 2 fields: 30 a second). FIRST THE CPU'S OWN PART (the camera, the
+; residency, the visible set, the traffic's list, the stars' places, the beacons' steps, the matrices), then the
+; scene's wait at the RDP's gate (CyGateWait: the RDP finishes the last picture meanwhile), then what it sends, in
+; order - FRONT TO BACK (2026-11-18: on the console a pixel that passes its depth test costs ~2.7 times one that fails):
+;   the sky dome and the stars (no depth: one draw, one LpmRdpFillRects);
+;   THE BUILDINGS, an atlas at a time - the atlas with the nearest block first - the nearest first inside it: a
+;   block a list entry, unlit (their light is in their colours: THE LIGHT, BAKED), one frame block for them all;
+;   THE TRAFFIC (one list but the nearest, textured vehicle) and THE BEACONS (a list a pulse step);
+;   THE GROUND last - the cells within the lamps' reach a draw each, nearest first, lit by the moon and their four
+;   lamps (faded with the camera's distance, 35 - 60 m); the rest in runs of the far ground's squares, the squares
+;   nearest first (the moon alone).
+; The picture ends through the queue (S16Setup's kick hook): the CPU does not wait for the RSP at its end.
+; A DRAW IS THE UNIT OF COST (measured 2026-11-12: ~3,000 RSP cycles and ~50 us of CPU before its first
+; vertex), so the picture is made of few: the lamps ride in their blocks' meshes, the far ground is a
+; handful of runs, and nothing has a frame block of its own but the lit ground cells and the beacons' steps.
+CompilerIf #CY_COSTLOG
+; THE COST LOG's line, every 30 pictures (the measuring build alone): t1 the ticks at the hand-over. Microseconds a
+; picture (the sums / the pictures): the loop, its parts, and what is left of the loop (the HUD, the music, the
+; show's wait for a display buffer); blocks made in the second's waits and residencies; the show's CPU / RSP /
+; RDP % (its last second), the late pictures of the second and the waits for room in the RSP's ring (lpm_rq_waits:
+; the draws held by the RSP's pace). An IS-Viewer line is short, so the keys are letters: L the loop, W the fence's
+; wait, C the camera, R the residency, V CyVisible, D the draws, E the end, X the rest; bw / br blocks made in the
+; waits / the residencies; u / s / p the show's CPU / RSP / RDP %; l late pictures; f FPS; q waits for ring room.
+Procedure CyCostLog(t1.i)
+  Protected n.i, k.i, rest.i, late.i
+  cy_cost(6) = cy_cost(6) + LpmTicks() - t1
+  cy_cost(9) = cy_cost(9) + 1
+  n = cy_cost(9)
+  If n < 30 : ProcedureReturn : EndIf
+  late = PeekL(ScRs(16) + #SC_RS_LATE)
+  rest = cy_cost(0) - cy_cost(1) - cy_cost(2) - cy_cost(3) - cy_cost(4) - cy_cost(5) - cy_cost(6)
+  LpmDebugPrint("CYC " + Str(sc_scene_frame) + " L" + Str(LpmMicrosFromTicks(cy_cost(0)) / n) + " W" + Str(LpmMicrosFromTicks(cy_cost(1)) / n) + " C" + Str(LpmMicrosFromTicks(cy_cost(2)) / n) + " R" + Str(LpmMicrosFromTicks(cy_cost(3)) / n) + " V" + Str(LpmMicrosFromTicks(cy_cost(4)) / n) + " D" + Str(LpmMicrosFromTicks(cy_cost(5)) / n) + " E" + Str(LpmMicrosFromTicks(cy_cost(6)) / n) + " X" + Str(LpmMicrosFromTicks(rest) / n) + " bw" + Str(cy_cost(7)) + " br" + Str(cy_cost(8)) + " u" + Str(sc_cpu) + " s" + Str(sc_rsp) + " p" + Str(sc_rdp) + " l" + Str(late - cy_cost(12)) + " f" + Str(sc_fps) + " q" + Str(lpm_rq_waits - cy_cost(13)) + " r" + Str(cy_cost(15)))
+  cy_cost(12) = late : cy_cost(13) = lpm_rq_waits : cy_cost(15) = 0
+  For k = 0 To 9 : cy_cost(k) = 0 : Next
+EndProcedure
+CompilerEndIf
+CompilerIf #CY_RSPBENCH
+;THE RSP BENCH (#CY_RSPBENCH, a measuring build, 2026-11-16; 0 shipped): this times the RSP ALONE on one fixed picture
+; (the camera frozen at field #CY_RB_AT), each job 7 times, the median printed on the IS-Viewer ("RSB ..."), "DONE" on
+; screen at the end. THE T3D JOBS: the picture is built as usual (pass 1, run to its end), then its commands - still in
+; the RSP's ring at 0 .. w1 (the ring wrapped to 0 before the build) - are run AGAIN from a standing start: the RSP
+; idle, the RDP idle, nothing from the CPU in the way. Timed from the wake to the fence after them (the RSP), and to
+; the RDP's end. Jobs: 1 the picture as drawn (the RDP draws the city's triangles: Z, textured RGBA16, fog);
+; 2 the same with an EMPTY SCISSOR (the RDP rejects every triangle: the RSP's own work); 3 every triangle culled
+; (both faces: the vertices, the culls and the draws' fixed costs, no set-up, nothing to the RDP).
+; THE SONG JOBS: one buffer of Warden's March (20 blocks, 32 ms at 20 kHz: MIX_SYN + MIX_RUN + MIX_REV), its CPU
+; part (WmBlock) made first, timed from LpmMixerSubmit to the RSP's end: 4 with the RDP idle; 5 while the RDP draws a
+; long list in the city's mode (full-screen textured RGBA16 rectangles, Z compare and update, fog blend).
+
+; Ticks until the RDP has done everything given: nothing pending, CURRENT = END (the lists end in SYNC_PIPEs, so
+; the last is fetched as the drawing ends), then up to 2 ms for PIPE BUSY to fall (it may wait for a SYNC_FULL).
+Procedure.i CyRbRdpIdle()
+  Protected t0.i, t1.i
+  t0 = LpmTicks()
+  While (PeekL(#CY_DPC_ST) & $600) Or (PeekL(#CY_DPC_CUR) & $FFFFFF) <> (PeekL(#CY_DPC_END) & $FFFFFF) : Wend
+  t1 = LpmTicks()
+  While (PeekL(#CY_DPC_ST) & $20) And LpmTicks() - t1 < 93750 : Wend
+  ProcedureReturn t1 - t0
+EndProcedure
+
+; The median of job j's 7 (array a: 0 the RSP's, 1 the RDP's), in ticks.
+Procedure.i CyRbMedian(j.i, a.i)
+  Protected i.i, k.i, x.i
+  For i = 0 To #CY_RB_REPS - 1
+    If a = 0 : cy_rb_s(i) = cy_rb_t(j * 8 + i) : Else : cy_rb_s(i) = cy_rb_r(j * 8 + i) : EndIf
+  Next
+  For i = 1 To #CY_RB_REPS - 1
+    k = i
+    While k > 0 And cy_rb_s(k - 1) > cy_rb_s(k)
+      x = cy_rb_s(k) : cy_rb_s(k) = cy_rb_s(k - 1) : cy_rb_s(k - 1) = x : k = k - 1
+    Wend
+  Next
+  ProcedureReturn cy_rb_s(#CY_RB_REPS / 2)
+EndProcedure
+
+; A long list for the RDP in the city's mode: 12 full-screen textured rectangles (an atlas, RGBA16), Z compared and
+; written, fog-blended - ~30 ms of drawing - then SYNC_PIPEs, so its last word is fetched as the drawing ends.
+Procedure CyRbHold()
+  Protected k.i
+  LpmRdpZBuffer(#CY_Z)
+  LpmRdpDepth(#LPM_Z_ON)
+  CyMaterial(#CY_TEX, 32, 64, #LPM_TEX_WRAP, 1)
+  For k = 1 To 12 : LpmRdpTextureRectPortable(0, 0, 320, 240, 0, 0, 1024, 1024) : Next
+  For k = 1 To 40 : LpmRdpCmd($27000000, 0) : Next
+  LpmRspqRdpFlush(sc_rq)
+  LpmRspqSync()
+  LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure
+
+; One buffer of the song, timed (jobs 4 and 5).
+Procedure CyRbSong(j.i)
+  Protected k.i, t0.i, t1.i, t2.i
+  LpmRspqSync() : CyRbRdpIdle()
+  If LpmMixerFree() = 0 : ProcedureReturn : EndIf
+  wmRecAt = LpmMixerSynthRecs()
+  For k = 0 To (wmBlocks / 2) - 1 : WmBlock(k) : Next
+  If j = 5 : CyRbHold() : EndIf
+  t0 = LpmTicks()
+  If LpmMixerSubmit() <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  LpmRspqSync()
+  t1 = LpmTicks()
+  t2 = t1 + CyRbRdpIdle()
+  sc_song_made = sc_song_made + 1
+  cy_rb_t(j * 8 + cy_rb_rep) = t1 - t0 : cy_rb_r(j * 8 + cy_rb_rep) = t2 - t0
+  LpmDebugPrint("RSB f" + Str(sc_scene_frame) + " j" + Str(j) + " r" + Str(cy_rb_rep) + " rsp " + Str(LpmMicrosFromTicks(t1 - t0)) + " us, rdp left " + Str(LpmMicrosFromTicks(t2 - t1)) + " us")
+  cy_rb_rep = cy_rb_rep + 1
+EndProcedure
+
+; At S16Draw's start: the bench's picture set up (jobs 1-3) or run (jobs 4-5).
+Procedure CyRbStart()
+  Protected j.i
+  If cy_rb_done Or sc_scene_frame < #CY_RB_AT : ProcedureReturn : EndIf
+  If cy_rb_on = 0
+    cy_rb_on = 1 : sc_song = 0 : cy_rb_n = 0 : cy_rb_rep = 0 : cy_rb_job = 0
+    LpmDebugPrint("RSB start: field " + Str(sc_scene_frame) + ", camera frozen at field " + Str(#CY_RB_AT))
+  EndIf
+  j = cy_rb_job
+  If j >= 1 And j <= 3
+    LpmRspqSync() : CyRbRdpIdle()
+    LpmRspqRoom(#LPM_RSPQ_SIZE - 16)              ; the ring wrapped to 0: the picture's commands at 0 .. w1
+    lpm_rq_room = 0
+    If j = 2 : LpmRdpScissor(0, 0, 0, 0) : EndIf
+    If j = 3 : cy_rb_cull = 1 : EndIf
+  ElseIf j >= 4
+    CyRbSong(j)
+  EndIf
+EndProcedure
+
+; At the hand-over: the picture's commands run again from a standing start and timed (jobs 1-3); the count of bench
+; pictures moved on; at the end the medians and DONE.
+Procedure CyRbHandOver()
+  Protected *cs.CyState = #CY_STATE
+  Protected j.i = cy_rb_job, w1.i, t0.i, t1.i, t2.i, f.i, k.i, d.i, x.s, x0.i
+  If cy_rb_on = 0 Or cy_rb_done : ProcedureReturn : EndIf
+  If j >= 1 And j <= 3
+    w1 = lpm_rq_wr
+    LpmRspqSync()
+    If w1 > 16 And ((PeekL(#LPM_RSPQ_RING) >> 16) & 255) = #T3D_DUMP
+      LpmRdpSyncFullWait()
+      CyRbRdpIdle()
+      x0 = PeekL(#LPM_RSPQ_RING)                  ; the picture's first word: the wrap below puts the ring's 0 there
+      LpmRspqRoom(#LPM_RSPQ_SIZE - 16)
+      If lpm_rq_wr = 0 And LpmRspqRead() = 0
+        PokeL(#LPM_RSPQ_RING, x0)                 ; (the zero-terminated ring, 2026-11-17) given back: the RSP, at 0
+        lpm_rq_wr = w1 : lpm_rq_room = 0          ;   and asleep, reads the picture again when the fence wakes it
+        t0 = LpmTicks()
+        f = LpmRspqFence()
+        While LpmRspqFenceDone(f) = 0 : Wend
+        t1 = LpmTicks()
+        t2 = t1 + CyRbRdpIdle()
+        cy_rb_t(j * 8 + cy_rb_rep) = t1 - t0 : cy_rb_r(j * 8 + cy_rb_rep) = t2 - t0
+        x = ""
+        For k = 0 To 3
+          d = PeekL(#CY_DUMP + *cs\slot * 32 + 16 + k * 4) - PeekL(#CY_DUMP + *cs\slot * 32 + k * 4)
+          x = x + " " + Str(d)
+        Next
+        LpmDebugPrint("RSB f" + Str(sc_scene_frame) + " j" + Str(j) + " r" + Str(cy_rb_rep) + " rsp " + Str(LpmMicrosFromTicks(t1 - t0)) + " us, rdp " + Str(LpmMicrosFromTicks(t2 - t0)) + " us; ring " + Str(w1) + " B, objs " + Str(*cs\objs) + ", draws " + Str(*cs\drawn) + ", frames " + Str(*cs\frames) + ", dump" + x)
+        If j = 1 And cy_rb_rep = 0
+          ; THE LANE CENSUS (CyRbCensus): a line a kind - draws, lanes transformed, triangles drawn, lanes the
+          ; drawn batches reach, vertices made, exact repeats among them
+          For k = 0 To 5
+            LpmDebugPrint("RSB LANES kind " + Str(k) + " draws " + Str(cy_rb_ln(k * 8)) + " lanes " + Str(cy_rb_ln(k * 8 + 1)) + " tris " + Str(cy_rb_ln(k * 8 + 2)) + " reached " + Str(cy_rb_ln(k * 8 + 3)) + " made " + Str(cy_rb_ln(k * 8 + 4)) + " repeats " + Str(cy_rb_ln(k * 8 + 5)))
+          Next
+        EndIf
+        cy_rb_rep = cy_rb_rep + 1
+      Else
+        LpmDebugPrint("RSB j" + Str(j) + " skipped: the ring did not wrap")
+      EndIf
+    Else
+      LpmDebugPrint("RSB j" + Str(j) + " skipped: the picture's commands wrapped (" + Str(w1) + ")")
+    EndIf
+    If j = 2 : LpmRdpScissor(0, 0, lpm_rdp_w, lpm_rdp_h) : EndIf
+    cy_rb_cull = 0
+  EndIf
+  If j = 0
+    cy_rb_n = cy_rb_n + 1
+    If cy_rb_n >= #CY_RB_WARM : cy_rb_job = 1 : cy_rb_rep = 0 : EndIf
+  ElseIf cy_rb_rep >= #CY_RB_REPS
+    cy_rb_job = j + 1 : cy_rb_rep = 0
+  EndIf
+  If cy_rb_job > #CY_RB_JOBS
+    For k = 1 To #CY_RB_JOBS
+      d = CyRbMedian(k, 0)
+      LpmDebugPrint("RSB MEDIAN j" + Str(k) + " rsp " + Str(LpmMicrosFromTicks(d)) + " us = " + Str(d * 4 / 3) + " RCP cycles; rdp end " + Str(LpmMicrosFromTicks(CyRbMedian(k, 1))) + " us")
+    Next
+    LpmDebugPrint("RSB DONE")
+    cy_rb_done = 1
+  EndIf
+EndProcedure
+CompilerEndIf
+Procedure S16Draw()
+  Protected *cs.CyState = #CY_STATE
+  Protected t0.i, t1.i, t.d, k.i, i.i, j.i, bx.i, bz.i, b0x.i, b0z.i, a.i, f.i, atl.i, cur.i
+  Protected dx.d, dz.d, dy.d, d.d, x.d, y.d, z.d, e.d, fade.d
+  Protected fr.i, frg.i, frl.i, frk.i, sbx.i, sbz.i, vis.i, near.i, run0.i, rr.i, n.i
+  Protected d0.i, d1.i, d2.i, d3.i, d4.i, l0.i, l1.i
+  If *cs\ok = 0
+    LpmRdpModeFill(LpmRgb16(40, 0, 0)) : LpmRdpFillRect(0, 0, 320, 240) : ScHealth(0) : ProcedureReturn
+  EndIf
+  ; this half's frame and object blocks were last used two pictures ago: their draws done, their counts in
+  ; (the wait is the RSP's lead: the CPU makes wanted blocks in it, and it is not the picture's build)
+  CompilerIf #CY_COSTLOG
+    t1 = LpmTicks() : k = *cs\gen
+    If cy_cost(10) : cy_cost(0) = cy_cost(0) + t1 - cy_cost(10) : EndIf
+    cy_cost(10) = t1
+  CompilerEndIf
+  CompilerIf #CY_RSPBENCH : CyRbStart() : CompilerEndIf
+  CyWait(PeekI(#CY_A_FENCE + (*cs\slot) * 8))
+  t0 = LpmTicks()
+  CompilerIf #CY_COSTLOG
+    cy_cost(1) = cy_cost(1) + t0 - t1 : cy_cost(7) = cy_cost(7) + *cs\gen - k
+  CompilerEndIf
+  If PeekI(#CY_A_FENCE + (*cs\slot) * 8)
+    *cs\tris = PeekL(#CY_DUMP + *cs\slot * 32 + 16) - PeekL(#CY_DUMP + *cs\slot * 32)
+    If *cs\tris > *cs\tmax : *cs\tmax = *cs\tris : EndIf
+  EndIf
+  *cs\frames = 0 : *cs\objs = 0 : *cs\drawn = 0
+  cy_lst = #CY_LISTS + *cs\slot * #CY_LISTB : cy_lend = cy_lst + #CY_LISTB : cy_lcur = 0
+  ; THE CAMERA: this picture's time (the field it goes up at), and 1 s ahead for the residency
+  CompilerIf #CY_SONGAT
+    t = (sc_scene_frame - #CY_SONGAT) / 60.0 : If t < 0.0 : t = 0.0 : EndIf : *cs\t = t
+  CompilerElse
+    t = sc_scene_frame / 60.0 : *cs\t = t
+    CompilerIf #CY_RSPBENCH
+      If sc_scene_frame >= #CY_RB_AT : t = #CY_RB_AT / 60.0 : *cs\t = t : EndIf
+    CompilerEndIf
+  CompilerEndIf
+  CyReachAt(t)                                   ; (the fog and every distance that follows it: the slow stretch's nearer fog)
+  CyEye(#CY_PATH2, t + #CY_AHEAD)
+  *cs\afx = LpmPathF(#CY_CAM + 12) - *cs\ax : *cs\afy = LpmPathF(#CY_CAM + 16) - *cs\ay : *cs\afz = LpmPathF(#CY_CAM + 20) - *cs\az
+  d = LpmT3dSqrt(*cs\afx * *cs\afx + *cs\afy * *cs\afy + *cs\afz * *cs\afz) : If d < 0.001 : d = 0.001 : EndIf
+  *cs\afx = *cs\afx / d : *cs\afy = *cs\afy / d : *cs\afz = *cs\afz / d
+  d = LpmT3dSqrt(*cs\afx * *cs\afx + *cs\afz * *cs\afz) : If d < 0.001 : d = 0.001 : EndIf
+  *cs\arx = -*cs\afz / d : *cs\arz = *cs\afx / d
+  ; (CyCamera's own CyEye leaves this picture's eye in ax ay az: the eye 1 s ahead is kept and put back -
+  ; until 2026-11-12 the residency looked "ahead" from where the camera stood, and most blocks were made
+  ; in the picture that first drew them)
+  x = *cs\ax : y = *cs\ay : z = *cs\az
+  CyCamera(t)
+  *cs\ax = x : *cs\ay = y : *cs\az = z
+  CyCamInt(#CY_CAMI, 0.0) : CyCamInt(#CY_CAMI + 64, 0.15) : CyCamAhead(#CY_CAMI + 128, 0.35)
+  ; the motion step: where last picture's target (its centre) is now, in pixels
+  If *cs\have_prev
+    dx = *cs\ptx - *cs\ex : dy = *cs\pty - *cs\ey : dz = *cs\ptz - *cs\ez
+    e = dx * *cs\fx + dy * *cs\fy + dz * *cs\fz
+    If e > 0.1
+      x = (dx * *cs\rx + dy * *cs\ry + dz * *cs\rz) / e * 120.0 / *cs\tv
+      y = (dx * *cs\ux + dy * *cs\uy + dz * *cs\uz) / e * 120.0 / *cs\tv
+      sc_step = LpmT3dTrunc(LpmT3dSqrt(x * x + y * y) + 0.5)
+    EndIf
+  EndIf
+  *cs\ptx = *cs\tx : *cs\pty = *cs\ty : *cs\ptz = *cs\tz : *cs\have_prev = 1
+  k = *cs\gen : t1 = LpmTicks()
+  CompilerIf #CY_COSTLOG : cy_cost(2) = cy_cost(2) + t1 - t0 : CompilerEndIf
+  CyResident(0)
+  *cs\fgen = *cs\gen - k : *cs\res_us = LpmMicrosFromTicks(LpmTicks() - t1)
+  CompilerIf #CY_COSTLOG : cy_cost(3) = cy_cost(3) + LpmTicks() - t1 : cy_cost(8) = cy_cost(8) + *cs\fgen : t1 = LpmTicks() : CompilerEndIf
+  CyVisible()
+  CompilerIf #CY_COSTLOG : cy_cost(4) = cy_cost(4) + LpmTicks() - t1 : t1 = LpmTicks() : CompilerEndIf
+  b0x = *cs\b0x : b0z = *cs\b0z
+  ; THE CPU'S PART THAT NEEDS NEITHER THE RDP NOR THE QUEUE, before the gate (2026-11-18): the traffic's list, the stars'
+  ; places, the beacons' steps, the matrices - done while the RDP still draws the last picture
+  If (#CY_DIAG & 32) = 0 : CyVehList(t) : Else : *cs\vn = 0 : EndIf
+  If (#CY_DIAG & 16) = 0 : CyStarsMake() : Else : *cs\nstar = 0 : EndIf
+  CyBeaconsMake(t)
+  LpmT3dPerspective(0, *cs\fov, 320.0 / 240.0, #CY_NEAR * 16.0, #CY_FAR * 16.0)
+  LpmT3dLookAt(1, *cs\ex * 16.0, *cs\ey * 16.0, *cs\ez * 16.0, *cs\tx * 16.0, *cs\ty * 16.0, *cs\tz * 16.0, *cs\ux, *cs\uy, *cs\uz)
+  LpmT3dFog(#T3D_FOG_LINEAR, *cs\fog0 * 16.0, *cs\far * 16.0)
+  ; THE RDP'S GATE (CyGateWait): a wanted block and the song while the RDP finishes the last picture, else asleep
+  CompilerIf #CY_RSPBENCH = 0
+    CyGateWait()
+  CompilerElse
+    *cs\gate = 0
+  CompilerEndIf
+  LpmRspqCmd(sc_rq, #T3D_DUMP, (#CY_DUMP + *cs\slot * 32 - 640) & $FFFFFF, 0, 0)
+  ; THE SKY: unlit, unfogged, no depth, round the eye; then the stars over it
+  LpmT3dLights(0) : LpmT3dAmbient(1.0, 1.0, 1.0) : LpmT3dEmissive(0, 0, 0)
+  LpmT3dFlags(#T3D_F_SHADE)
+  frk = CyFrameBlock()
+  If frk And LpmT3dFrame(frk, 0, 1) = 0 : frk = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+  LpmRdpZBuffer(#CY_Z) : LpmRdpZClear()
+  LpmRdpDepth(#LPM_Z_OFF)
+  CyMaterial(0, 0, 0, 0, 0)
+  If (#CY_DIAG & 1) = 0 : CyDraw(frk, *cs\mesh_sky, *cs\ex, *cs\ey, *cs\ez) : EndIf
+  CyStarsDraw()
+  ; the two shared frames: unlit (the buildings: their light is in their colours), the far ground's (the moon)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpSyncPipe() : LpmRdpCmd($38000000, (#CY_FOG_RGB << 8) | $FF)          ; the fog's colour
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_FOG)
+  LpmT3dAmbient(1.0, 1.0, 1.0) : LpmT3dEmissive(0, 0, 0) : LpmT3dLights(0)
+  frl = CyFrameBlock()
+  If frl And LpmT3dFrame(frl, 0, 1) = 0 : frl = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_FOG)
+  CyLights(0, 0, 0.0)
+  frg = CyFrameFor(1)
+  ; THE BUILDINGS, an atlas at a time (one texture load each), the nearest first - or THE REPLAY: the same set of
+  ; blocks as this half's last picture, its lists sent again (CyReplaySame, LpmT3dListAgain)
+  cur = -1
+  rr = #CY_RPL + *cs\slot * #CY_RPLB
+  If (#CY_DIAG & 4) = 0 And frl And CyReplaySame(rr)
+    For j = 0 To PeekL(rr + 4) - 1
+      atl = PeekL(rr + 16 + j * 8)
+      If atl <> cur : CyMaterial(#CY_TEX + atl * 4096, 32, 64, #LPM_TEX_WRAP, 1) : cur = atl : EndIf
+      a = PeekL(rr + 20 + j * 8)
+      If LpmT3dListAgain(sc_rq, a, frl) = 0 : *cs\draw_bad = *cs\draw_bad + 1 : EndIf
+      *cs\drawn = *cs\drawn + PeekL(a + 4)
+    Next
+    cy_lst = PeekL(rr + 8)
+    CompilerIf #CY_COSTLOG : cy_cost(15) = cy_cost(15) + 1 : CompilerEndIf
+  Else
+    PokeL(rr, 0) : PokeL(rr + 4, 0) : cy_rbad = 0 : cy_rrec = rr
+    For k = 0 To *cs\nvis - 1
+      i = PeekL(#CY_A_SORT + k * 4)
+      j = PeekL(#CY_VIS + (i & 255) * 8)
+      a = #CY_SLOT + j * #CY_SLOTB
+      atl = PeekL(a + 20) & 3                    ; (the block's atlas: the order's top bits are the atlas's rank, CyVisible)
+      If atl <> cur
+        CyListClose()
+        cy_ratl = atl
+        CyMaterial(#CY_TEX + atl * 4096, 32, 64, #LPM_TEX_WRAP, 1) : cur = atl
+      EndIf
+      If (#CY_DIAG & 4) = 0 : CyListObjOb(frl, PeekL(a + 12), #CY_SOB + j * #T3D_OBJECT_BYTES, 0, 0) : EndIf
+      PokeL(rr + 160 + k * 4, (j << 16) | (PeekL(a + 60) & $FFFF))
+    Next
+    CyListClose()
+    cy_rrec = 0
+    If cy_rbad = 0 And frl And (#CY_DIAG & 4) = 0 : PokeL(rr + 8, cy_lst) : PokeL(rr, *cs\nvis) : EndIf
+  EndIf
+  d0 = *cs\drawn
+  ; FRONT TO BACK (2026-11-18; on the console a pixel that passes its depth test costs ~2.7 times one that fails, run
+  ; 58): after the buildings what stands in front of the ground - THE TRAFFIC (the buildings' unlit frame: the
+  ; vehicles' light is in their colours too; the LOD 1 / 2 ones one list) and THE BEACONS (a list a pulse step) - then
+  ; THE GROUND last, nearest first: a lot under a building, a road behind a bus, fails its test.
+  If (#CY_DIAG & 32) = 0 : CyVehDraw(frl) : EndIf
+  d1 = *cs\drawn
+  CyBeaconsDraw()
+  d2 = *cs\drawn
+  ; THE GROUND: the cells within the lamps' reach, each lit by its own four lamps, the nearest first ...
+  CyMaterial(#CY_TEX + 4 * 4096, 32, 32, #LPM_TEX_MIRROR, 1)
+  n = 0
+  For bz = b0z - 3 To b0z + 3
+    For bx = b0x - 3 To b0x + 3
+      If PeekL(#CY_TAB + ((bz - b0z + #CY_WIN) * (2 * #CY_WIN + 1) + (bx - b0x + #CY_WIN)) * #CY_TABB + 16) & 4
+        dx = bx * 48.0 + 24.0 - *cs\ex : dz = bz * 48.0 + 24.0 - *cs\ez
+        PokeL(#CY_A_NC + n * 4, (LpmT3dTrunc(dx * dx + dz * dz) << 8) | ((bz - b0z + 3) * 7 + (bx - b0x + 3))) : n = n + 1
+      EndIf
+    Next
+  Next
+  CySortL(#CY_A_NC, n)
+  For k = 0 To n - 1
+    i = PeekL(#CY_A_NC + k * 4) & 255
+    bx = b0x - 3 + i % 7 : bz = b0z - 3 + i / 7
+    dx = bx * 48.0 + 24.0 - *cs\ex : dz = bz * 48.0 + 24.0 - *cs\ez
+    fade = CyLampFade(LpmT3dSqrt(dx * dx + dz * dz + *cs\ey * *cs\ey))
+    CyLights(bx, bz, fade)
+    fr = CyFrameFor(1)
+    If (#CY_DIAG & 2) = 0 : CyDraw(fr, PeekI(#CY_A_MESH_GROUND + (CyGroundVariant(bx, bz)) * 8), bx * 48.0, 0.0, bz * 48.0) : EndIf
+  Next
+  d3 = *cs\drawn
+  ; ... and the rest in runs of the far ground's squares (a square's cells 0 - 15: a run goes on over cells
+  ; out of view, and ends before a lit one), the squares nearest first
+  n = 0
+  sbz = (b0z - #CY_WIN) & ~3
+  While sbz <= b0z + #CY_WIN
+    sbx = (b0x - #CY_WIN) & ~3
+    While sbx <= b0x + #CY_WIN
+      dx = sbx * 48.0 + 96.0 - *cs\ex : dz = sbz * 48.0 + 96.0 - *cs\ez
+      PokeL(#CY_A_SQ + n * 4, (LpmT3dTrunc(dx * dx + dz * dz) << 8) | ((sbz - ((b0z - #CY_WIN) & ~3)) / 4 * 8 + (sbx - ((b0x - #CY_WIN) & ~3)) / 4))
+      n = n + 1
+      sbx = sbx + 4
+    Wend
+    sbz = sbz + 4
+  Wend
+  CySortL(#CY_A_SQ, n)
+  For k = 0 To n - 1
+    i = PeekL(#CY_A_SQ + k * 4) & 255
+    sbx = ((b0x - #CY_WIN) & ~3) + (i & 7) * 4 : sbz = ((b0z - #CY_WIN) & ~3) + (i >> 3) * 4
+      ; (the square's cells in view and the lit ones, then its runs)
+      vis = 0 : near = 0
+      For j = 0 To 3
+        bz = sbz + j
+        If bz >= b0z - #CY_WIN And bz <= b0z + #CY_WIN
+          For i = 0 To 3
+            bx = sbx + i
+            If bx >= b0x - #CY_WIN And bx <= b0x + #CY_WIN
+              f = PeekL(#CY_TAB + ((bz - b0z + #CY_WIN) * (2 * #CY_WIN + 1) + (bx - b0x + #CY_WIN)) * #CY_TABB + 16)
+              If f & 4
+                near = near | (1 << (j * 4 + i))
+              ElseIf f & 2
+                vis = vis | (1 << (j * 4 + i))
+              EndIf
+            EndIf
+          Next
+        EndIf
+      Next
+      i = 0
+      While vis And i < 16
+        If vis & (1 << i)
+          run0 = i : j = i
+          While i < 16
+            If near & (1 << i) : Break : EndIf
+            If vis & (1 << i) : j = i : EndIf
+            i = i + 1
+          Wend
+          If (#CY_DIAG & 2) = 0 : CyListObj(frg, PeekL(#CY_GVIEW + (16 * run0 + j) * 4), sbx * 48.0, 0.0, sbz * 48.0, 0, 0) : EndIf
+        Else
+          i = i + 1
+        EndIf
+      Wend
+  Next
+  CyListClose()
+  d4 = *cs\drawn
+  LpmT3dTexture(0)
+  LpmRdpSyncPipe()
+  LpmRspqCmd(sc_rq, #T3D_DUMP, (#CY_DUMP + *cs\slot * 32 + 16 - 640) & $FFFFFF, 0, 0)
+  PokeI(#CY_A_FENCE + (*cs\slot) * 8, LpmT3dRdpFlush(sc_rq))   ; (copied into the 3D pipeline's buffers: lpm_t3d.n64)
+  CompilerIf #CY_RSPBENCH
+    CyRbHandOver()
+    ; DONE HOLDS (2026-11-16: a measuring cart stops on DONE and stays):
+    ; the scene's clock is held below its end, so the show never moves on or loads the scene again
+    If cy_rb_done : sc_scene_frame = #CY_RB_AT + 200 : EndIf
+  CompilerEndIf
+  CompilerIf #CY_COSTLOG : cy_cost(5) = cy_cost(5) + LpmTicks() - t1 : t1 = LpmTicks() : CompilerEndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  CompilerIf #CY_RSPBENCH
+    ; THE BENCH'S SCREEN (2026-11-17, console run 44: no DONE showed, only a still picture). The text
+    ; needs ScTextMode: the RDP is still in the city's 3D mode here (combiner TEXEL0 x SHADE, the fog blender), where a
+    ; text rectangle has no shade and draws nothing visible. Drawn after the timed hand-over (CyRbHandOver above) and
+    ; finished before the next is timed (CyRbStart waits for the RSP and the RDP to be idle), so the jobs are unchanged.
+    If cy_rb_done
+      ScTextMode()
+      ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "RSP BENCH DONE (IS-Viewer: RSB lines)", $80FF80)
+    ElseIf cy_rb_on
+      ScTextMode()
+      ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "RSP BENCH RUNNING - camera held", $FFE080)
+    EndIf
+  CompilerEndIf
+  *cs\slot = 1 - *cs\slot
+  *cs\frame = *cs\frame + 1
+  t0 = LpmMicrosFromTicks(LpmTicks() - t0 - *cs\gate)          ; (the build: the wait at the RDP's gate is the RDP's lead)
+  CompilerIf #CY_DLOG
+    l0 = 0 : l1 = 0
+    For k = 0 To *cs\nvis - 1
+      a = #CY_SLOT + PeekL(#CY_VIS + k * 8) * #CY_SLOTB
+      If PeekL(a + 8) = 0 : l0 = l0 + 1 : ElseIf PeekL(a + 8) = 1 : l1 = l1 + 1 : EndIf
+    Next
+    If *cs\logn < #CY_LOGN
+      a = #CY_DLOGA + *cs\logn * 16
+      PokeW(a, sc_scene_frame) : PokeB(a + 2, *cs\nvis) : PokeB(a + 3, l0) : PokeB(a + 4, l1)
+      ; (the same row as before 2026-11-18: lit cells, far runs, vehicles, beacons - drawn now vehicles, beacons, cells, runs)
+      PokeB(a + 5, d3 - d2) : PokeB(a + 6, d4 - d3) : PokeB(a + 7, d1 - d0) : PokeB(a + 8, d2 - d1) : PokeB(a + 9, *cs\drawn)
+    EndIf
+  CompilerEndIf
+  *cs\idle = 0
+  If t0 < 15000 : *cs\idle = 2 : ElseIf t0 < 22000 : *cs\idle = 1 : EndIf
+  CyLog(t0)
+  *cs\mk = 0
+  CompilerIf #CY_COSTLOG
+    If cy_cost(14) = 0 : CyCostLog(t1) : EndIf
+    ; DONE HOLDS: the flight logged to its end, then the last picture kept, the clock
+    ; held below the scene's end - no new flight, no loop
+    If sc_scene_frame >= #S16_FIELDS - 8
+      If cy_cost(14) = 0 : cy_cost(14) = 1 : LpmDebugPrint("CYC DONE") : EndIf
+      sc_scene_frame = #S16_FIELDS - 8
+      ScTextMode()                              ; (the RDP is still in the city's 3D mode: without it the text draws nothing visible)
+      ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "COST LOG DONE (IS-Viewer: CYC lines)", $80FF80)
+    EndIf
+  CompilerEndIf
+  If sc_scene_frame >= 60
+    If t0 > *cs\build_max : *cs\build_max = t0 : *cs\build_at = *cs\frame : *cs\build_gen = *cs\fgen : *cs\build_res = *cs\res_us : EndIf
+    If sc_cpu > *cs\cpu_max : *cs\cpu_max = sc_cpu : EndIf
+    If sc_rsp > *cs\rsp_max : *cs\rsp_max = sc_rsp : EndIf
+    If sc_rdp > *cs\rdp_max : *cs\rdp_max = sc_rdp : EndIf
+    *cs\cpu_sum = *cs\cpu_sum + sc_cpu : *cs\rsp_sum = *cs\rsp_sum + sc_rsp : *cs\rdp_sum = *cs\rdp_sum + sc_rdp : *cs\meas = *cs\meas + 1
+  EndIf
+  sc_metric = *cs\tris : sc_metric2 = t0
+  If (*cs\frame & 15) = 0 Or sc_scene_frame + 8 >= #S16_FIELDS : CyPeaks() : CyStats() : EndIf
+  CyReport()
+  ScHealth(Bool(*cs\draw_bad = 0 And *cs\mesh_bad = 0 And *cs\missing = 0 And LpmMixerUnderruns() = 0 And LpmMixerRefused() = 0 And *cs\vbad = 0 And *cs\vproof = 0))
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE REPORT
+; ----------------------------------------------------------------------
+Procedure CyReport()
+  Protected *cs.CyState = #CY_STATE
+  Protected a.i = #CY_REP, c.i
+  PokeL(a + $04, *cs\frame) : PokeL(a + $08, *cs\gen) : PokeL(a + $0C, *cs\gen_max)
+  PokeL(a + $10, *cs\missing) : PokeL(a + $14, *cs\fallback)
+  PokeL(a + $18, *cs\peak0 | (*cs\peak1 << 10) | (*cs\peak2 << 20))
+  c = LpmT3dTrunc(*cs\clear_min * 100.0) : If *cs\clear_min > 10000.0 : c = -1 : EndIf
+  PokeL(a + $24, c)
+  PokeL(a + $28, *cs\build_max) : PokeL(a + $2C, *cs\rsp_max) : PokeL(a + $30, *cs\rdp_max) : PokeL(a + $34, *cs\cpu_max)
+  If *cs\meas
+    PokeL(a + $38, *cs\rsp_sum * 100 / *cs\meas) : PokeL(a + $3C, *cs\rdp_sum * 100 / *cs\meas) : PokeL(a + $40, *cs\cpu_sum * 100 / *cs\meas)
+  EndIf
+  PokeL(a + $44, sc_song_made) : PokeL(a + $48, LpmMixerUnderruns()) : PokeL(a + $4C, LpmMixerRefused())
+  PokeL(a + $50, *cs\mesh_bad) : PokeL(a + $54, *cs\draw_bad) : PokeL(a + $58, *cs\tmax) : PokeL(a + $5C, *cs\lanes_max)
+  PokeL(a + $6C, *cs\frames | (*cs\objs << 16))
+  PokeL(a + $80, *cs\build_at) : PokeL(a + $84, *cs\build_gen) : PokeL(a + $88, *cs\build_res)
+  PokeL(a + $74, *cs\miss_first) : PokeL(a + $78, *cs\gen_sum) : PokeL(a + $7C, *cs\want_max)
+  ; THE TRAFFIC, at #CY_TRAFFIC_REP:
+  ; the most vehicles in a picture | at LOD 0 << 8 | buses << 16; meshes made | refused << 16; the
+  ; proof's overlaps | combinations << 16; vehicles drawn over the scene
+  c = #CY_TRAFFIC_REP
+  PokeL(c, *cs\vmax | (*cs\vnear << 8) | (*cs\vbus << 16)) : PokeL(c + 4, *cs\vmeshes | (*cs\vbad << 16))
+  PokeL(c + 8, *cs\vproof | (*cs\vproofn << 16)) : PokeL(c + 12, *cs\vtot)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  SET-UP AND TEARDOWN
+; ----------------------------------------------------------------------
+; THE CLEARANCE, measured: every block the camera's samples fall near, planned as the scene will plan it,
+; and the least distance from those samples to its boxes; the buildings lowered and left out, counted
+; (the scene's own planning later counts them again: these are the report's).
+Procedure CyClearCheck()
+  Protected *cs.CyState = #CY_STATE
+  Protected bx.i, bz.i, c.i, j.i, k.i, b.i, a.i, px.d, py.d, pz.d, d.d
+  *cs\capped = 0 : *cs\removed = 0
+  For bz = *cs\gz0 To *cs\gz0 + *cs\gh - 1
+    For bx = *cs\gx0 To *cs\gx0 + *cs\gw - 1
+      c = *cs\grid + ((bz - *cs\gz0) * *cs\gw + (bx - *cs\gx0)) * #CY_CELLB
+      If PeekL(c + 4) = 0 : Continue : EndIf
+      ScMusicFeed()                                               ; (a cell at a time, not a row: a row of cells is many ms)
+      CyPlan(bx, bz)
+      For j = 0 To PeekL(c + 4) - 1
+        k = PeekW(*cs\refs + (PeekL(c) + j) * 2) & $FFFF
+        px = LpmPathF(*cs\samples + k * 12) : py = LpmPathF(*cs\samples + k * 12 + 4) : pz = LpmPathF(*cs\samples + k * 12 + 8)
+        *cs\clear_n = *cs\clear_n + 1
+        For b = 0 To *cs\nboxes - 1
+          a = #CY_BLD + b * 40
+          d = CyBoxDist(px, py, pz, bx * 48.0 + PeekL(a) / 8.0, PeekL(a + 16) / 8.0, bz * 48.0 + PeekL(a + 4) / 8.0, bx * 48.0 + PeekL(a + 8) / 8.0, PeekL(a + 20) / 8.0, bz * 48.0 + PeekL(a + 12) / 8.0)
+          If d < *cs\clear_min : *cs\clear_min = d : EndIf
+        Next
+      Next
+    Next
+    ScMusicFeed()
+  Next
+  PokeL(#CY_REP + $1C, *cs\capped) : PokeL(#CY_REP + $20, *cs\removed) : PokeL(#CY_REP + $64, *cs\clear_n)
+EndProcedure
+
+; The stars: 220 directions above 4 degrees (the seed's), each a brightness; the twinkle's 64 steps (a
+; sine's: 0.7 - 1.0 of the brightness, / 255: cy_tw, with the globals).
+Procedure CyStarsInit()
+  Protected *cs.CyState = #CY_STATE
+  Protected k.i, h.i, e.d, a.d, f.f, ce.d
+  For k = 0 To 63 : LpmPathPutF(#CY_A_TW + (k) * 4, (0.7 + 0.3 * LpmT3dSin(k * 6.283185307 / 64.0)) / 255.0) : Next
+  For k = 0 To #CY_NSTARS - 1
+    h = CyHash(k * 977, #CY_SEED + 5)
+    e = LpmT3dRad(4.0 + 80.0 * ((h & $FFFF) / 65536.0) * ((h & $FFFF) / 65536.0) + 6.0 * ((h >> 16) & 15) / 15.0)
+    a = 6.283185307 * (CyHash(k, #CY_SEED + 9) & $FFFF) / 65536.0
+    ce = LpmT3dCos(e)
+    LpmPathPutF(#CY_STARS + k * 16, ce * LpmT3dCos(a)) : LpmPathPutF(#CY_STARS + k * 16 + 4, LpmT3dSin(e))
+    LpmPathPutF(#CY_STARS + k * 16 + 8, ce * LpmT3dSin(a))
+    LpmPathPutF(#CY_STARS + k * 16 + 12, 90 + ((h >> 20) & 127) + ((h >> 27) & 1) * 38)
+  Next
+EndProcedure
+
+; The beacon: a small red box (1 m), lit by its frame's ambient only (the blink).
+Procedure.i CyBeaconMesh(ram.i, bytes.i)
+  Protected *cs.CyState = #CY_STATE
+  If LpmMeshBegin(ram, bytes, 3) = 0 : ProcedureReturn 0 : EndIf
+  *cs\rgb = $FF2818
+  CyWalls(-4, -4, 4, 4, 0, 6, 1, 0, 0, 0)
+  CyRoof(-4, -4, 4, 4, 6)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; THE RDP'S BUFFERS ARE THE SCENE'S OWN (2026-12-09; lpm_t3d.n64's LpmT3dRdpBuffers, "the size is the scene's"): two
+; of 128 KB, libdragon's 64 KB twice over, in this program's own memory (the CPU never touches them after the call).
+; WHY: the RSP copies a picture's triangles into the pair and, once it is a whole buffer ahead of the RDP, waits at the
+; switch (lpm_t3d.n64rsp segment 5's t3d_tbw) - RUNNING, so the picture's RSP share (the show's sampler: SP not
+; halted) counts the wait as the RSP's work. A night-city picture is 1,100-odd textured, shaded, Z-buffered triangles
+; (up to 176 bytes each: ~190 KB of RDP commands) on an RDP busy 57% of the flight on average and up to 85-99% in
+; the dense blocks; with the library's 2 x 16 KB the RSP was held to the RDP's pace 16 KB at a time through those
+; pictures, and the record's busiest one read RSP 100% (the city's budget: every picture at most 95%). With 128 KB a
+; buffer the RSP runs on through most of a picture and halts when it is done; the RDP's own work is the same.
+#CY_RDPQ_EACH = 131072
+Global Dim cy_rdpq.q[#CY_RDPQ_EACH / 4 + 2]
+Procedure S16Setup()
+  Protected *cs.CyState = #CY_STATE
+  Protected t0.i, k.i, at.i, n.i
+  If SizeOf(CyState) > $3400 : ProcedureReturn : EndIf          ; (to #CY_RAM_END, below the program's place)
+  For k = 0 To SizeOf(CyState) - 8 Step 8 : PokeQ(#CY_STATE + k, 0) : Next
+  t0 = LpmTicks()
+  *cs\ok = 0 : *cs\wm = 0 : *cs\sub = 0 : *cs\slot = 0 : *cs\frame = 0 : *cs\have_prev = 0
+  *cs\gen = 0 : *cs\gen_max = 0 : *cs\missing = 0 : *cs\fallback = 0 : *cs\mesh_bad = 0 : *cs\draw_bad = 0
+  *cs\peak0 = 0 : *cs\peak1 = 0 : *cs\peak2 = 0 : *cs\tmax = 0 : *cs\lanes_max = 0 : *cs\clear_n = 0
+  *cs\build_max = 0 : *cs\cpu_max = 0 : *cs\rsp_max = 0 : *cs\rdp_max = 0 : *cs\cpu_sum = 0 : *cs\rsp_sum = 0 : *cs\rdp_sum = 0 : *cs\meas = 0
+  PokeI(#CY_A_FENCE + (0) * 8, 0) : PokeI(#CY_A_FENCE + (1) * 8, 0) : *cs\tris = 0 : *cs\grid = 0
+  For k = 0 To 47 : PokeL(#CY_REP + k * 4, 0) : Next
+  If sc_rq = 0 : ProcedureReturn : EndIf
+  If LpmT3dRdpBuffers(@cy_rdpq[0], 2 * #CY_RDPQ_EACH + 16) = 0 : ProcedureReturn : EndIf   ; (before any frame block)
+  CompilerIf #CY_RSPBENCH = 0
+    ; THE PICTURE ENDED THROUGH THE QUEUE (2026-11-18, as the sprites and the torus scenes): the HUD's list and the
+    ; SYNC_FULL go to the RDP behind the picture's 3D in the queue's order (lpm_rspq's LpmRspqRdpKickQueued), so the CPU
+    ; no longer spins in LpmRdpDetachShow until the RSP has run the whole picture - it starts the next one. Cleared in
+    ; S16Teardown once every picture is drawn. (Not in the RSP bench: its jobs are timed by the CPU's own kick.)
+    LpmRspqKickHookSet()
+  CompilerEndIf
+  PokeL(#CY_REP + $68, 1)
+  PokeL(#CY_REP + $70, 1)
+  ; THE MUSIC first (Warden's March made for 20000 samples a second: 20 mixer blocks a buffer)
+  If LpmMixerRamBytes(20) > $C800 Or LpmMixerSynthBytes(20) > $61200 - $C900 : ProcedureReturn : EndIf
+  PokeL(#CY_REP + $70, 11)
+  n = LpmCartFileLen(#SC_CF_CITY_SONG)
+  If n <= 0 Or n > (#LPM_RDP_LISTS & $1FFFFFFF) - (#WK_RAM & $1FFFFFFF) : ProcedureReturn : EndIf
+  PokeL(#CY_REP + $70, 12)
+  If LpmCartLong(LpmCartFile(#SC_CF_CITY_SONG) + 76) <> n : ProcedureReturn : EndIf
+  *cs\vtop = (#WK_RAM + n + 63) & ~63 : *cs\vend = #SC_ASSET_END   ; (the bank above the song: vehicles' meshes, CyVehAlloc)
+  ; THE TRAFFIC: its meshes (in the scene asset bank, above and below the song) and the proof that no two vehicles
+  ; meet - BEFORE the song starts (2026-11-13): a mesh is a library call a vertex, ~0.4 s for the 22, and the song
+  ; fed between them still underran once in a stress run)
+  If CyVehMeshes() = 0 : *cs\mesh_bad = *cs\mesh_bad + 1 : ProcedureReturn : EndIf
+  *cs\vproof = CyVehProof()
+  PokeL(#CY_REP + $70, 13)
+  If LpmMixerChannels(32) <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  If LpmMixerInterp(#LPM_MIX_LINEAR) <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  PokeL(#CY_REP + $70, 14)
+  ; the pitch table in the scene asset bank, below the song (#WK_RAM); it goes with the bank's epoch
+  wmCentAt = ScSceneAlloc(#WM_CENTS * 8)
+  If wmCentAt = 0 Or wmCentAt + #WM_CENTS * 8 > #WK_RAM : wmCentAt = 0 : ProcedureReturn : EndIf
+  *cs\wm = WmStart(LpmCartFile(#SC_CF_CITY_SONG), sc_rq, #CY_MIX, #CY_SYN, #CY_REV)
+  If *cs\wm = 0 Or wkRate <> 20000 : *cs\wm = 0 : ProcedureReturn : EndIf
+  CompilerIf #CY_NOSONG = 0
+    ScSongWarden()
+  CompilerEndIf
+  sc_scene_idle = @CyIdle          ; (the show feeds the song from now on; CyIdle: blocks in idle time)
+  PokeL(#CY_REP + $70, 2)
+  ScMusicFeed()
+  ; THE TEXTURES
+  For k = 0 To 3 : CyFacade(k, #CY_TEX + k * 4096) : CyGlow(k, #CY_TEX + k * 4096) : ScMusicFeed() : Next
+  CyGroundTex(#CY_TEX + 4 * 4096)
+  ScMusicFeed()
+  ; THE SHARED MESHES: the sky, the lamp, the beacon, the ground's 16 cells
+  at = #CY_STATIC
+  *cs\mesh_sky = CySkyMesh(at, $3000) : at = at + ((LpmMeshUsed() + 15) & ~15)
+  *cs\mesh_beacon = CyBeaconMesh(at, $800) : at = at + ((LpmMeshUsed() + 15) & ~15)
+  If *cs\mesh_sky = 0 Or *cs\mesh_beacon = 0 : *cs\mesh_bad = *cs\mesh_bad + 1 : ProcedureReturn : EndIf
+  *cs\ground = CyGroundFar(#CY_GFAR, $4000)
+  If *cs\ground = 0 Or CyGroundViews() = 0 : *cs\mesh_bad = *cs\mesh_bad + 1 : ProcedureReturn : EndIf
+  For k = 0 To 15
+    PokeI(#CY_A_MESH_GROUND + (k) * 8, CyGroundMesh(k, at, $1000))
+    If PeekI(#CY_A_MESH_GROUND + (k) * 8) = 0 : *cs\mesh_bad = *cs\mesh_bad + 1 : ProcedureReturn : EndIf
+    at = at + ((LpmMeshUsed() + 15) & ~15)
+    If (k & 3) = 3 : ScMusicFeed() : EndIf
+  Next
+  If at > #CY_INDEX : *cs\mesh_bad = *cs\mesh_bad + 1 : ProcedureReturn : EndIf
+  ScMusicFeed()
+  PokeL(#CY_REP + $70, 3)
+  ; THE CAMERA, ITS CLEARANCE, THE STARS
+  If CyTrack() = 0 : ProcedureReturn : EndIf
+  PokeL(#CY_REP + $70, 4)
+  If CyClearInit() = 0 : ProcedureReturn : EndIf
+  PokeL(#CY_REP + $70, 5)
+  If (sc_asset_next & $1FFFFFFF) > (#WK_RAM & $1FFFFFFF) : ProcedureReturn : EndIf       ; (below the song)
+  CyClearCheck()
+  CyStarsInit()
+  ScMusicFeed()
+  CyFallInit()
+  ScMusicFeed()
+  PokeL(#CY_REP + $70, 6)
+  ; THE CACHE, empty; then every block the first picture sees, made now
+  CyReachAt(0.0)                                             ; (the fog's reach for the first picture's residency)
+  For k = 0 To 3 * 4096 - 1 : PokeW(#CY_INDEX + k * 2, 0) : Next
+  For k = 0 To #CY_SLOTS - 1 : PokeL(#CY_SLOT + k * #CY_SLOTB + 8, -1) : PokeL(#CY_SLOT + k * #CY_SLOTB + 24, -1000) : PokeL(#CY_SLOT + k * #CY_SLOTB + 56, -1) : PokeL(#CY_SLOT + k * #CY_SLOTB + 60, 0) : Next
+  PokeL(#CY_RPL, 0) : PokeL(#CY_RPL + #CY_RPLB, 0)                ; (no picture to replay yet)
+  LpmT3dMaterialForget()
+  CyEye(#CY_PATH2, #CY_AHEAD)
+  *cs\afx = LpmPathF(#CY_CAM + 12) - *cs\ax : *cs\afy = LpmPathF(#CY_CAM + 16) - *cs\ay : *cs\afz = LpmPathF(#CY_CAM + 20) - *cs\az
+  *cs\arx = 1.0 : *cs\arz = 0.0
+  *cs\ptx = *cs\ax : *cs\pty = *cs\ay : *cs\ptz = *cs\az      ; (the eye 1 s ahead, kept over CyCamera's own CyEye)
+  CyCamera(0.0)
+  *cs\ax = *cs\ptx : *cs\ay = *cs\pty : *cs\az = *cs\ptz
+  CyCamInt(#CY_CAMI, 0.0) : CyCamInt(#CY_CAMI + 64, 0.15) : CyCamAhead(#CY_CAMI + 128, 0.35)
+  ; a draw's scale (the RSP's 1/16 m) and angles, once: CyDraw writes its place alone
+  LpmPathPutF(#CY_A_SRT, 16.0) : LpmPathPutF(#CY_A_SRT + 4, 16.0) : LpmPathPutF(#CY_A_SRT + 8, 16.0)
+  LpmPathPutF(#CY_A_SRT + 12, 0.0) : LpmPathPutF(#CY_A_SRT + 16, 0.0) : LpmPathPutF(#CY_A_SRT + 20, 0.0)
+  ; the budget's log, empty
+  For k = 0 To 3 * 256 - 1 : PokeW(#CY_HIST + k * 2, 0) : Next
+  *cs\busy0 = sc_busy_all : *cs\smp0 = sc_samples_all : *cs\rsp0 = sc_rsp_all : *cs\rdp0 = sc_rdp_all
+  *cs\pic0 = sc_pic_n + 1 : *cs\song0 = sc_song_made          ; (+ 1: not the scene's first picture - CyLog)
+  CyResident(1)
+  sc_fixed = 0
+  *cs\setup_us = LpmMicrosFromTicks(LpmTicks() - t0)
+  PokeL(#CY_REP + $60, *cs\setup_us)
+  PokeL(#CY_REP + $BC, LpmMixerUnderruns())                  ; (the song's underruns during the set-up: 0 wanted)
+  PokeL(#CY_REP, $43495459)                                  ; "CITY"
+  *cs\ok = 1
+EndProcedure
+
+Procedure S16Update()
+  ; (nothing: the show feeds the song)
+EndProcedure
+
+Procedure S16Teardown()
+  Protected k.i
+  Protected *cs.CyState = #CY_STATE
+  CyWait(PeekI(#CY_A_FENCE + (0) * 8)) : CyWait(PeekI(#CY_A_FENCE + (1) * 8))
+  If lpm_mx_on
+    ; the AI may still read a submitted buffer: drained before the scene's memory is given back
+    While LpmMixerBuffers() < sc_song_made Or LpmMixerAiHeld() > 0 : LpmMixerPump() : Wend
+    LpmMixerClose()
+  EndIf
+  LpmMixerManual(0)
+  If *cs\ok : CyStats() : CyReport() : EndIf
+  *cs\wm = 0 : *cs\ok = 0
+  wmCentAt = 0                                   ; (the pitch table goes with the scene's memory)
+  LpmRspqSync()                                  ; (every block and list queued has reached the RDP)
+  While LpmRdpFramesDone() < lpm_rdp_frames_sent : Wend
+  lpm_rdp_kickhook = 0                           ; (the CPU's own kick again, as every other scene: S16Setup set the hook)
+  LpmT3dTexture(0)
+  For k = 0 To 4 : LpmRdpTextureForget(#CY_TEX + k * 4096) : Next   ; (TMEM: the next scene's textures may sit here)
+  LpmT3dLights(0)
+  LpmT3dWorkDefault()
+  LpmT3dRdpBuffersDefault()                      ; (lpm_t3d's own RDP buffers again: every picture is drawn)
+EndProcedure

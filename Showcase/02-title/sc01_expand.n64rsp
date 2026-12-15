@@ -1,0 +1,86 @@
+; Title glyph IDs -> clipped RDP rectangles.
+; One batch uses a64x64I8 atlas page. src physical8-aligned:
+;   +0 atlas physical address, +4 glyph table address (384bytes),
+;   +8 signed16 dx,dy; +12 reserved0; then count8-byte records:
+;   [u32 glyphID0..95, signed16 x,y]. Table entries are [u8 w,h,s,t].
+; CPU has laid out the line once; RSP looks up each ID and translates/clips
+; at runtime. Count1..160. dst holds72+16*count bytes: one atlas load then
+; one rectangle or two RDP NOPs per glyph. Offscreen/empty glyphs are NOPs.
+; Two bounded passes validate all metadata and IDs before any destination
+; write. Input/table/atlas may share read-only storage, never output.
+; Caller holds input through RSP fence and output/atlas through DP retire.
+; Caller supplies I8 text combiner/colour and invalidates CPU TMEM state.
+#RSP_SEGMENT_S01Expand = 14
+Global Dim s01_meta.l[96]
+Global Dim s01_in.l[16]
+Global Dim s01_out.l[32]
+Global s01_at.l, s01_n.l, s01_i.l, s01_j.l, s01_a.l
+Global s01_tex.l, s01_tab.l, s01_dx.l, s01_dy.l
+Global s01_x.l, s01_y.l, s01_x1.l, s01_y1.l, s01_s.l, s01_tt.l, s01_w.l, s01_h.l
+Procedure S01Expand(src.l, dst.l, count.l)
+  If (src & 7) Or (dst & 7) : ProcedureReturn : EndIf
+  If src < 0 Or dst < 0 Or count < 1 Or count > 160 : ProcedureReturn : EndIf
+  If src > $800000 - 16 - count * 8 Or dst > $800000 - 72 - count * 16 : ProcedureReturn : EndIf
+  If src < dst + 72 + count * 16 And dst < src + 16 + count * 8 : ProcedureReturn : EndIf
+  rsp_dma_in(@s01_in(0), src, 16)
+  s01_tex = s01_in(0) : s01_tab = s01_in(1)
+  s01_dx = s01_in(2) >> 16 : s01_dy = (s01_in(2) << 16) >> 16
+  If s01_in(3) <> 0 Or (s01_tex & 7) Or (s01_tab & 7) : ProcedureReturn : EndIf
+  If s01_tex < 0 Or s01_tex > $7FF000 Or s01_tab < 0 Or s01_tab > $7FFE80 : ProcedureReturn : EndIf
+  If s01_tex < dst + 72 + count * 16 And dst < s01_tex + 4096 : ProcedureReturn : EndIf
+  If s01_tab < dst + 72 + count * 16 And dst < s01_tab + 384 : ProcedureReturn : EndIf
+  rsp_dma_in(@s01_meta(0), s01_tab, 384)
+  For s01_i = 0 To 95
+    s01_a = s01_meta(s01_i)
+    s01_w = (s01_a >> 24) & 255 : s01_h = (s01_a >> 16) & 255
+    s01_s = (s01_a >> 8) & 255 : s01_tt = s01_a & 255
+    If s01_w > 64 Or s01_h > 64 Or s01_s + s01_w > 64 Or s01_tt + s01_h > 64 : ProcedureReturn : EndIf
+  Next
+  s01_at = 0
+  While s01_at < count
+    s01_n = count - s01_at : If s01_n > 8 : s01_n = 8 : EndIf
+    rsp_dma_in(@s01_in(0), src + 16 + s01_at * 8, s01_n * 8)
+    For s01_i = 0 To s01_n - 1
+      If s01_in(s01_i * 2) < 0 Or s01_in(s01_i * 2) > 95 : ProcedureReturn : EndIf
+    Next
+    s01_at = s01_at + s01_n
+  Wend
+  ; I8,64x64,8 TMEM words per row, tile0. Same load as the CPU text path.
+  s01_out(0) = $27000000 : s01_out(1) = 0
+  s01_out(2) = $3D88003F : s01_out(3) = s01_tex
+  s01_out(4) = $28000000 : s01_out(5) = 0
+  s01_out(6) = $35881000 : s01_out(7) = $07000000
+  s01_out(8) = $26000000 : s01_out(9) = 0
+  s01_out(10) = $34000000 : s01_out(11) = $070FC0FC
+  s01_out(12) = $27000000 : s01_out(13) = 0
+  s01_out(14) = $35881000 : s01_out(15) = 0
+  s01_out(16) = $32000000 : s01_out(17) = $000FC0FC
+  rsp_dma_out(@s01_out(0), dst, 72)
+  s01_at = 0
+  While s01_at < count
+    s01_n = count - s01_at : If s01_n > 8 : s01_n = 8 : EndIf
+    rsp_dma_in(@s01_in(0), src + 16 + s01_at * 8, s01_n * 8)
+    For s01_i = 0 To s01_n - 1
+      s01_a = s01_meta(s01_in(s01_i * 2))
+      s01_w = (s01_a >> 24) & 255 : s01_h = (s01_a >> 16) & 255
+      s01_s = (s01_a >> 8) & 255 : s01_tt = s01_a & 255
+      s01_a = s01_in(s01_i * 2 + 1)
+      s01_x = (s01_a >> 16) + s01_dx : s01_y = ((s01_a << 16) >> 16) + s01_dy
+      s01_x1 = s01_x + s01_w : s01_y1 = s01_y + s01_h
+      If s01_x < 0 : s01_s = s01_s - s01_x : s01_x = 0 : EndIf
+      If s01_y < 0 : s01_tt = s01_tt - s01_y : s01_y = 0 : EndIf
+      If s01_x1 > 320 : s01_x1 = 320 : EndIf
+      If s01_y1 > 240 : s01_y1 = 240 : EndIf
+      s01_j = s01_i * 4
+      s01_out(s01_j) = 0 : s01_out(s01_j + 1) = 0 : s01_out(s01_j + 2) = 0 : s01_out(s01_j + 3) = 0
+      If s01_x1 > s01_x And s01_y1 > s01_y
+        s01_out(s01_j) = $24000000 | (s01_x1 << 14) | (s01_y1 << 2)
+        s01_out(s01_j + 1) = (s01_x << 14) | (s01_y << 2)
+        s01_out(s01_j + 2) = (s01_s << 21) | (s01_tt << 5)
+        s01_out(s01_j + 3) = $04000400
+      EndIf
+    Next
+    rsp_dma_out(@s01_out(0), dst + 72 + s01_at * 16, s01_n * 16)
+    s01_at = s01_at + s01_n
+  Wend
+EndProcedure

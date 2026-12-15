@@ -1,0 +1,8 @@
+; Scene 9's own RSP program: linear mixer, FM/noise synthesiser and reverb.
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 8
+#SC_PROG_OPTS = #SC_O_MIX | #SC_O_SYN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

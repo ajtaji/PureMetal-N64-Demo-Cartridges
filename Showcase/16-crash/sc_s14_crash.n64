@@ -1,0 +1,179 @@
+; sc_s14_crash.n64 - scene 14, the crash screen: a deliberate exception every 40 frames - an unaligned load,
+; an unaligned store, a load from an address nothing maps - CAUGHT, named and RESUMED, and the show goes on.
+; THE JOB (libdragon's twin, crash_twin.c, does the same: twelve in a
+; row, each kind four times, each timed alone, averaged - every 40th frame here): the fault, from
+; the instruction to the program carrying on after it - the exception entry saving the frame, the handler
+; (ours: the catcher, LpmExceptionSetCatcher, which reads EPC, Cause and BadVAddr from the frame and asks
+; LpmExceptionSkip; libdragon's: register_exception_handler's, which reads the same from its exception_t and
+; adds 4 to regs->epc) and the frame back. CPU us, the scene's number. The second: naming the procedure the
+; fault came from (LpmCrashLookup over the symbol table, debug/symbols.bin).
+; WHAT EACH SHOWS WHEN A PROGRAM REALLY CRASHES: ours, lpm_crash's screen - the registers, and with the table
+; the procedure and the offset in it (IN S14FAULT+$1C); libdragon's, its exception screen with a backtrace
+; of function names AND file:line (gcc's DWARF through n64sym). Our source table is packed from the
+; compiler's own .dbg, loaded only for this scene, and unregistered before its RAM is reused.
+Global s14_kind.i, s14_caught.i, s14_us.i, s14_us_name.i, s14_skipped.i, s14_bd.i, s14_last.i
+Global s14_epc.i, s14_cause.i, s14_bad.i, s14_off.i, s14_where.s, s14_sink.i
+Global Dim s14_reg.i[32]
+Global s14_addr.i                         ; the faulting addresses' base (a global: nothing folds it away)
+Global s14_line.i, s14_sources.i, s14_lines_ok.i
+
+; THE CATCHER for this scene: what the frame says, then carry on after the instruction that failed.
+Procedure S14Catch()
+  Protected f.i = LpmExceptionFrame()                ; (read in place, as libdragon's handler reads ex->regs)
+  s14_epc = PeekI(f + #LPM_EXC_EPC) : s14_cause = PeekI(f + #LPM_EXC_CAUSE) : s14_bad = PeekI(f + #LPM_EXC_BADVADDR)
+  s14_caught = s14_caught + 1
+  If LpmExceptionSkip()
+    s14_skipped = s14_skipped + 1
+  Else
+    s14_bd = s14_bd + 1                   ; (in a delay slot: not asked to go on - the CPU parks; never seen)
+  EndIf
+EndProcedure
+
+; The same with the registers kept for the screen: the catcher of the three faults that are not timed (the twin's
+; handler keeps none, so the timed ones are caught without).
+Procedure S14CatchRegs()
+  Protected f.i = LpmExceptionFrame()
+  s14_reg[4] = PeekI(f + 32) : s14_reg[5] = PeekI(f + 40) : s14_reg[6] = PeekI(f + 48) : s14_reg[7] = PeekI(f + 56)
+  s14_reg[29] = PeekI(f + 232) : s14_reg[31] = PeekI(f + 248)       ; a0..a3, sp, ra
+  S14Catch()
+EndProcedure
+
+; The deliberate fault: kind 0 a word loaded from an odd address, 1 a word stored at one, 2 a word loaded
+; from KUSEG, which no TLB entry maps.
+Procedure S14Fault(kind.i)
+  Select kind
+    Case 0 : s14_sink = PeekL(s14_addr + 1)
+    Case 1 : PokeL(s14_addr + 2, kind)
+    Default : s14_sink = PeekL(s14_addr & $FFFF)
+  EndSelect
+EndProcedure
+
+Procedure S14Setup()
+  Protected bytes.i
+  s14_addr = @s14_reg[0]
+  s14_sources = 0 : s14_line = 0 : s14_lines_ok = 0
+  ScStarsInit(1414)
+  bytes = LpmFsLoad("debug/lines.bin", #SC_SCENE_RAM, #SC_SCENE_ROOM)
+  If bytes > 0 : s14_lines_ok = LpmCrashLines(#SC_SCENE_RAM, bytes) : EndIf
+  LpmExceptionSetCatcher(@S14Catch)
+EndProcedure
+
+; THE TWELVE FAULTS: each kind four times, each timed alone; the sum of the twelve, in CP0 ticks.
+; THE TIMED PATH IS IN THE INSTRUCTION CACHE'S FIXED RUN (2026-12-14), where the library's exception entry and
+; LpmExceptionSkip are: this loop, the fault, the catcher and the clock. None of it can throw another part out,
+; wherever this build lays the rest of the scene.
+ASM
+  .hotrun S14Twelve, S14Fault, S14Catch, LpmCpuCount
+EndASM
+Procedure.i S14Twelve()
+  Protected t0.i, r.i, k.i, sum.i
+  For r = 0 To 3
+    For k = 0 To 2
+      s14_kind = k
+      t0 = LpmCpuCount()
+      S14Fault(k)
+      sum = sum + ((LpmCpuCount() - t0) & $FFFFFFFF)
+    Next
+  Next
+  ProcedureReturn sum
+EndProcedure
+
+Procedure S14Update()
+  Protected t0.i, k.i
+  If sc_scene_frame % 40 = 20
+    ; twelve in a row, as the twin does them: each kind four times, each timed alone, averaged
+    ScQuiet()                                    ; (the HUD's sampler off while timed: the twin has none)
+    s14_us = S14Twelve() * 64 / 3000 / 12
+    t0 = LpmCpuCount()
+    s14_off = LpmCrashLookup(s14_epc)
+    s14_us_name = ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+    ScLoud()
+    s14_where = lpm_crash_sym
+    ; Separate from the twelve timed faults: verify all three source lines.
+    ; This work is not charged to the unchanged fault-to-resume benchmark.
+    LpmExceptionSetCatcher(@S14CatchRegs)
+    For k = 0 To 2
+      S14Fault(k)
+      s14_line = LpmCrashSource(s14_epc, s14_cause)
+      LpmCrashSourceName()
+      If s14_line > 0 And lpm_crash_source_name = "sc_s14_crash.n64" : s14_sources = s14_sources | (1 << k) : EndIf
+      PokeL(#SC_REPORT + $3E8 + k * 4, s14_line)
+    Next
+    LpmExceptionSetCatcher(@S14Catch)
+    PokeL(#SC_REPORT + $3F4, s14_sources)
+    s14_last = sc_scene_frame
+  EndIf
+  sc_metric = s14_us : sc_metric2 = s14_us_name
+  If sc_scene_frame > 60 : ScHealth(s14_skipped > 0 And s14_bd = 0 And s14_skipped = s14_caught And s14_off >= 0 And s14_lines_ok = 1 And s14_sources = 7) : EndIf
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): a dark red sky with embers rising behind the page; the panel and its rows ease
+; in; every fault caught (every 40 fields) flashes the panel's edge and fades - the alarm, then the show
+; carrying on. The timed faults are the update's, unchanged.
+Procedure S14Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), y.i, i.i, x.i, hx.s, f.i = sc_scene_frame, dy.i, flash.d
+  ScBackdrop(w, h, f, $14040A, $401018, $34102C, $0A0206, $FF9050, 22)
+  flash = 0.0
+  If f >= 20 : flash = 1.0 - ScEase(((f - 20) % 40) / 20.0) : EndIf
+  If flash > 0.02
+    LpmRdpModeFlat(255, 70, 60, LpmT3dTrunc(120.0 * flash))
+    LpmRdpFillRect(3, ScAreaY(16), w - 3, ScAreaY(189))
+  EndIf
+  dy = ScPanel(6, ScAreaY(19), w - 6, ScAreaY(186), $46101A, 245, $FF6040, ScIn(f, 2, 26))
+  ScTextFade(ScRowA(f, 0))
+  If s14_caught = 0
+    ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 34), "A fault every 40 frames - caught", $FFD040)
+    ScTextMode()
+    ProcedureReturn
+  EndIf
+  LpmCrashCodeName((s14_cause >> 2) & 31)
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 33 + dy), "Caught: " + lpm_crash_name, ScMix($FFD040, $FFFFFF, 0.7 * flash))
+  sc_text_alpha = ScRowA(f, 1)
+  If s14_off >= 0
+    LpmHex(@hx, s14_off, 4)
+    ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 48), "in " + s14_where + " + $" + hx, $FFFFFF)
+  Else
+    ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 48), "in ? (no symbol table)", $FF8080)
+  EndIf
+  sc_text_alpha = ScRowA(f, 2)
+  LpmHex(@hx, s14_epc & $FFFFFFFF, 8) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 62), "EPC $" + hx, $E0C8C8)
+  LpmHex(@hx, s14_bad & $FFFFFFFF, 8) : ScText(sz_small, 100, ScTextY(sz_small, 62), "BadVAddr $" + hx, $E0C8C8)
+  LpmHex(@hx, s14_cause & $FFFFFFFF, 8) : ScText(sz_small, 206, ScTextY(sz_small, 62), "Cause $" + hx, $E0C8C8)
+  y = 74 : x = ScAreaLeft()
+  sc_text_alpha = ScRowA(f, 3)
+  For i = 4 To 7                           ; a0..a3, as the frame held them
+    LpmHex(@hx, s14_reg[i] & $FFFFFFFF, 8)
+    ScText(sz_small, x, ScTextY(sz_small, y), "a" + Str(i - 4) + " $" + hx, $C8A8A8)
+    x = x + 72
+  Next
+  y = 86 : x = ScAreaLeft()
+  sc_text_alpha = ScRowA(f, 4)
+  LpmHex(@hx, s14_reg[29] & $FFFFFFFF, 8) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), "sp $" + hx, $C8A8A8)
+  LpmHex(@hx, s14_reg[31] & $FFFFFFFF, 8) : ScText(sz_small, 88, ScTextY(sz_small, y), "ra $" + hx, $C8A8A8)
+  LpmCrashLookup(s14_reg[31])
+  ScTextFit(sz_small, "(" + lpm_crash_sym + ")", ScAreaRight() - 164) : ScText(sz_small, 164, ScTextY(sz_small, y), sc_fit, $C8A8A8)
+  sc_text_alpha = ScRowA(f, 5)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 102), "ours us", $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 102), "libdragon", $FFA8A8)
+  sc_text_alpha = ScRowA(f, 6)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 113), "fault to carrying on", $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 113), Str(s14_us), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 113), ldref_n_crash, $FFA8A8)          ; libdragon's: sc_libdragon_ref.pmi
+  sc_text_alpha = ScRowA(f, 7)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 124), "naming the procedure", $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 124), Str(s14_us_name), $A8FFA8)
+  sc_text_alpha = ScRowA(f, 8)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 138), Str(s14_caught) + " faults caught and resumed - the show goes on", $FFFFFF)
+  sc_text_alpha = ScRowA(f, 9)
+  LpmCrashSource(s14_epc, s14_cause) : LpmCrashSourceName()
+  ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 154), lpm_crash_source_name + ":" + Str(s14_line), $A8FFA8)
+  sc_text_alpha = ScRowA(f, 10)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 170), "Compiler source location; delay slots use EPC+4", $C8D0E0)
+  ScTextMode()
+  sc_step = 1
+EndProcedure
+
+Procedure S14Teardown()
+  LpmCrashLines(0, 0)
+  LpmCrashInstall()                        ; the library's crash screen again
+EndProcedure

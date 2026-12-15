@@ -1,0 +1,7 @@
+; sc07_ids.pmi - scene 7's RSP overlays' command numbers, included by the showcase and by each overlay.
+#S07_ADD = 16                   ; sc07_add.n64rsp: eight words at RspqArg(0) += RspqArg(1)
+#S07_DOUBLE = 32                ; sc07_double.n64rsp: eight words at RspqArg(0) doubled
+#S07_PADD = 40                  ; sc07_prog.n64rsp, segment 1: eight words += RspqArg(1)
+#S07_PDOUBLE = 41               ; sc07_prog.n64rsp, segment 2: eight words doubled
+
+#S07_BATCH = 42                ; data40bytes, records8bytes each, count1..64

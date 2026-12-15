@@ -1,0 +1,456 @@
+; sc_s02_display.n64 - scene 2, the display: the resolution and depth
+; switched live, two or three buffers, the VI's filters.
+; MEASURED: how long a switch takes (LpmDisplayInit, after the RDP has
+; finished the frame in flight), in microseconds, averaged over every switch.
+; WHAT THE HARDWARE CANNOT SHOW, LIVE: every mode also asks for "no filter"
+; (#LPM_VI_NEAREST) at its width. lpm_display matches the hardware exactly
+; (ruling, 2026-11-05): at 16-bit under 320 wide it refuses it with
+; #LPM_DSP_NEAREST_NARROW and the picture goes on (libdragon asserts the same
+; case: src/display.c:281 at 39d0d60); at 16-bit 320 exactly it is accepted
+; with VI X_SCALE $201 (libdragon's workaround), and at 32-bit at any width.
+; Both accepted cases are TO BE CONFIRMED ON A CONSOLE. A switch that opens with a warning
+; (fetch-when-needed over 400 wide, libdragon's src/vi.c:164) shows its code.
+; ITS PACE (2026-11-18, rewritten to hold it):
+; 30 fps (two fields a picture) in the 320-wide and 256-wide modes; 20 fps (THREE fields a picture) in the two
+; 640 x 480 modes, declared as their pace (sc_div and LpmDisplayPace), so a picture held three fields there is on
+; time. Every motion is read from the fields shown (s02_t, the scene frame), so it moves by the time, stepped to
+; the pace. Before this the 640 x 480 pictures came at ~2.5 fields: 109 of their ~150 late.
+; WHAT A PICTURE DRAWS: the background only where it shows (around and between the ramps) and the ramps, in ONE
+; LpmRdpShadeTriangles call from a table made at each switch, neither under the HUD's opaque bands; the logo; the caption panel and its text, the same 52
+; rows above the HUD's caption band in every mode (its strings made at the switch, not every picture). A picture
+; under full black draws only black.
+; THE MUSIC ACROSS A SWITCH: LpmDisplayInit makes every new buffer black - by the RDP since 2026-11-26 (~6 ms a
+; 640 x 480 x 32 buffer, ~18 ms for mode 3's three; until then the CPU, ~36 ms a buffer) - then waits up to a field,
+; and feeds nothing meanwhile. So before the switch every free music buffer is built and mixed - at this scene's
+; 1,024-sample buffers (sc_calm_music.n64) two full ones, 102 ms, are then in hand.
+; MODE 3'S THIRD BUFFER (2026-11-26) ends 48 KB into the scene asset bank (#SC_FB_LOW_END): S02Setup takes those 48 KB
+; first, before the logo's, so nothing of the bank is ever given there while this scene plays.
+#S02_FB_BANK = $C000
+#S02_MODES = 6
+Global s02_mode.i, s02_t.i, s02_us.i, s02_sum.i, s02_n.i
+Global s02_cover.i, s02_changes.i, s02_change_us.i, s02_seen.i
+Global s02_logo_seen.i, s02_logo_fail.i
+; Ten VI fields fade out before changing the VI, ten fade in afterwards.
+; Only the fully black picture is a transition; visible fades retain normal pacing checks.
+#S02_FADE = 10
+
+Global s02_w.i, s02_h.i, s02_bits.i, s02_bufs.i, s02_filt.i
+; THE BLACK BEFORE A 640 x 480 MODE'S FADE-IN (2026-12-13). The three pictures of a fade-in (phases 3, 6, 9) are the dearest
+; of the mode: the whole page and then the black over all of it, which reads and writes every pixel again - 54 ms of
+; RDP at 16 bits and 73 at 32 (the first, whose HUD is new, 71 and 98), for the 50 a picture has - and nothing is
+; drawn ahead when they start, because the
+; switch waits for the black picture to be on the screen. No pixel of them can be left out, so they are given time:
+; the switch's own black picture stays up S02Black fields instead of 3, the first two of them are drawn meanwhile into the
+; two other buffers, and the fade then runs at its declared 20 pictures a second. LpmDisplayFpsLimit holds the black
+; picture; the pace is set back as the third picture is drawn, whose buffer is the black one's: it has just gone off.
+; The scene's own time (s02_t, sc_scene_frame) does not count those fields: every picture is the one it was.
+Global s02_fade_tex.i, s02_fade_k.i               ; S02Fade: four 4 x 4 x 32-bit textures (one a picture, three pictures in flight)
+Global s02_hold.i                                 ; 1: the switch's black picture is being held
+Procedure.i S02Black(m.i)
+  If m = 2 : ProcedureReturn 7 : EndIf
+  If m = 3 : ProcedureReturn 10 : EndIf
+  ProcedureReturn 0
+EndProcedure
+Global s02_open.i, s02_nearest.i, s02_nearest_code.i   ; the switch's result code; "no filter" asked: accepted, its code
+Procedure S02Mode(m.i)
+  Select m
+    Case 0 : s02_w = 320 : s02_h = 240 : s02_bits = 16 : s02_bufs = 3 : s02_filt = #LPM_VI_DEFAULT
+    Case 1 : s02_w = 320 : s02_h = 240 : s02_bits = 32 : s02_bufs = 3 : s02_filt = #LPM_VI_DEFAULT
+    Case 2 : s02_w = 640 : s02_h = 480 : s02_bits = 16 : s02_bufs = 3 : s02_filt = #LPM_VI_AA_RESAMPLE_ALWAYS | #LPM_VI_DIVOT | #LPM_VI_DITHER_FILTER
+    Case 3 : s02_w = 640 : s02_h = 480 : s02_bits = 32 : s02_bufs = 3 : s02_filt = #LPM_VI_DEFAULT   ; (THREE since 2026-11-26; two in the high pool, one in the low - #SC_FB_LOW_END)
+    Case 4 : s02_w = 256 : s02_h = 224 : s02_bits = 16 : s02_bufs = 2 : s02_filt = #LPM_VI_RESAMPLE
+    Default : s02_w = 320 : s02_h = 240 : s02_bits = 16 : s02_bufs = 2 : s02_filt = #LPM_VI_RESAMPLE
+  EndSelect
+EndProcedure
+
+; Fields a picture in mode m: 3 (20 fps) in the two 640 x 480 modes, 2 (30 fps) in the others.
+Procedure.i S02Fields(m.i)
+  If m = 2 Or m = 3 : ProcedureReturn 3 : EndIf
+  ProcedureReturn 2
+EndProcedure
+
+; THE PICTURE'S TRIANGLES, ONE TABLE (LpmRdpShadeTriangles' records: x1, y1, c1, x2, y2, c2, x3, y3, c3), made at
+; each switch for the mode's size: first the background's pieces (s02_nbg of them; their colours written every
+; picture), then the 16 ramp triangles (constant). s02_wt: a background piece's plane (0: the upper-left triangle
+; of the old full-screen pair, 1: the lower-right) and its three corners' places as fractions of the screen
+; (x / w and y / h, x 65536), so its colours need no divide a picture.
+#S02_TRI_MAX = 64
+Global Dim s02_tri.i[#S02_TRI_MAX * 9]
+Global Dim s02_wt.i[#S02_TRI_MAX * 8]
+Global s02_ntri.i, s02_nbg.i
+Global s02_ca.i, s02_cb.i, s02_cc.i                ; the background's three drifting corners (the fourth is $202020)
+Global Dim s02_px.i[8]                             ; a piece being cut (S02BgRect): its corners
+Global Dim s02_py.i[8]
+Global Dim s02_cx.i[4]                             ; the rectangle being cut: its four corners
+Global Dim s02_cy.i[4]
+
+; Where the background's diagonal - from (w, 0) to (0, h) - crosses the line y = c (S02BgX) or x = c (S02BgY),
+; rounded to the pixel. Every piece cut on the same line takes the same point, so the pieces meet exactly.
+Procedure.i S02BgX(w.i, h.i, c.i)
+  ProcedureReturn (2 * w * (h - c) + h) / (2 * h)
+EndProcedure
+Procedure.i S02BgY(w.i, h.i, c.i)
+  ProcedureReturn (2 * h * (w - c) + w) / (2 * w)
+EndProcedure
+
+; One side (plane p: 0 keeps the corners on or above the diagonal, 1 on or below) of the rectangle
+; [x0, x1) x [y0, y1), cut along the diagonal (a rectangle's edges are level or upright: the crossing is S02BgX or
+; S02BgY), added to the table as a fan of triangles with each corner's weights.
+Procedure S02BgSide(w.i, h.i, x0.i, y0.i, x1.i, y1.i, p.i)
+  Protected k.i, n.i, xa.i, ya.i, xb.i, yb.i, fa.i, fb.i, r.i, j.i
+  s02_cx[0] = x0 : s02_cy[0] = y0 : s02_cx[1] = x1 : s02_cy[1] = y0
+  s02_cx[2] = x1 : s02_cy[2] = y1 : s02_cx[3] = x0 : s02_cy[3] = y1
+  n = 0
+  For k = 0 To 3                                  ; (the rectangle's corners in turn, clockwise on the screen)
+    xa = s02_cx[k] : ya = s02_cy[k] : xb = s02_cx[(k + 1) & 3] : yb = s02_cy[(k + 1) & 3]
+    fa = xa * h + ya * w - w * h : fb = xb * h + yb * w - w * h      ; (< 0 above the diagonal, > 0 below)
+    If p = 1 : fa = -fa : fb = -fb : EndIf
+    If fa <= 0 : s02_px[n] = xa : s02_py[n] = ya : n = n + 1 : EndIf
+    If (fa < 0 And fb > 0) Or (fa > 0 And fb < 0)
+      If ya = yb
+        s02_px[n] = S02BgX(w, h, ya) : s02_py[n] = ya
+      Else
+        s02_px[n] = xa : s02_py[n] = S02BgY(w, h, xa)
+      EndIf
+      n = n + 1
+    EndIf
+  Next
+  For k = 1 To n - 2
+    If s02_ntri >= #S02_TRI_MAX : ProcedureReturn : EndIf
+    r = s02_ntri
+    s02_wt[r * 8] = p
+    For j = 0 To 2
+      If j = 0 : xa = s02_px[0] : ya = s02_py[0] : EndIf
+      If j = 1 : xa = s02_px[k] : ya = s02_py[k] : EndIf
+      If j = 2 : xa = s02_px[k + 1] : ya = s02_py[k + 1] : EndIf
+      s02_tri[r * 9 + j * 3] = xa : s02_tri[r * 9 + j * 3 + 1] = ya : s02_tri[r * 9 + j * 3 + 2] = 0
+      s02_wt[r * 8 + 1 + j * 2] = (xa << 16) / w : s02_wt[r * 8 + 2 + j * 2] = (ya << 16) / h
+    Next
+    s02_ntri = s02_ntri + 1
+  Next
+EndProcedure
+
+; A rectangle of the background, both of its sides of the diagonal.
+Procedure S02BgRect(w.i, h.i, x0.i, y0.i, x1.i, y1.i)
+  If x1 <= x0 Or y1 <= y0 : ProcedureReturn : EndIf
+  S02BgSide(w, h, x0, y0, x1, y1, 0)
+  S02BgSide(w, h, x0, y0, x1, y1, 1)
+EndProcedure
+
+; The table for the mode now open. The ramps cover [20, w - 20) x each band and are opaque, so the background is
+; drawn only around and between them: the top strip, the strips left and right of the bands, the six 2-row gaps
+; between them and the bottom (under the blended caption panel and the HUD). Each strip reaches ONE pixel into the
+; ramps' area, which the ramps (later in the table) draw over: no pixel is left undrawn where two edges meet.
+Procedure S02Build()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), step.i, i.i, y.i, c.i, col.i, r.i, yb.i
+  step = (h - 148) / 8
+  yb = 40 + 8 * step - 2                          ; the last band's bottom row
+  s02_ntri = 0
+  S02BgRect(w, h, 0, 0, w, 41)
+  S02BgRect(w, h, 0, 40, 21, yb + 1)
+  S02BgRect(w, h, w - 21, 40, w, yb + 1)
+  For i = 0 To 6
+    y = 40 + i * step + step - 2                  ; the gap under band i: rows y, y + 1
+    S02BgRect(w, h, 19, y - 1, w - 19, y + 3)
+  Next
+  S02BgRect(w, h, 0, yb - 1, w, h)
+  s02_nbg = s02_ntri
+  ; smooth ramps: banding at 16-bit, smooth at 32-bit (the same 16 triangles as before, made once a mode)
+  For i = 0 To 7
+    c = i * 36 : col = (c << 16) | (255 << 8) | (255 - c)
+    y = 40 + i * step
+    If s02_ntri + 2 > #S02_TRI_MAX : Break : EndIf
+    r = s02_ntri * 9
+    s02_tri[r] = 20 : s02_tri[r + 1] = y : s02_tri[r + 2] = 0
+    s02_tri[r + 3] = w - 20 : s02_tri[r + 4] = y : s02_tri[r + 5] = col
+    s02_tri[r + 6] = 20 : s02_tri[r + 7] = y + step - 2 : s02_tri[r + 8] = 0
+    r = r + 9
+    s02_tri[r] = w - 20 : s02_tri[r + 1] = y : s02_tri[r + 2] = col
+    s02_tri[r + 3] = w - 20 : s02_tri[r + 4] = y + step - 2 : s02_tri[r + 5] = col
+    s02_tri[r + 6] = 20 : s02_tri[r + 7] = y + step - 2 : s02_tri[r + 8] = 0
+    s02_ntri = s02_ntri + 2
+  Next
+EndProcedure
+
+; A corner's colour on its plane: plane 0 through (0, 0) ca, (w, 0) cb, (0, h) cc; plane 1 through (w, 0) cb,
+; (w, h) $202020, (0, h) cc - the two triangles the background was drawn as. wx, wy: x / w and y / h, x 65536.
+Procedure.i S02Shade(p.i, wx.i, wy.i)
+  Protected s.i, a.i, b.i, d.i, o.i, c.i
+  For s = 0 To 16 Step 8
+    If p = 0
+      a = (s02_ca >> s) & 255 : b = (s02_cb >> s) & 255 : d = (s02_cc >> s) & 255
+      o = a + (((b - a) * wx + (d - a) * wy + 32768) >> 16)
+    Else
+      a = (s02_cc >> s) & 255 : b = (s02_cb >> s) & 255
+      o = a + (((32 - a) * wx + (b - 32) * (65536 - wy) + 32768) >> 16)
+    EndIf
+    If o < 0 : o = 0 : EndIf
+    If o > 255 : o = 255 : EndIf
+    c = c | (o << s)
+  Next
+  ProcedureReturn c
+EndProcedure
+
+; The background pieces' corner colours for this picture's three corners.
+Procedure S02BgColours()
+  Protected r.i, j.i, p.i
+  For r = 0 To s02_nbg - 1
+    p = s02_wt[r * 8]
+    For j = 0 To 2
+      s02_tri[r * 9 + j * 3 + 2] = S02Shade(p, s02_wt[r * 8 + 1 + j * 2], s02_wt[r * 8 + 2 + j * 2])
+    Next
+  Next
+EndProcedure
+
+Global s02_name.s, s02_filter_name.s
+Global s02_line3.s, s02_line4.s, s02_col3.i, s02_col4.i   ; the panel's two result lines, made at the switch
+Procedure S02ModeName(m.i)
+  Protected f.s = "anti-alias + resample"
+  S02Mode(m)
+  If s02_filt = #LPM_VI_NEAREST : f = "no filter" : EndIf
+  If s02_filt = #LPM_VI_RESAMPLE : f = "resample only" : EndIf
+  If (s02_filt & $300) = #LPM_VI_AA_RESAMPLE_ALWAYS : f = "anti-alias, every line fetched" : EndIf
+  s02_name = Str(s02_w) + " x " + Str(s02_h) + "  " + Str(s02_bits) + "-bit  " + Str(s02_bufs) + " buffers"
+  s02_filter_name = f
+EndProcedure
+
+; The RDP's frames in flight finished, then the display opened again.
+; Made here, once a mode, and only drawn every picture: the panel's strings and the picture's triangle table.
+Procedure S02Switch(m.i)
+  Protected t0.i
+  S02Mode(m)
+  ; (the music producer while the RDP finishes - it builds only when a buffer is free; not a bare spin)
+  While LpmRdpFramesDone() < lpm_rdp_frames_sent : ScMusicUpdate() : Wend
+  ScQuiet()
+  t0 = LpmTicks()
+  LpmDisplayInit(s02_w, s02_h, s02_bits, s02_bufs, s02_filt, #LPM_TV_AUTO)
+  ScDisplayRows()                                 ; (the rows one to one: sc_runtime.pmi; each mode keeps its own filters)
+  s02_us = ((LpmTicks() - t0) * 64) / 3000
+CompilerIf #SC_SHOTS
+  s02_us = 20000                                  ; (the picture compare: the panel shows this number, and it is the timing's)
+CompilerEndIf
+  ScLoud()
+  s02_open = LpmDisplayResult()
+  ; "no filter" at this width: refused at 16-bit under 320, a code and nothing changed
+  s02_nearest = LpmDisplaySetFilters(#LPM_VI_NEAREST)
+  s02_nearest_code = LpmDisplayResult()
+  If s02_nearest : LpmDisplaySetFilters(s02_filt) : EndIf      ; (accepted: back to the mode's own)
+  For t0 = 0 To 3 : sc_hud_fbt(t0) = 0 : sc_hud_fbc(t0) = 0 : Next   ; (other buffers: none of them holds a HUD, sc_hud_cache.n64)
+  s02_sum = s02_sum + s02_us : s02_n = s02_n + 1
+  s02_mode = m
+  s02_seen = s02_seen | (1 << m)
+  PokeL(#SC_REPORT + $58C, s02_seen)
+  S02ModeName(m)                                  ; the caption's first two lines
+  If s02_open >= #LPM_DSP_WARN_FETCH_WIDE
+    s02_line3 = "switch " + Str(s02_us) + " us; wide-fetch warning " + Str(s02_open) : s02_col3 = $FFB060
+  Else
+    s02_line3 = "mode switch: " + Str(s02_us) + " us" : s02_col3 = $FFD040
+  EndIf
+  If s02_nearest = 0
+    s02_line4 = "no filter: refused, code " + Str(s02_nearest_code) : s02_col4 = $FF9090
+  ElseIf s02_bits = 16 And s02_w = 320
+    s02_line4 = "no filter: accepted, X_SCALE $201" : s02_col4 = $A8FFA8
+  Else
+    s02_line4 = "no filter: accepted" : s02_col4 = $A8FFA8
+  EndIf
+  S02Build()
+EndProcedure
+
+Global s02_bank_bad.i                             ; 1: the bank's first 48 KB were not this scene's (mode 3 then unsafe)
+Procedure S02Setup()
+  ; MODE 3'S THIRD BUFFER'S END, taken first (#S02_FB_BANK above): it must be the bank's very start
+  s02_bank_bad = Bool(ScSceneAlloc(#S02_FB_BANK) <> #SC_ASSET_RAM)
+  s02_t = 0 : s02_cover = 255 : s02_hold = 0
+  ; Lifetime counters survive another tour through the show. A partial
+  ; second visit keeps the first complete mode cycle's counts.
+  PokeL(#SC_REPORT + $584, s02_changes)
+  PokeL(#SC_REPORT + $588, s02_change_us)
+  S02Switch(0)
+  ; DisplayInit installed a new black buffer. Attribute it to the switch
+  ; before loading meshes, just as live mode changes resync their black.
+  ScViResync()
+  If ScLogoSetup() = 0 : s02_logo_fail = s02_logo_fail + 1 : EndIf
+  ScLogoRim()
+  s02_fade_tex = ScSceneAlloc(256)
+  If s02_fade_tex : LpmCacheWritebackInvalidateData(s02_fade_tex, 256) : s02_fade_tex = (s02_fade_tex & $1FFFFFFF) | $A0000000 : EndIf
+EndProcedure
+
+Procedure S02Update()
+  Protected phase.i, started.i, elapsed.i, k.i, fl.i
+  ; THE PACE OF THE MODE ON SCREEN (the switch was made in the update before): 3 fields a picture at 640 x 480,
+  ; 2 elsewhere - declared to the show (sc_div: its tracker and its scene frame) and to the display before this
+  ; picture is drawn, and the step s02_t takes, so the switch still lands on phase 0 (150 = 50 x 3 = 75 x 2)
+  fl = S02Fields(s02_mode)
+  If fl <> sc_div
+    sc_div = fl : If s02_hold = 0 : LpmDisplayPace(fl) : EndIf     ; (held: the pace comes back with the third picture, S02Draw)
+  EndIf
+  s02_t = s02_t + sc_div
+  phase = s02_t % 150
+  If phase = 0 And s02_t < 150 * #S02_MODES
+    ; The previous draw covered the HUD too. Wait until that actual black
+    ; buffer is on screen, not merely queued, before reprogramming the VI.
+    While LpmDisplayShown() <> sc_fb : ScMusicUpdate() : Wend
+    ; THE MUSIC BY ITS DEADLINE, BEFORE THE SWITCH: LpmDisplayInit feeds nothing for as long as it fills the new
+    ; buffers (the RDP: ~18 ms at 640 x 480 x 32, then up to a field). So every free buffer is built now (one a call,
+    ; three at most), the RSP's mixes are waited for, and the pump hands the AI what it can take: then at least two
+    ; whole buffers (2 x 51.2 ms) are in hand when the switch starts. Outside the measured display operation.
+    For k = 1 To #SC_MUSIC_SLOTS
+      If LpmMixerFree() = 0 : Break : EndIf
+      ScMusicUpdate()
+    Next
+    LpmRspqSync() : LpmRspqPriSync() : LpmMixerPump()
+    started = LpmTicks()
+    S02Switch((s02_mode + 1) % #S02_MODES)
+    ScViResync()
+    k = S02Black(s02_mode)
+    If k : s02_hold = LpmDisplayFpsLimit((LpmDisplayRefresh100() + k - 1) / k) : EndIf
+    elapsed = ((LpmTicks() - started) * 64) / 3000
+    If elapsed > s02_change_us : s02_change_us = elapsed : EndIf
+    s02_changes = s02_changes + 1
+    PokeL(#SC_REPORT + $584, s02_changes)
+    PokeL(#SC_REPORT + $588, s02_change_us)
+  EndIf
+  ; the black under each switch, eased in and out (smoothstep's quintic): 255 exactly on the picture before
+  ; the switch and on the one after it, as before - only the ramp between is no longer a straight line
+  s02_cover = 0
+  If phase < #S02_FADE And s02_t < 150 * #S02_MODES : s02_cover = LpmT3dTrunc(255.0 * ScEase((#S02_FADE - phase) / (#S02_FADE * 1.0)) + 0.5) : EndIf
+  If phase >= 150 - #S02_FADE And s02_t < 150 * #S02_MODES - #S02_FADE
+    s02_cover = LpmT3dTrunc(255.0 * ScEase((phase - (150 - sc_div - #S02_FADE)) / (#S02_FADE * 1.0)) + 0.5)
+  EndIf
+  If s02_n > 0 : sc_metric = s02_sum / s02_n : EndIf
+EndProcedure
+
+; THIS SCENE'S BLACK (ScFade(a)), THE SAFE MARGINS WITHOUT READING THEM (2026-12-13). The black of a mode's fade goes over
+; the whole picture: at 640 x 480 x 32 the RDP reads and writes 38,400 blocks, 32 ms. But the rows outside the safe area,
+; 32 at the top and 32 at the foot, hold nothing but the HUD's bands' one colour (no text goes there: THE TITLE-SAFE CHECK,
+; sc_text.n64), so what the black leaves of them is known: the RDP dithers by the pixel's place in a 4 x 4 square, so it is
+; 16 colours. They are worked out here and drawn as a repeating 4 x 4 texture, opaque: a write and no read, the same
+; pixels. At 32 bits only (a 16-bit picture's fade has time enough), and only over a HUD that is there.
+;   the band's pixel as it was drawn:   m = dither(c, d), d the magic square's number at the pixel (0 - 7)
+;   the black over it:                  dither((m * (32 - (min(a + d, 255) >> 3))) >> 5, d)   - d is added to the alpha too
+;   dither(c, d): c raised to the next multiple of 8 if its low three bits are more than d
+Procedure.i S02Dither(c.i, d.i)
+  If (c & 7) > d : c = (c & $F8) + 8 : If c > 255 : c = 255 : EndIf : EndIf
+  ProcedureReturn c
+EndProcedure
+Procedure S02Fade(a.i)
+  Protected k.i = ScHudFb(), i.i, s.i, d.i, v.i, p.i, t.i, w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), m.i = ScSafeY()
+  If a <= 0 : ProcedureReturn : EndIf
+  If a < 255 And s02_fade_tex And LpmDisplayPixelBytes() = 4 And (m & 3) = 0 And k < 3
+    If sc_hud_fbt(k) = sc_hud_gtop And sc_hud_fbc(k) = sc_hud_gcap       ; (this picture has its HUD, drawn or kept)
+      t = s02_fade_tex + s02_fade_k * 64 : s02_fade_k = (s02_fade_k + 1) & 3
+      For i = 0 To 15
+        d = ($7160352442530617 >> ((i >> 2) * 16 + (3 - (i & 3)) * 4)) & 15     ; the magic square, its rows 0617 4253 3524 7160
+        v = a + d : If v > 255 : v = 255 : EndIf
+        p = 255
+        For s = 0 To 2
+          p = p | (S02Dither((S02Dither(($180E0C >> (s * 8)) & 255, d) * (32 - (v >> 3))) >> 5, d) << (24 - s * 8))   ; 12, 14, 24: ScHudBand's
+        Next
+        PokeL(t + i * 4, p)
+      Next
+      LpmRdpTextureForget(t)
+      If LpmRdpLoadTexture(t, 4, 4, #LPM_TEX_RGBA32 | #LPM_TEX_WRAP)
+        LpmRdpModeTexture(0)
+        LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+        LpmRdpTextureRect(0, 0, w, m, 0, 0, 1024, 1024)
+        LpmRdpTextureRect(0, h - m, w, h, 0, 0, 1024, 1024)
+        LpmRdpDither(#LPM_DITHER_SQUARE, #LPM_DITHER_A_SAME)
+        LpmRdpModeFlat(0, 0, 0, a)
+        LpmRdpFillRect(0, m, w, h - m)
+        ProcedureReturn
+      EndIf
+    EndIf
+  EndIf
+  ScFade(a)
+EndProcedure
+
+Procedure S02Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), x.i, y.i
+  Protected f.i = sc_scene_frame, e.d, ph.i = s02_t % 150, bx0.i, by0.i, bx1.i, by1.i
+  ; A BLACK PICTURE (the show's fade out complete, sc_fout = #SC_FADE; or this scene's own black under a mode
+  ; switch, s02_cover 255 - the picture before it and the switch's own): every pixel of it is covered by black, so
+  ; none of the scene is drawn under it - just the black (the show's ScFade then covers the HUD as well). Drawing
+  ; the whole scene there (the lit logo through the RSP, the ramps) made that frame the dearest of the scene in a
+  ; two-buffer mode, and the switch waits for it to be on screen.
+  If s02_hold And ph >= 9 : LpmDisplayPace(sc_div) : s02_hold = 0 : EndIf   ; (THE BLACK BEFORE A 640 x 480 MODE'S FADE-IN)
+  If sc_fout >= #SC_FADE Or s02_cover >= 255
+    LpmRdpModeFill(0)
+    LpmRdpFillRect(0, 0, w, h)
+    ProcedureReturn
+  EndIf
+  ; THE BACKGROUND: the four corners' colours drift slowly round each other (two slow sines) - a living
+  ; picture in every mode (the ramps are the test pattern). (No stars here: in the two-buffer modes,
+  ; 640 x 480 x 32 above all, the frame has no room for their 96 mode changes - measured: late pictures.)
+  ; Drawn only where it shows - around and between the ramps (S02Build) - with the ramps, smooth at 32-bit and
+  ; banded at 16, in ONE batch call: the table's geometry is the mode's, only the background's colours are this
+  ; picture's.
+  e = 0.5 + 0.5 * LpmT3dSin(f * 0.006)
+  s02_ca = ScMix($202060, $3A2050, e) : s02_cb = ScMix($602020, $503068, 1.0 - e) : s02_cc = ScMix($206020, $1C4A58, e)
+  S02BgColours()
+  ; CUT AT THE HUD'S BANDS (2026-12-12): they are opaque and cover the rows outside sc_see_y0 .. sc_see_y1 after this
+  ; (ScHudSee). Cut by the scissor, not in the table: a triangle cut there keeps every other pixel's colour to the bit.
+  ; (2026-12-13) The scissor stays there for the whole page, so nothing of it is drawn under the bands, and they are
+  ; left as they are in a buffer that already holds them (THE HUD KEPT, sc_hud_cache.n64). This scene's own black goes
+  ; over the HUD too: a buffer that has had it holds no HUD any more (ScHudDirty, the main loop's), but the two pictures
+  ; of a fade-out are drawn over clean ones and keep theirs.
+  ScHudSee()
+  ScHudKeep()
+  LpmRdpScissor(0, sc_see_y0, w, sc_see_y1)
+  LpmRdpModeShade()
+  If s02_ntri : LpmRdpShadeTriangles(@s02_tri[0], s02_ntri) : EndIf
+  LpmRspqRdpFlush(sc_rq)                          ; (the RDP begins on them while the CPU makes the logo's matrices)
+  ; a moving bar test: tearing would split it. Drawn after the ramps, so it
+  ; is one unbroken stripe at every size (drawn before them, the ramps cut
+  ; it into dashes - seen at 640 x 480)
+  ; (it sweeps across and back on an eased sine, 4 seconds a way, instead of wrapping from the right edge
+  ; to the left in one step)
+  x = LpmT3dTrunc((w - 8) * (0.5 - 0.5 * LpmT3dCos(f * 0.0131)))
+  ; (opaque white: in fill mode on a 16-bit picture, four pixels a clock and the same pixels written; in one cycle on
+  ; a 32-bit one, where the console was seen to leave holes in fill rectangles - as ScHudBand)
+  If LpmDisplayPixelBytes() = 2 : LpmRdpModeFill(LpmRgb16(255, 255, 255)) : Else : LpmRdpModeFlat(255, 255, 255, 255) : EndIf
+  LpmRdpFillRect(x, 20, x + 8, h - 114)
+  ; The intro's actual 4146-triangle logo, lit live in every VI mode.
+  ; The box of what it draws with depth, the only pixels whose depth is cleared (ScLogoDraw's THE RING WITHOUT DEPTH):
+  ; the points of the words, the ring's inner wall and the plate projected at every field of the scene's motion (the
+  ; viewport and the distance are the mode's), four pixels and more to spare.
+  If h = 480
+    bx0 = 110 : by0 = 128 : bx1 = 568 : by1 = 260
+  ElseIf h = 240
+    bx0 = 56 : by0 = 42 : bx1 = 264 : by1 = 106
+  Else                                            ; 256 x 224
+    bx0 = 42 : by0 = 39 : bx1 = 228 : by1 = 93
+  EndIf
+  If ScLogoDraw(sc_rq, #SC_SCENE_RAM, 12, 24, w - 24, h - 140, s02_t, bx0, by0, bx1, by1)
+    s02_logo_seen = s02_logo_seen | (1 << s02_mode)
+  Else
+    s02_logo_fail = s02_logo_fail + 1
+  EndIf
+  PokeL(#SC_REPORT + $5F4, s02_logo_seen)
+  PokeL(#SC_REPORT + $5F8, s02_logo_fail)
+  ScHealth(sc_logo_ready <> 0 And s02_logo_fail = 0 And s02_n > 0 And s02_bank_bad = 0)
+  ; After each switch (under black) the panel's lines come in one after another, eased; the panel itself stays
+  ; (it is the mode's caption).
+  ; ITS PLACE, ROWS UP FROM THE HUD'S CAPTION BAND (2026-12-12): the text has the same pixel size in every mode, so
+  ; the panel is the same 52 rows with the same four baselines in every mode, 2 rows clear of the band. Until then
+  ; its rows were lines of a 240-row layout mapped by ScAreaY, whose heights scale with the display: at 480 the panel
+  ; reached 44 rows under the band and the last three lines were clamped onto one baseline above it.
+  y = ScAreaBottom()
+  LpmRdpModeFlat(8, 12, 24, 230)
+  LpmRdpFillRect(6, y - 54, w - 6, y - 2)
+  LpmRdpModeFlat(255, 176, 48, 200)
+  LpmRdpFillRect(w / 2 - LpmT3dTrunc((w / 2 - 12) * ScIn(ph, 4, 30)), y - 54, w / 2 + LpmT3dTrunc((w / 2 - 12) * ScIn(ph, 4, 30)), y - 53)
+  ScTextFade(255)
+  ; (the four lines' strings and colours were made at the switch - S02Switch - and are only drawn here)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(ph, 6, 18)) : ScTextC(sz_body, w / 2, y - 40, s02_name, $FFFFFF)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(ph, 12, 18)) : ScTextC(sz_small, w / 2, y - 30, s02_filter_name, $C8D0E0)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(ph, 18, 18)) : ScTextC(sz_small, w / 2, y - 21, s02_line3, s02_col3)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(ph, 24, 18)) : ScTextC(sz_small, w / 2, y - 11, s02_line4, s02_col4)
+  ScTextMode()
+  LpmRdpScissor(0, 0, w, h)
+EndProcedure
+
+Procedure S02Teardown()
+  If s02_hold : LpmDisplayPace(sc_div) : s02_hold = 0 : EndIf
+  ScLogoTeardown()
+  S02Switch(0)
+EndProcedure

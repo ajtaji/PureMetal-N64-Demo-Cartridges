@@ -1,0 +1,13 @@
+; Scene 6: lit, textured, clipped scarecrow and map descent. The scarecrow is
+; the rigged model, drawn SKINNED (lpm_t3d's rigid skinning: the bone
+; palette composed here, the bones posed by the CPU every frame - the player's
+; ScarRig); the birds' and the lawn's points are made by the CPU.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#SC_PROG_ID = #SC_PID + 5
+#SC_PROG_OPTS = #SC_O_T3D | #SC_O_DUMP | #SC_O_MIX | #SC_O_SYN
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_SKIN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

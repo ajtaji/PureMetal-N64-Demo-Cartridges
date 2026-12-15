@@ -1,0 +1,135 @@
+; The additional, unscored streaming interval. The first600 fields retain
+; scene12's original128KB benchmark. Four movie pages are warmed at setup;
+; subsequent pairs are fetched/decoded/copied while other pages are drawn.
+#S12X_BASE = (#SC_SCENE_RAM + $20000) | $A0000000
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_asset_stream.n64"
+Global s12_movie.i, s12_view.i, s12_view_next.i, s12_starves.i, s12_started.i
+Global s12_stream_t.i, s12_stream_us.i, s12_stream_rate.i, s12_warm_overlap.i
+Global Dim s12_until.i(4)
+
+Procedure S12MoviePrepare()
+  Protected k.i
+  s12_movie = 0 : s12_view = -1 : s12_view_next = 0 : s12_starves = 0 : s12_started = 0
+  s12_stream_us = 0 : s12_stream_rate = 0
+  For k = 0 To 3 : s12_until(k) = 0 : Next
+  s12x_h = LpmFsOpen("data/flight.plz")
+  If s12x_h <= 0 : ProcedureReturn : EndIf
+  s12x_paced = 1                                   ; (one decode and one check a picture: sc_asset_stream.n64)
+  If S12XStart(s12x_h, sc_rq) = 0 : ProcedureReturn : EndIf
+  If s12x_total <> $400000 Or s12x_count <> 256 : ProcedureReturn : EndIf
+  While s12x_copied < 4 And s12x_bad = 0 : S12XPump() : Wend  ; black setup, not a timed frame
+  s12_warm_overlap = s12x_overlap
+  s12_movie = Bool(s12x_bad = 0)
+EndProcedure
+
+Procedure S12MovieUpdate()
+  Protected k.i, ready.i, elapsed.i
+  If s12_started = 0
+    ; Freeze the SAME benchmark's average; streaming adds no fake twin score.
+    If sc_mn > 0 : sc_metric = sc_msum / sc_mn : sc_metric2 = sc_msum2 / sc_mn : EndIf
+    sc_fixed = 1 : s12_started = 1 : s12_stream_t = LpmTicks()
+  EndIf
+  If s12_movie = 0 : ScHealth(0) : ProcedureReturn : EndIf
+  ; Retire old display pages in pairs, so two decodes can overlap queued
+  ; RSP copies. A fence alone is insufficient: the RDP must finish its
+  ; texture reads before a slot's output can be replaced.
+  For k = 0 To 3
+    If k <> s12_view And s12x_state(k) = 3 And s12x_page(k) < s12_view_next
+      If LpmRdpFramesDone() >= s12_until(k) : ready = ready + 1 : EndIf
+    EndIf
+  Next
+  If ready >= 2
+    For k = 0 To 3
+      If k <> s12_view And s12x_state(k) = 3 And s12x_page(k) < s12_view_next
+        If LpmRdpFramesDone() >= s12_until(k) : S12XRelease(k) : EndIf
+      EndIf
+    Next
+  EndIf
+  S12XPump()
+  If ((sc_scene_frame - 600) & 1) = 0 And s12_view_next < s12x_count
+    ready = 0
+    For k = 0 To 3
+      If s12x_state(k) = 3 And s12x_page(k) = s12_view_next
+        s12_view = k : s12_view_next = s12_view_next + 1 : ready = 1 : Break
+      EndIf
+    Next
+    If ready = 0 : s12_starves = s12_starves + 1 : EndIf
+  EndIf
+  If s12_stream_us = 0 And s12x_copied = s12x_count
+    s12_stream_us = ((LpmTicks() - s12_stream_t) * 1000000) / #LPM_TICKS_PER_SECOND
+  EndIf
+  elapsed = s12_stream_us
+  If elapsed = 0 : elapsed = ((LpmTicks() - s12_stream_t) * 1000000) / #LPM_TICKS_PER_SECOND : EndIf
+  If elapsed > 0 : s12_stream_rate = (s12x_bytes - 65536) * 1000000 / (elapsed * 1024) : EndIf
+  PokeL(#SC_REPORT + $420, s12x_copied) : PokeL(#SC_REPORT + $424, s12x_bytes)
+  PokeL(#SC_REPORT + $428, s12x_stored) : PokeL(#SC_REPORT + $42C, s12x_bad)
+  PokeL(#SC_REPORT + $430, s12_starves) : PokeL(#SC_REPORT + $434, s12x_overlap - s12_warm_overlap)
+  PokeL(#SC_REPORT + $438, s12_stream_rate) : PokeL(#SC_REPORT + $43C, s12_view_next)
+  ScHealth(s12x_bad = 0 And s12_starves = 0 And s12_bad = 0 And s12_err = 0)
+EndProcedure
+
+; THE STARS (the runtime's ScStars - the same stars: the same places, twinkle and colours) as ONE batch, as the 3D
+; scene's S05Stars (2026-11-18): each star a fill record with its own colour in s12_star, then one LpmRdpFillRects -
+; 192 library calls a picture to 2. The pan's wrap: one `%` a picture and a correction a star; (v * 9) / 8 as a
+; shift (v is at least 12). s12_star: the program's variable, read by the library during the call only.
+Global Dim s12_star.i(96 * 5)
+Procedure S12Stars(w.i, sx.i, f.i, fade.d)
+  Protected k.i, x.i, y.i, v.i, a.d, big.i, n.i, r.i, sxm.i
+  sxm = sx % w
+  For k = 0 To 95
+    a = LpmT3dSin(f * (0.021 + (k & 7) * 0.004) + k * 1.7)
+    v = LpmT3dTrunc(sc_star_b(k) * (0.62 + 0.38 * a) * fade)
+    If v < 12 : Continue : EndIf
+    x = sc_star_x(k) + sxm
+    If x < 0 : x = x + w : EndIf
+    If x >= w : x = x - w : EndIf
+    y = sc_star_y(k)
+    big = (k & 1) * Bool(v > 150)
+    r = n * 5
+    s12_star(r) = x : s12_star(r + 1) = y : s12_star(r + 2) = x + 1 + big : s12_star(r + 3) = y + 1 + big
+    s12_star(r + 4) = LpmRgb16(v, v, ((v * 9) >> 3) + 16)
+    n = n + 1
+  Next
+  If n > 0
+    LpmRdpModeFill(s12_star(4))                     ; (fill mode first: each record's colour then goes in place)
+    LpmRdpFillRects(@s12_star(0), n)
+  EndIf
+EndProcedure
+
+Procedure S12MovieDraw()
+  Protected band.i, a.i, t.i, f.i = sc_scene_frame, w.i = 320, h.i = 240
+  ; the night the stream plays in (a sky, stars, motes - the runtime's ScBackdrop with its stars as one batch), and
+  ; a soft frame round the picture
+  ScSky(w, h, (h * 5) / 8, $04101C, ScMix($0E3A4A, $1A2A5A, 0.5 + 0.5 * LpmT3dSin(f * 0.0045)), $03060C)
+  S12Stars(w, LpmT3dTrunc(f * 0.09), f, 0.85)
+  ScMotes(w, h, 14, f, $A0FFE0, 0.9)
+  LpmRdpModeFlat(150, 220, 255, 60) : LpmRdpFillRect(29, 33, 291, 167)
+  LpmRdpModeFlat(0, 0, 0, 200) : LpmRdpFillRect(31, 35, 289, 165)
+  If s12_view >= 0
+    LpmRdpModeTexture(0)
+    For band = 0 To 3
+      a = #S12X_OUT + s12_view * $4000 + band * 4096
+      LpmRdpTextureForget(a)               ; same RAM address, a new movie page
+      t = LpmRdpLoadTexture(a, 128, 16, #LPM_TEX_RGBA16)
+      If t = 0 : s12x_bad = 8 : Break : EndIf
+      LpmRdpTextureRect(32, 36 + band * 32, 288, 68 + band * 32, 0, 0, 512, 512)
+    Next
+    s12_until(s12_view) = lpm_rdp_frames_sent + 1
+  EndIf
+  ScTextFade(ScRowA(f - 600, 0))
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 29), "Streaming: aurora over water", $FFD040)
+  sc_text_alpha = ScRowA(f - 600, 2)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 177), "4 MiB decoded / " + Str(s12x_stored / 1024) + " KiB in ROM; 212 KiB ring", $C8D0E0)
+  sc_text_alpha = ScRowA(f - 600, 3)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 189), Str(s12_view_next) + "/256 frames; " + Str(s12_stream_rate) + " KiB/s paced; errors " + Str(s12x_bad + s12_starves), $A8FFA8)
+  ScTextMode()
+  ScVeil(ScDipAlpha(f, 600, 18))                 ; (the dip's second half: the stream comes up out of black)
+EndProcedure
+
+Procedure S12MovieClose()
+  ; ScSwitch also drains the RDP, but its audit must see our own slots idle.
+  While LpmRdpFramesDone() < lpm_rdp_frames_sent : Wend
+  S12XClose()
+  If s12x_h > 0 : LpmFsClose(s12x_h) : EndIf
+  s12_movie = 0
+EndProcedure

@@ -1,0 +1,166 @@
+; sc_s03_rdp.n64 - scene 3, the RDP through lpm_rdp: fill rectangles, flat
+; and Gouraud triangles, textured rectangles - the syncs and the TMEM loads
+; the library's, never the program's.
+; THE JOB, every frame (libdragon's twin, rdp_twin.c, does the same through
+; rdpq): 64 fill rectangles, 200 flat triangles, 200 shaded triangles, 64
+; textured 16 x 16 rectangles from two textures.
+; MEASURED: the CPU microseconds it takes to work out the frame's geometry and
+; write its commands. The tiles do not move: their records are made once and
+; drawn by one batch call. What moves is drawn by single calls - a batch's
+; records written afresh every frame cost this compiler as much as the calls
+; they save (measured).
+; MOVIE QUALITY (2026-11-06): the 64 tiles (the measured fills, still a block) are a night-sky wall - deep
+; blue at the top to violet at the bottom, each tile its own shade - not an 8 x 8 checkerboard of greys; motes
+; of light drift up in front of everything, after the timed part. The fan, the wheel and the bobbing textures
+; turn as the twin's do (their numbers are part of the measured job); they are already turning when the
+; scene fades in.
+#S03_TEX = #SC_SCENE_RAM                  ; two 16 x 16 RGBA16 textures, 512 bytes each
+Global Dim s03_sin.i[360]                 ; sine, x 1024, by the degree (Bhaskara's formula: integers only)
+Global Dim s03_sin2.i[720]                ; the same, twice round: s03_sin2[d % 360 + 360] for any d
+Global Dim s03_fill.i[64 * 5]             ; the batches' records (lpm_rdp's BATCHES)
+Global s03_t.i, s03_us.i, s03_blk.i
+; THE FRAME'S PLACES AND ANGLES (2026-11-09), worked out before the timed job and read by it where it read
+; s03_t * 2, s03_t * 3 and w / 4, 3 w / 4: the fan's and the wheel's base angles advance at a speed that
+; breathes slowly round its old rate (a gust, eased, never a stop), and both centres drift a few pixels on
+; slow incommensurate sines - the shot's slow camera. Per triangle the job is the twin's, unchanged: the
+; same sines from the same table, the same 400 triangles; only where its base angle and centre come from.
+Global s03_fa.i, s03_wa.i, s03_fx.i, s03_wx.i, s03_cy.i
+Global s03_fp.d, s03_wp.d
+#S03_BLOCK = #SC_SCENE_RAM + $1000        ; the still tiles' block (lpm_rdp's BLOCKS), 8 KB
+; THE JOB RECORDED, NOT WAITED FOR (2026-11-16): the timed job's commands are written into a block (two, by the
+; picture's parity: the RDP may still read the one before while the next is written) and handed to the RDP
+; through the queue after the timing. Until then the CPU kicked the frame's start and SPUN until the RDP was idle
+; (DPC_STATUS) so the job's own list hand-overs would not wait on the RDP inside its timing: it waited for the
+; picture before's whole RDP work, every picture (13.4% of all the CPU's cycles, every picture of the job's part
+; over its field on the console's timing). The job is the same calls in the same order; what it writes goes to
+; memory, as libdragon's rdpq writes its buffer, and no RDP wait can fall inside its timing.
+#S03_JOB = #SC_SCENE_RAM + $40000         ; the job's two blocks, $9000 apart (after the facets' lists, to +$35000)
+#S03_JOB_BYTES = $9000
+
+Macro S03S(d)
+  s03_sin2[(d) % 360 + 360]
+EndMacro
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_triangle_stress.n64"
+
+Procedure.i S03Sin(d.i)
+  d = d % 360 : If d < 0 : d = d + 360 : EndIf
+  ProcedureReturn s03_sin[d]
+EndProcedure
+
+Procedure S03Setup()
+  Protected d.i, x.i, y.i, c.i, a.i, i.i, k.i
+  LpmRspqKickHookSet()                          ; (the CPU's list ends the picture through the queue, as the job does)
+  For d = 0 To 179
+    s03_sin[d] = (4 * d * (180 - d) * 1024) / (40500 - d * (180 - d))
+    s03_sin[d + 180] = -s03_sin[d]
+  Next
+  For d = 0 To 719 : s03_sin2[d] = s03_sin[d % 360] : Next
+  For y = 0 To 15
+    For x = 0 To 15
+      If ((x >> 2) + (y >> 2)) & 1 : c = LpmRgb16(255, 200, 40) : Else : c = LpmRgb16(40, 60, 200) : EndIf
+      PokeW((#S03_TEX | $A0000000) + (y * 16 + x) * 2, c)
+      a = x * 16 : If y & 1 : a = 255 - a : EndIf
+      PokeW((#S03_TEX | $A0000000) + 512 + (y * 16 + x) * 2, LpmRgb16(a, 255 - a, 128))
+    Next
+  Next
+  For i = 0 To 63                                ; the background tiles' records (lpm_rdp's BATCHES)
+    x = (i % 8) * (#SC_W / 8) : y = 16 + (i / 8) * ((#SC_H - 62) / 8) : k = i * 5
+    s03_fill[k] = x : s03_fill[k + 1] = y : s03_fill[k + 2] = x + (#SC_W / 8) - 1 : s03_fill[k + 3] = y + ((#SC_H - 62) / 8) - 1
+    s03_fill[k + 4] = LpmRgb16(14 + (i / 8) * 6 + ((i * 37) % 7), 16 + (i / 8) * 3 + ((i * 53) % 5), 52 + (i / 8) * 6 - (i % 8))
+  Next
+  s03_t = 0
+  LpmRdpBlockBegin(#S03_BLOCK, 8192)             ; the tiles' commands, recorded once - here, in the set-up (until
+  LpmRdpFillRects(@s03_fill[0], 64)              ; 2026-11-16 at the first frame: that picture over its field)
+  s03_blk = LpmRdpBlockEnd()
+  s03_fp = 0.0 : s03_wp = 0.0
+  ScStarsInit(303)
+  S03StressSetup()
+EndProcedure
+
+Procedure S03Update()
+  Protected f.i = sc_scene_frame, g.d
+  s03_t = s03_t + 1
+  g = 1.0 + 0.3 * LpmT3dSin(f * 0.0071)                         ; the gust: 0.7 .. 1.3 of the old speed
+  s03_fp = s03_fp + 2.0 * g : s03_wp = s03_wp - 3.0 * g
+  If s03_fp >= 360.0 : s03_fp = s03_fp - 360.0 : EndIf
+  If s03_wp < 0.0 : s03_wp = s03_wp + 360.0 : EndIf
+  s03_fa = LpmT3dTrunc(s03_fp) : s03_wa = LpmT3dTrunc(s03_wp)
+  s03_fx = #SC_W / 4 + LpmT3dTrunc(9.0 * LpmT3dSin(f * 0.0047))
+  s03_wx = (#SC_W * 3) / 4 + LpmT3dTrunc(9.0 * LpmT3dSin(f * 0.0039 + 2.0))
+  s03_cy = #SC_H / 2 - 10 + LpmT3dTrunc(5.0 * LpmT3dSin(f * 0.0053 + 1.0))
+  If sc_fixed = 0 : sc_metric = s03_us : EndIf
+EndProcedure
+
+; The geometry, the same numbers as the twin's: a sine by the degree, from a
+; table twice round (one modulo, no call).
+
+Procedure S03Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), i.i, a.i, b.i, r.i, cx.i, cy.i, t0.i, x.i, y.i, k.i, ha.i, hb.i
+  If sc_scene_frame >= 600 : S03StressDraw() : ProcedureReturn : EndIf
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  t0 = LpmCpuCount()
+  ; THE ORDER OF THE CPU'S WORK (2026-11-26): the job is recorded FIRST, then the tiles and the job go to the RDP
+  ; one after the other - the RDP is given the same commands in the same order (tiles, job, then the rest), so the
+  ; picture is the same. WHY: the first RDP work a picture queues waits for the picture before's SYNC_FULL to be
+  ; taken (lpm_rspq's gate, LpmRdpSyncFullWait). With the tiles queued first, that wait came BEFORE the job's
+  ; ~5.9 ms of recording and the RDP stood idle through the recording: the two ran one after the other. In the dip
+  ; to black before frame 600 and under the show's fade-in (the veil: ~190,000 RCP cycles more a picture) the RDP's
+  ; picture is ~13 ms, the CPU waited ~7.5 ms there and the loop took 17 - 18.5 ms (one picture held a field,
+  ; measured). Recorded first, the job's recording runs while the RDP finishes the picture before.
+  ; The job (block double-buffered by s03_t: the RDP may still read the picture before's, never this one's).
+  LpmRdpBlockBegin(#S03_JOB + (s03_t & 1) * #S03_JOB_BYTES, #S03_JOB_BYTES)   ; (THE JOB RECORDED, above)
+  ; 200 flat triangles: a spinning fan on the left
+  cx = s03_fx : cy = s03_cy : r = 70
+  LpmRdpModeFlat(255, 120, 40, 255)
+  For i = 0 To 199
+    a = s03_fa + i * 9 : b = a + 5 : k = i * 6
+    LpmRdpTriangle(cx, cy, cx + (S03S(a + 90) * r) / 1024, cy + (S03S(a) * r) / 1024, cx + (S03S(b + 90) * r) / 1024, cy + (S03S(b) * r) / 1024)
+  Next
+  ; 200 Gouraud triangles: a spinning wheel on the right
+  cx = s03_wx : r = 70
+  LpmRdpModeShade()
+  For i = 0 To 199
+    a = s03_wa + i * 9 : b = a + 6 : k = i * 9
+    LpmRdpShadeTriangle(cx, cy, $FFFFFF, cx + (S03S(a + 90) * r) / 1024, cy + (S03S(a) * r) / 1024, ((128 + S03S(a) / 8) << 16) | ((128 + S03S(a + 120) / 8) << 8) | (128 + S03S(a + 240) / 8), cx + (S03S(b + 90) * r) / 1024, cy + (S03S(b) * r) / 1024, ((128 + S03S(b + 60) / 8) << 16) | ((128 + S03S(b + 180) / 8) << 8) | (128 + S03S(b + 300) / 8))
+  Next
+  ; 64 textured rectangles from two textures, both kept in TMEM (the second frame on, the loads send nothing)
+  LpmRdpModeTexture(0)
+  ha = LpmRdpLoadTexture(#S03_TEX, 16, 16, #LPM_TEX_RGBA16)
+  hb = LpmRdpLoadTexture(#S03_TEX + 512, 16, 16, #LPM_TEX_RGBA16)
+  For i = 0 To 63
+    x = 8 + (i % 16) * 19 : y = h - 84 + (i / 16) * 6 + (S03S(s03_t * 4 + i * 20) * 4) / 1024 : k = i * 9
+    If i & 1 : LpmRdpUseTexture(hb) : Else : LpmRdpUseTexture(ha) : EndIf
+    LpmRdpTextureRect(x, y, x + 16, y + 16, 0, 0, 1024, 1024)
+  Next
+  k = LpmRdpBlockEnd()
+  ; 64 fill rectangles: the background tiles, each its own fill colour - they
+  ; do not move, so their commands were recorded once into a block and each
+  ; frame the RSP feeds it (libdragon's twin: rspq_block_run).
+  LpmRspqRdpRun(sc_rq, s03_blk)
+  If k : LpmRspqRdpRun(sc_rq, k) : EndIf          ; the job to the RDP, after the tiles, through the queue
+  ; (timed to here, both hand-overs included, since 2026-12-13: the twin's calls write into its queue as they go)
+  s03_us = (((LpmCpuCount() - t0) & $FFFFFFFF) * 64) / 3000          ; (Count wraps every 91.6 s)
+  ScLoud()
+  ; THE NIGHT over the wall (after the timed job): the stars come out over its upper rows, a low moonrise glow
+  ; breathes along its foot, and the motes drift up in front of everything
+  ScStars(w, LpmT3dTrunc(sc_scene_frame * 0.07), sc_scene_frame, 0.75)
+  a = LpmT3dTrunc(26.0 + 10.0 * LpmT3dSin(sc_scene_frame * 0.009))
+  For i = 0 To 5
+    LpmRdpModeFlat(255, 190, 120, (a * (6 - i)) / 6)
+    LpmRdpFillRect(0, 186 - i * 6, w, 192 - i * 6)
+  Next
+  ScMotes(w, h, 30, sc_scene_frame, $FFE0B0, 1.0)
+  sc_step = 5                                    ; (the largest move a frame: the wheel's rim, at most 4 degrees at 70 px)
+  ScTextFade(255)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(sc_scene_frame, 8, 30))
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 28), "528 primitives a frame: 64 fills, 400 triangles, 64 textured", $FFFFFF)
+  sc_text_alpha = LpmT3dTrunc(255.0 * ScIn(sc_scene_frame, 20, 30))
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 40), "64 still tiles: one block, recorded once, replayed", $A8D8FF)
+  ScTextMode()
+  ScVeil(ScDipAlpha(sc_scene_frame, 600, 18))     ; (the cut to the facets at 600: under black)
+EndProcedure
+
+Procedure S03Teardown()
+  LpmRspqSync()
+  lpm_rdp_kickhook = 0                          ; (the CPU's own kick again, as every other scene)
+EndProcedure

@@ -1,0 +1,180 @@
+; sc_s08_mixer.n64 - scene 8, sound: the mixer (lpm_mixer) - 32 channels of 16-bit PCM at once on the RSP.
+; THE JOB (libdragon's twin, mixer_twin.c, job 2): 48 kHz stereo out; the sound is one tone
+; (4,096 samples of 16-bit mono, looping whole; here sound/tone.pcm); channel k at
+; 48000 x (0.5 + 1.5 k / 31) Hz (steps 0.5 to 2.0), panned (k % 8) / 7; LpmMixerPump once a video frame, as
+; the twin calls mixer_try_play.
+; INTERPOLATION, LIKE FOR LIKE: frames 0-299 CUBIC (#LPM_MIX_CUBIC: 4 taps, lpm_mixer_cubic.n64rsp), as libdragon's
+; (39d0d60, cubic Hermite, src/audio/rsp_mixer.S) - THE SCORED NUMBER; frames 300-599 ours LINEAR (2 taps, our
+; default; libdragon has no such mode: its own row, not scored).
+; MEASURED THE SAME WAY ON BOTH SIDES (2026-11-06): the RSP's share by the HUD's 2 kHz sampler of SP_STATUS
+; (ScSample: not halted), over a whole window - frames 60-299 cubic, 360-599 linear (a second after each start,
+; as the twin counts from its 4th second to its 9th); the twin (job 2)
+; runs the same sampler (a libdragon timer every 500 us). The CPU's share: LpmMixerCpuTicks (the pump; not the
+; interrupt's entry and exit) over the window's ticks - the twin's: its ticks inside mixer_try_play.
+; In hundredths of a percent.
+#S08_PCM = (#SC_SCENE_RAM | $A0000000)              ; tone.pcm, 8,192 bytes, uncached (the RSP DMAs it)
+#S08_MIXRAM = (#SC_SCENE_RAM | $A0000000) + $10000  ; the mixer's memory (LpmMixerRamBytes(32))
+; All32 channels remain active. Gain3/32 reserves summing headroom even
+; with cubic interpolation's <=1.25 absolute tap-weight sum:
+; tone peak16315 *16(sum of one side's pans) *3/32 *1.25 <30600.
+; The libdragon twin uses the identical gain. The former1/2 saturated the
+; benchmark for its entire ten-second interval, masking the actual sound.
+#S08_CH = 32
+Global s08_r.i, s08_rq.i, s08_t0.i, s08_c0.i, s08_cpu100.i, s08_frames.i, s08_s0.i, s08_b0.i
+Global s08_rsp_cub.i = -1, s08_rsp_lin.i = -1, s08_cpu_cub.i = -1, s08_cpu_lin.i = -1   ; this run's (-1: not yet)
+
+XIncludeFile "sc_mix_stress.n64"
+
+Procedure S08Setup()
+  Protected i.i, l.i
+  s08_r = -1 : s08_frames = 0
+  ScStarsInit(808)
+  If LpmFsLoad("sound/tone.pcm", #S08_PCM, 8192) <> 8192 : ProcedureReturn : EndIf
+  s08_rq = sc_rq                                       ; this scene's own program (sc_p08_mixer: the mixers, the decoder)
+  If s08_rq = 0 : ProcedureReturn : EndIf
+  s08_r = LpmMixerChannels(#S08_CH)                  ; all 32 voices: the twin's job
+  s08_r = s08_r | LpmMixerInit(s08_rq, #S08_MIXRAM, 48000, 32)
+  s08_r = s08_r | LpmMixerInterp(#LPM_MIX_CUBIC)
+  For i = 0 To #S08_CH - 1
+    l = 32767 * (i % 8) / 7
+    s08_r = s08_r | LpmMixerRate(i, 24000 + 72000 * i / 31) | LpmMixerVolume(i, 3072) | LpmMixerPan(i, l, 32767 - l, 0)
+    s08_r = s08_r | LpmMixerPlay(i, #S08_PCM, 4096, 4096)
+  Next
+  If S08XPrepare() = 0 : s08_r = -1 : EndIf
+  sc_fixed = 1
+EndProcedure
+
+Procedure S08Update()
+  Protected now.i, channel.i
+  If s08_frames >= 599
+    s08_frames = s08_frames + 1
+    If s08_frames = 600
+      For channel = 0 To 31 : LpmMixerRamp(channel, 3072, -3, 32) : Next
+    EndIf
+    If s08_frames < 612 : LpmMixerPump() : EndIf
+    If s08_frames = 612
+      LpmMixerClose()
+      s08x_fence = LpmRspqFence()
+    EndIf
+    If s08x_on = 0 And s08_frames >= 618 And s08_r = #LPM_MIX_OK
+      If LpmMixerAiHeld() = 0 And LpmRspqFenceDone(s08x_fence)
+        If S08XStart() = 0 : s08_r = -1 : EndIf
+      EndIf
+    EndIf
+    If s08x_on : S08XPump() : EndIf
+    ScHealth(s08_r = #LPM_MIX_OK And s08x_bad = 0 And LpmMixerUnderruns() = 0 And LpmMixerRefused() = 0)
+    If s08_frames > 660 And s08x_on = 0 : ScHealth(0) : EndIf
+    ProcedureReturn
+  EndIf
+  ScHealth(s08_r = #LPM_MIX_OK And LpmMixerUnderruns() = 0 And LpmMixerRefused() = 0 And LpmMixerCubicFallbacks() = 0)
+  If s08_r <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  LpmMixerPump()
+  s08_frames = s08_frames + 1
+  Select s08_frames
+    Case 60, 360                                  ; a window starts: the counters now
+      s08_t0 = LpmTicks() : s08_c0 = LpmMixerCpuTicks() : s08_s0 = sc_samples_all : s08_b0 = sc_rsp_all
+    Case 299, 599                                 ; it ends: its RSP % and CPU %, x100
+      now = LpmTicks()
+      s08_cpu100 = (LpmMixerCpuTicks() - s08_c0) * 10000 / (now - s08_t0)
+      If s08_frames = 299
+        s08_rsp_cub = (sc_rsp_all - s08_b0) * 10000 / (sc_samples_all - s08_s0) : s08_cpu_cub = s08_cpu100
+        If sc_ram_ok : PokeL(#SC_REPORT + #SC_RB_MIX_CPU, s08_cpu_cub) : PokeL(#SC_REPORT + #SC_RB_MIX, 1) : EndIf   ; (the credits' board)
+      Else
+        s08_rsp_lin = (sc_rsp_all - s08_b0) * 10000 / (sc_samples_all - s08_s0) : s08_cpu_lin = s08_cpu100
+      EndIf
+    Case 300
+      LpmMixerInterp(#LPM_MIX_LINEAR)             ; the second window: ours linear
+  EndSelect
+  sc_metric = s08_rsp_cub : sc_metric2 = s08_rsp_lin
+  If sc_ram_ok : PokeL(#SC_REPORT + $3C0, s08_cpu_cub) : PokeL(#SC_REPORT + $3C4, s08_cpu_lin) : EndIf   ; (the report: the CPU %s x100)
+EndProcedure
+
+; v (x100) drawn as "dd.dd" ending at rx ("-": not measured yet)
+Procedure S08Pct(rx.i, y.i, v.i, rgb.i)
+  If v < 0 : ScTextR(sz_small, rx, ScTextY(sz_small, y), "-", rgb) : ProcedureReturn : EndIf
+  If v % 100 < 10
+    ScTextR(sz_small, rx, ScTextY(sz_small, y), Str(v / 100) + ".0" + Str(v % 100), rgb)
+  Else
+    ScTextR(sz_small, rx, ScTextY(sz_small, y), Str(v / 100) + "." + Str(v % 100), rgb)
+  EndIf
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): both parts on a living night sky; the 32 channels' bars breathe each at its own
+; rate (its pitch's), smoothly, instead of a sawtooth that jumped back every 9 frames; the panel and its rows
+; ease in; and the change to the second part is no cut to black: the first eases down to black over its last
+; 16 frames, the switch of the mixer happens under it (frames 600-617, as before), and the second eases up.
+; Drawing is the RDP's alone (lpm_rdp from the CPU): nothing here runs on the RSP whose share is measured.
+Procedure S08Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), k.i, x.i, l.i, bh.i, wave.f
+  Protected f.i = sc_scene_frame, dy.i, e.d
+  If s08_frames >= 600
+    ScSky(w, h, 140, $080C24, ScMix($282052, $1C3460, 0.5 + 0.5 * LpmT3dSin(f * 0.005)), $060A18)
+    ScStars(w, LpmT3dTrunc(f * 0.08), f, 0.8)
+    ScMotes(w, h, 18, f, $C8B0FF, 0.9)
+    For k = 0 To 31
+      x = 10 + k * 9
+      wave = LpmT3dSin(sc_frame * 0.04 + k * 0.25)
+      bh = 34 + 16 * wave
+      LpmRdpModeFlat(80 + k * 4, 180, 220, 255)
+      LpmRdpFillRect(x, ScAreaY(176) - bh, x + 6, ScAreaY(176))
+    Next
+    ScTextFade(255)
+    sc_text_alpha = ScRowA(s08_frames - 618, 0) : ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 33), "Everything together", $FFD040)
+    sc_text_alpha = ScRowA(s08_frames - 618, 1) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 49), "32 PCM + cartridge VADPCM + noise synth", $D8E8FF)
+    sc_text_alpha = ScRowA(s08_frames - 618, 2) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 63), "Three mix buses into live reverb", $D8E8FF)
+    sc_text_alpha = ScRowA(s08_frames - 618, 3) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 83), "PCM voices: 32   extra voices: 2", $A8FFA8)
+    sc_text_alpha = ScRowA(s08_frames - 618, 4) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 98), "Buffers " + Str(s08x_sub) + "   PI pages " + Str(s08x_reads), $C8D0E0)
+    sc_text_alpha = ScRowA(s08_frames - 618, 5) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 113), "Underruns " + Str(LpmMixerUnderruns()) + "   errors " + Str(s08x_bad), $C8D0E0)
+    sc_text_alpha = ScRowA(s08_frames - 618, 6) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 190), "Combined RSP % (unscored)", $C8D0E0)
+    S08Pct(ScAreaRight(), 190, s08x_rsp, $A8FFA8)
+    ScTextMode()
+    ; black while the mixer changes (600-617), then eased up over 20 frames
+    If s08_frames < 618 : ScVeil(255) : ElseIf s08_frames < 638 : ScVeil(LpmT3dTrunc(255.0 * (1.0 - ScEase((s08_frames - 618) / 20.0)) + 0.5)) : EndIf
+    ProcedureReturn
+  EndIf
+  ScBackdrop(w, h, f, $0A0618, $2A1A4C, $3A1A44, $06040C, $E0B0FF, 16)
+  ; the 32 channels: each a bar as high as its pitch, coloured by its pan, breathing at its own rate
+  For k = 0 To #S08_CH - 1
+    x = 10 + k * 9
+    e = 0.82 + 0.18 * LpmT3dSin(f * (0.045 + 0.0035 * k) + k * 0.7)
+    bh = LpmT3dTrunc((20 + 60 * k / 31) * e * ScIn(f, 8 + k / 2, 24))
+    l = 255 * (k % 8) / 7
+    If bh > 0
+      LpmRdpModeFill(LpmRgb16(l, 120, 255 - l))
+      LpmRdpFillRect(x, ScAreaY(186) - bh, x + 7, ScAreaY(186))
+    EndIf
+  Next
+  dy = ScPanel(6, ScAreaY(19), w - 6, ScAreaY(92), $1E1634, 240, $FFB030, ScIn(f, 2, 26))
+  ScTextFade(ScRowA(f, 0))
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 31 + dy), "32 channels, 16-bit PCM, on the RSP", $FFD040)
+  If s08_r <> #LPM_MIX_OK
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 46), "the mixer did not start: " + Str(s08_r), $FF8080)
+    ScTextMode()
+    ProcedureReturn
+  EndIf
+  sc_text_alpha = ScRowA(f, 1)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 44), "ours", $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 44), "libdragon", $FFA8A8)
+  sc_text_alpha = ScRowA(f, 2)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 56), "RSP %, cubic", $C8D0E0)
+  S08Pct(w - 70, 56, s08_rsp_cub, $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 56), ldref_n_mix_rsp, $FFA8A8)          ; libdragon's: sc_libdragon_ref.pmi
+  sc_text_alpha = ScRowA(f, 3)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 68), "CPU %, cubic", $C8D0E0)
+  S08Pct(w - 70, 68, s08_cpu_cub, $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 68), ldref_n_mix_cpu, $FFA8A8)
+  sc_text_alpha = ScRowA(f, 4)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 80), "RSP % / CPU %, ours linear", $C8D0E0)
+  S08Pct(w - 106, 80, s08_rsp_lin, $A8FFA8) : S08Pct(w - 70, 80, s08_cpu_lin, $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 80), "no mode", $FFA8A8)
+  ScTextMode()
+  ; the first part eases down to black over its last 16 frames (the mixer's change happens under it)
+  If s08_frames >= 584 : ScVeil(LpmT3dTrunc(255.0 * ScEase((s08_frames - 583) / 16.0) + 0.5)) : EndIf
+  sc_step = 2
+EndProcedure
+
+Procedure S08Teardown()
+  If lpm_mx_on : LpmMixerClose() : EndIf
+  LpmMixerManual(0)
+  LpmRspqSync()
+EndProcedure

@@ -1,0 +1,10 @@
+; sc_p08_mixer.n64rsp - plan scene 8's own RSP program (scene id 7, cartridge file 10): the mixer, linear and
+; cubic PCM benchmark, followed by separate32PCM + paged VADPCM + noise and reverb.
+; Segment14 composes the two mixers'' three sum planes before the reverb.
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 7
+#SC_PROG_OPTS = #SC_O_MIX | #SC_O_CUBIC | #SC_O_DEC | #SC_O_SYN | #SC_O_MIXSUM
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_VADPCM
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

@@ -1,0 +1,145 @@
+; Scene7 keeps its original add/double segment jobs. The batch command
+; executes the SAME jobs and DMAs, in order, from one CPU queue entry.
+; Data: physical8-aligned40bytes: eight words, then completed count and
+; actual segment loads. Records: physical8-aligned [op,arg] pairs,1..64.
+; Add op40 accepts any signed32 arg; double op41 requires arg0. Refusals
+; leave data untouched. Input/data spans must be disjoint and within8MiB.
+; Validation lives in segment6 and copies all records to private DMEM.
+; The dispatcher MUST stay resident: loading segment4/5 overwrites segment6.
+; THE SEGMENT NUMBERS (2026-11-25): 4, 5 and 6 - the 3D pipeline's in lpm_segments.pmi's map, free in this
+; program, which carries no 3D. Until then 12, 13 and 14: 12 and 14 are the MIXER's (the cubic mixer, its
+; synthesiser form), and lpm_mixer's LpmMixerCubicIn reads a segment with code at either as the cubic mixer
+; on the RSP - so the scene's music was sent MIX_RUN_CUBIC_FX, which this program does not have: its RSP
+; dropped every buffer, nothing played, and the scene's teardown waited for the music's last buffer forever
+; (the Showcase stopped at the switch out of this scene). Keep this program's own code off the mixer's numbers.
+; Never move S07Batch into a segment; its return address must stay valid
+; across every switch. No assembly.
+; THE TWO JOBS (2026-12-13): their eight words written out, one line of code each, instead of a loop whose counter
+; was read from DMEM and written back for every word (the compiled loop was about 25 instructions a word; a word
+; written out is 3: lw, addu or sll, sw). Their result goes back with rsp_dma_out_async: the job returns while its
+; 32 bytes are on their way, and their words are read by whoever starts them (the dispatcher, S07Batch) BEFORE the
+; segment is asked for, so the two transfers follow each other without the RSP between them. Whoever starts them
+; also waits for the engine before the job (one look: the segment's load has waited already; only when the segment
+; was in is there anything to wait for). Whatever comes next - the other job's segment, its data, the queue's own reads,
+; the report - is a transfer behind it, which the engine runs in order.
+; THE TWO COMMANDS IN ONE SEGMENT (2026-12-14, segment 7, S07Pair). S07_PADD and S07_PDOUBLE (40, 41: a command a job, the
+; scene's job D) run from here: the first of them loads the segment and the RSP loads nothing between the turns after it, as
+; nothing is loaded between libdragon's two when both are in one overlay (its twin's rsp_both.S, the 170 us of the page:
+; its fastest). Until then each was its own segment (4 and 5), loaded at every turn. The batch keeps those two:
+; what it shows is the loads. Free in this program (the map's 7 is the 3D pipeline's).
+#RSP_SEGMENT_S07SegAdd = 4
+#RSP_SEGMENT_S07SegDouble = 5
+#RSP_SEGMENT_S07BatchLoad = 6
+Global Dim s07_buf.l[8]
+Global Dim s07_records.l[128]
+Global Dim s07_result.l[2]
+Global s07_batch_end.l
+Global s07_i.l, s07_batch_i.l, s07_batch_a.l, s07_batch_n.l, s07_batch_ok.l, s07_batch_loads.l
+Procedure S07SegAdd(a.l, k.l)
+  s07_buf(0) = s07_buf(0) + k : s07_buf(1) = s07_buf(1) + k
+  s07_buf(2) = s07_buf(2) + k : s07_buf(3) = s07_buf(3) + k
+  s07_buf(4) = s07_buf(4) + k : s07_buf(5) = s07_buf(5) + k
+  s07_buf(6) = s07_buf(6) + k : s07_buf(7) = s07_buf(7) + k
+  rsp_dma_out_async(@s07_buf(0), a, 32)
+EndProcedure
+Procedure S07SegDouble(a.l)
+  s07_buf(0) = s07_buf(0) << 1 : s07_buf(1) = s07_buf(1) << 1
+  s07_buf(2) = s07_buf(2) << 1 : s07_buf(3) = s07_buf(3) << 1
+  s07_buf(4) = s07_buf(4) << 1 : s07_buf(5) = s07_buf(5) << 1
+  s07_buf(6) = s07_buf(6) << 1 : s07_buf(7) = s07_buf(7) << 1
+  rsp_dma_out_async(@s07_buf(0), a, 32)
+EndProcedure
+Procedure S07BatchLoad(a.l, records.l, count.l)
+  s07_batch_ok = 0
+  If (a & 7) Or (records & 7) : ProcedureReturn : EndIf
+  If a < 0 Or a > $7FFFD8 Or records < 0 Or count < 1 Or count > 64 : ProcedureReturn : EndIf
+  If records > $800000 - count * 8 : ProcedureReturn : EndIf
+  If a < records + count * 8 And records < a + 40 : ProcedureReturn : EndIf
+  rsp_dma_in(@s07_records(0), records, count * 8)
+  For s07_i = 0 To count - 1
+    If s07_records(s07_i * 2) <> 40 And s07_records(s07_i * 2) <> 41 : ProcedureReturn : EndIf
+    If s07_records(s07_i * 2) = 41 And s07_records(s07_i * 2 + 1) <> 0 : ProcedureReturn : EndIf
+  Next
+  s07_batch_a = a : s07_batch_n = count : s07_batch_ok = 1
+  s07_batch_loads = rspq_seg_loads
+  s07_batch_i = 0 : s07_batch_end = count * 2
+EndProcedure
+; Completion executes only after the final job has returned to resident code.
+; Segment6 is now safe to reload. Exclude that housekeeping DMA from the
+; job-switch count, keeping the benchmark's definition unchanged.
+#RSP_SEGMENT_S07BatchFinish = 6
+Procedure S07BatchFinish()
+  s07_result(0) = s07_batch_n : s07_result(1) = rspq_seg_loads - s07_batch_loads - 1
+  rsp_dma_out(@s07_result(0), s07_batch_a + 32, 8)
+EndProcedure
+Procedure S07Batch(a.l, records.l, count.l)
+  If RspqSegment(#RSP_SEGMENT_S07BatchLoad)
+    S07BatchLoad(a, records, count)
+    If s07_batch_ok
+  While s07_batch_i <> s07_batch_end
+    rsp_dma_in_async(@s07_buf(0), s07_batch_a, 32)
+    If s07_records(s07_batch_i) = 40
+      If RspqSegment(#RSP_SEGMENT_S07SegAdd) : rsp_dma_wait() : S07SegAdd(s07_batch_a, s07_records(s07_batch_i + 1)) : EndIf
+    Else
+      If RspqSegment(#RSP_SEGMENT_S07SegDouble) : rsp_dma_wait() : S07SegDouble(s07_batch_a) : EndIf
+    EndIf
+    s07_batch_i = s07_batch_i + 2
+  Wend
+  If RspqSegment(#RSP_SEGMENT_S07BatchFinish) : S07BatchFinish() : EndIf
+    EndIf
+  EndIf
+EndProcedure
+; S07Pair: both commands' work. WHAT: the eight words of s07_buf, each + the addend (command 40, RspqArg(1)) or doubled
+; (41), written there and sent back to RspqArg(0), 32 bytes, not waited for. IN: t0 the command's id, t1 40, a0 the RDRAM
+; address; their read into s07_buf has been started and has landed (the dispatcher, sc_prog.pmi scd_job). HOW: all eight
+; words read, then the sums, then the stores: no instruction waits for a load (read, add and store word by word
+; waited two cycles a word). 41 is word + word and 40 word + k: 41 takes the addend's own load away and runs a second set of
+; sums. Returns to ra through rspqk_dma_out_async. USES t2, t3, t8, t9, a1 - a5, v0, k0, k1, at, gp.
+#RSP_SEGMENT_S07Pair = 7
+ProcedureNaked S07Pair()
+  ASM
+    lw t2, global_s07_buf(zero)              ; the eight words
+    lw t3, global_s07_buf+4(zero)
+    lw a2, global_s07_buf+8(zero)
+    lw a3, global_s07_buf+12(zero)
+    lw a4, global_s07_buf+16(zero)
+    lw a5, global_s07_buf+20(zero)
+    lw t8, global_s07_buf+24(zero)
+    lw t9, global_s07_buf+28(zero)
+    bne t0, t1, s07p_double
+    lw a1, global_rspqarg+4(zero)            ; (delay slot) the addend (nothing reads it for 41)
+    addu k1, a0, zero                        ; where the words go back to
+    addiu v0, zero, 31                       ; 32 bytes
+    addu t2, t2, a1                          ; 40: each + the addend
+    addu t3, t3, a1
+    addu a2, a2, a1
+    addu a3, a3, a1
+    addu a4, a4, a1
+    addu a5, a5, a1
+    addu t8, t8, a1
+    j s07p_store
+    addu t9, t9, a1
+s07p_double:
+    addu k1, a0, zero                        ; where the words go back to
+    addiu v0, zero, 31                       ; 32 bytes
+    sll t2, t2, 1                            ; 41: each doubled
+    sll t3, t3, 1
+    sll a2, a2, 1
+    sll a3, a3, 1
+    sll a4, a4, 1
+    sll a5, a5, 1
+    sll t8, t8, 1
+    sll t9, t9, 1
+s07p_store:
+    sw t2, global_s07_buf(zero)
+    sw t3, global_s07_buf+4(zero)
+    sw a2, global_s07_buf+8(zero)
+    sw a3, global_s07_buf+12(zero)
+    sw a4, global_s07_buf+16(zero)
+    sw a5, global_s07_buf+20(zero)
+    sw t8, global_s07_buf+24(zero)
+    addiu k0, zero, global_s07_buf
+    j rspqk_dma_out_async                    ; back to RDRAM, behind whatever is running; it returns to ra
+    sw t9, global_s07_buf+28(zero)           ; (delay slot)
+  EndASM
+EndProcedure

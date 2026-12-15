@@ -1,0 +1,302 @@
+; sc_s01_title.n64 - scene 1, the title: TrueType at several sizes, two
+; fonts, drawn by the RDP from the glyph cache.
+; MEASURED: the CPU time this scene's text took to lay out and write as RDP
+; commands, in microseconds a frame (COP0 Count), and the glyph cache's hits.
+; THE STILL TEXT IS A BLOCK (lpm_rdp's BLOCKS): its commands are recorded the
+; first frame and, after, handed to the RDP by the RSP where they lie
+; (LpmRspqRdpCall: one command in the RSP's queue, nothing copied) - libdragon's
+; fastest way to the same picture is the same idea (rspq_block_run, its
+; twin's way C). The RSP runs a program for it: scene 7's (any program has
+; the feeder: it is the queue kernel's own command).
+; The sliding line is laid out once as glyph IDs grouped by atlas page.
+; Its own RSP segment looks up atlas coordinates, translates and clips
+; them each frame. The comparison still draws the same text and motion.
+; MOVIE QUALITY (2026-11-06): a night-blue sky gradient whose horizon breathes slowly between blue and
+; violet, 96 stars drifting (a slow pan) and twinkling, 36 motes of warm light rising and swaying, the gold
+; rule drawn out from the centre (eased) in the first second; the sliding line eases up to its speed
+; instead of starting at it. All of it outside the timed text, which is unchanged (its measured job is the
+; twin's). The glyphs are generated at boot (sc_text.n64): the set-up rasterises nothing - the switch to
+; this scene was 269 ms the first time, from rasterising them here.
+; THE OPENING CARDS (2026-11-09): before the title, the credit to the work this library stands on - two cards,
+; the approved text exactly, typed on letter by letter (each letter eased in from the warm gold of the rules to
+; the page's white, a breath after each full stop), held to be read, then eased out. The title's own sky,
+; stars and motes run on the scene's clock under them, so the title opens on the same sky without a seam.
+; Lato 13 from the glyphs generated at boot (nothing is rasterised here), kerned (GPOS), each line centred.
+; The title's measured text starts after them: its average from #S01_CARD + 60 (sc_measure_from) and its
+; own clock counted from #S01_CARD, so its job and its numbers are the same as before the cards.
+#S01_CARD_LEN = 540                       ; fields a card: typed on, held, eased out over the last 40
+#S01_CARDS = 2
+#S01_CARD = #S01_CARD_LEN * #S01_CARDS    ; the title starts here
+#S01_CARD_W = 268                         ; the measure: pixels a line, at most
+#S01_CARD_LEAD = 18                       ; pixels between baselines
+#S01_CARD_MAX = 400                       ; glyphs on the two cards, at most
+#S01_BLOCK = #SC_SCENE_RAM                ; the still text's block (64 KB)
+#S01_SLIDE_X = 16                         ; where the sliding line is recorded
+XIncludeFile "sc_title_glyphs.n64"
+Global s01_hits0.i, s01_made0.i, s01_t.i, s01_us.i, s01_hits.i, s01_blk.i, s01_rq.i, s01_run_ns.i
+Global s01_pos.d                                  ; the sliding line's travel, pixels
+
+Global s01_cinema.i, s01_cinema_frames.i
+; A card glyph, 16 bytes in the scene's own memory (s01c_tab, ScSceneAlloc - not program globals: 6 KB of
+; tables there moved the next scenes' data in the D-cache): its key (size and character), x, y, and the moment
+; it starts to appear (tenths of a field)
+Global s01c_tab.i
+Global Dim s01c_first.i(#S01_CARDS + 1)      ; card k's glyphs: s01c_first(k) .. s01c_first(k + 1) - 1
+Global Dim s01c_top.i(#S01_CARDS)            ; card k's text block: the rules above and below it
+Global Dim s01c_bot.i(#S01_CARDS)
+Global Dim s01c_line.i(16)                   ; (layout: a line's first character, then one past its last)
+Global Dim s01c_end.i(16)
+Global Dim s01c_pg.i(#S01_CARDS * 8)         ; the atlas pages card k's glyphs are on: s01c_pg(k * 8 + j), j < s01c_npg(k)
+Global Dim s01c_npg.i(#S01_CARDS)
+Global s01c_n.i, s01c_bad.i
+Global s01c_text.s{256}
+
+; THE CARDS' TEXT, exactly as approved (2026-11-09)
+Procedure S01CardText(k.i)
+  If k = 0
+    s01c_text = "LibPureMetal64 stands on the shoulders of libdragon. Its authors mapped this machine and showed what it could do, and none of this would exist without that work."
+  Else
+    s01c_text = "LibPureMetal64 takes a different road: written in PureMetal, not C, and built to go further. Every number in this demo is measured against libdragon at its best."
+  EndIf
+EndProcedure
+
+; Characters a .. b - 1 of the text at `at`, kerned, in pixels (Lato 13)
+Procedure.i S01CardWidth(at.i, a.i, b.i)
+  Protected i.i, c.i, k.i, w.i, prev.i
+  For i = a To b - 1
+    c = PeekA(at + i) & 255 : k = ScKey(sz_body, c)
+    If k >= 0
+      If i > a : w = w + ScKern(sz_body, prev, c) : EndIf
+      w = w + ScGAdv(k)
+    EndIf
+    prev = c
+  Next
+  ProcedureReturn w
+EndProcedure
+
+; Card k laid out once: words wrapped to the measure, each line centred, the block centred in the picture
+; above the caption band; every glyph's place and the moment it starts to appear (a letter every 1.5 fields;
+; a breath of 15 fields more after a full stop, 6 after a comma or a colon, 3 at a line's end)
+Procedure S01CardLayout(k.i)
+  Protected at.i, n.i, ls.i, e.i, j.i, best.i, nl.i, l.i, i.i, c.i, g.i, x.i, y.i, prev.i, u.i, top.i, q.i
+  S01CardText(k) : at = @s01c_text : n = Len(s01c_text)
+  ls = 0 : nl = 0
+  While ls < n And nl < 16
+    e = ls : best = -1
+    Repeat
+      j = e
+      While j < n And (PeekA(at + j) & 255) <> 32 : j = j + 1 : Wend
+      If best < 0 Or S01CardWidth(at, ls, j) <= #S01_CARD_W : best = j : Else : Break : EndIf
+      If j >= n : Break : EndIf
+      e = j + 1
+    ForEver
+    s01c_line(nl) = ls : s01c_end(nl) = best : nl = nl + 1
+    ls = best + 1
+  Wend
+  top = 104 - (nl * #S01_CARD_LEAD) / 2
+  s01c_top(k) = top - 10 : s01c_bot(k) = top + nl * #S01_CARD_LEAD + 6
+  s01c_first(k) = s01c_n : s01c_npg(k) = 0
+  u = 0
+  For l = 0 To nl - 1
+    y = top + l * #S01_CARD_LEAD + 12                      ; the baseline
+    x = 160 - S01CardWidth(at, s01c_line(l), s01c_end(l)) / 2
+    prev = 0
+    For i = s01c_line(l) To s01c_end(l) - 1
+      c = PeekA(at + i) & 255 : g = ScKey(sz_body, c)
+      If g < 0 : s01c_bad = s01c_bad + 1 : Continue : EndIf
+      If ScGState(g) <> 2 : s01c_bad = s01c_bad + 1 : Continue : EndIf   ; (every one was made at boot)
+      If i > s01c_line(l) : x = x + ScKern(sz_body, prev, c) : EndIf
+      If ScGW(g) > 0 And s01c_n < #S01_CARD_MAX
+        PokeL(s01c_tab + s01c_n * 16, g) : PokeL(s01c_tab + s01c_n * 16 + 4, x + ScGLeft(g))
+        PokeL(s01c_tab + s01c_n * 16 + 8, y - ScGTop(g)) : PokeL(s01c_tab + s01c_n * 16 + 12, 160 + u * 15)
+        s01c_n = s01c_n + 1
+        For q = 0 To s01c_npg(k) - 1
+          If s01c_pg(k * 8 + q) = ScGPage(g) : Break : EndIf
+        Next
+        If q = s01c_npg(k)
+          If q < 8 : s01c_pg(k * 8 + q) = ScGPage(g) : s01c_npg(k) = q + 1 : Else : s01c_bad = s01c_bad + 1 : EndIf
+        EndIf
+      EndIf
+      x = x + ScGAdv(g)
+      u = u + 1
+      If c = 46 : u = u + 10 : EndIf
+      If c = 44 Or c = 58 : u = u + 4 : EndIf
+      prev = c
+    Next
+    u = u + 2
+  Next
+  s01c_first(k + 1) = s01c_n
+EndProcedure
+
+; THE TITLE'S SKY, on the scene's own clock g (the cards and the title share it: no seam between them)
+Procedure S01Sky(w.i, h.i, g.i)
+  Protected e.d = 0.5 + 0.5 * LpmT3dSin(g * 0.004)
+  ScSky(w, h, 150, $0E1E40, ScMix($1E3868, $36285E, e), $04060C)
+  ScStars(w, LpmT3dTrunc(g * 0.12), g, 1.0)
+EndProcedure
+
+; An opening card: the sky, the motes behind the words, the gold rules drawn out from the centre, the
+; letters each eased in (warm gold to white), the whole card eased out over its last 40 fields
+Procedure S01Card()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), g.i = sc_scene_frame, k.i, t.i, i.i
+  Protected p.i, q.i, a.i, la.i, lc.i, rgb.i, rw.i, out.d, e.d, key.i, x.i, y.i, loaded.i
+  k = g / #S01_CARD_LEN : If k >= #S01_CARDS : k = #S01_CARDS - 1 : EndIf
+  t = g - k * #S01_CARD_LEN
+  S01Sky(w, h, g)
+  ScMotes(w, h, 36, g, $FFD890, 1.0)
+  out = 1.0 - ScIn(t, #S01_CARD_LEN - 40, 40)
+  ; the rules: drawn out from the centre over the card's first second, above and below the text
+  rw = LpmT3dTrunc(64.0 * ScIn(t, 6, 54))
+  a = LpmT3dTrunc(210.0 * out)
+  If rw > 0 And a > 2
+    LpmRdpModeFlat(255, 176, 48, a)
+    LpmRdpFillRect(160 - rw, s01c_top(k), 160 + rw, s01c_top(k) + 1)
+    LpmRdpFillRect(160 - rw, s01c_bot(k), 160 + rw, s01c_bot(k) + 1)
+  EndIf
+  ; the letters, page by page of the atlas: each page loaded once, its letters drawn as they come
+  LpmRdpModeOneCycle(1)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  For q = 0 To s01c_npg(k) - 1
+    p = s01c_pg(k * 8 + q)
+    loaded = 0 : la = -1 : lc = -1
+    For i = s01c_first(k) To s01c_first(k + 1) - 1
+      key = PeekL(s01c_tab + i * 16)
+      If ScGPage(key) <> p : Continue : EndIf
+      e = ScEase((t * 10 - PeekL(s01c_tab + i * 16 + 12)) / 160.0)
+      a = LpmT3dTrunc(255.0 * e * out + 0.5)
+      If a < 4 : Continue : EndIf
+      If loaded = 0
+        LpmRdpLoadTexture((sc_gbase + p * 4096) | $A0000000, #SC_PAGE, #SC_PAGE, #LPM_TEX_I8)
+        loaded = 1
+      EndIf
+      rgb = $E8ECF4 : If e < 1.0 : rgb = ScMix($FFC860, $E8ECF4, e) : EndIf
+      If a <> la Or rgb <> lc
+        LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, a)
+        la = a : lc = rgb
+      EndIf
+      x = PeekL(s01c_tab + i * 16 + 4) : y = PeekL(s01c_tab + i * 16 + 8)
+      LpmRdpTextureRect(x, y, x + ScGW(key), y + ScGH(key), ScGS(key), ScGT(key), 1024, 1024)
+    Next
+  Next
+  sc_hud_drop = 46                                         ; (the caption band waits below until the title)
+  sc_music_hold = 1                                        ; (the score: silent and still under the cards - sc_calm_music)
+  sc_step = 1                                              ; (the largest move a field: the motes' rise)
+  ScHealth(s01c_bad = 0 And s01c_n > 200)
+  PokeL(#SC_REPORT + $10C8, s01c_n) : PokeL(#SC_REPORT + $10CC, s01c_bad)   ; (the cards' glyphs, and any not made at boot)
+EndProcedure
+
+; An extra five-second shot follows the original600-field comparison.
+; Its larger glyphs are generated at boot; only translation and colour vary per frame.
+Procedure S01Cinema()
+  Protected f.i = sc_scene_frame - #S01_CARD - 600, dx.i, dy.i, colour.i
+  S01GlyphsCheck()
+  If s01_cinema = 0
+    If sc_mn > 0 : sc_metric = sc_msum / sc_mn : sc_metric2 = sc_msum2 / sc_mn : EndIf
+    sc_fixed = 1 : s01_cinema = 1
+    S01GlyphsSetupAt(sz_cinema, "PureMetal", (320 - ScTextWidthKern(sz_cinema, "PureMetal", 1)) / 2, 108, 1)
+  EndIf
+  ScSky(320, 240, 150, $080D28, $41265F, $03050C)
+  ScStars(320, LpmT3dTrunc(f * 0.2), f, 1.0)
+  dx = LpmT3dTrunc(320.0 * (1.0 - ScEase(f / 60.0)))
+  dy = LpmT3dTrunc(5.0 * LpmT3dSin(f * 0.035))
+  colour = ScMix($FFC040, $FFF0C0, 0.5 + 0.5 * LpmT3dSin(f * 0.03))
+  ScTextMode()
+  S01GlyphsDrawAt(dx, dy, colour)
+  ScTextMode()
+  ; (Orbitron 14: at 22 the line is 293 pixels, wider than the 288 between the safe margins - it started at x 14)
+  ScTextCKern(sz_head, 160, ScTextY(sz_head, 146), "Built for the Nintendo 64", $FFFFFF, 1)
+  ScTextCKern(sz_body, 160, ScTextY(sz_body, 171), "Forge the impossible", $B8D8FF, 1)
+  ScMotes(320, 240, 36, f, $FFD890, 1.0)
+  ScVeil(ScDipAlpha(f + 600, 600, 18))            ; (the comparison's end and this shot's start: under black)
+  s01_cinema_frames = s01_cinema_frames + 1
+  PokeL(#SC_REPORT + $1038, s01_cinema_frames)
+  PokeL(#SC_REPORT + $103C, ScTextWidthKern(sz_title, "To", 0) - ScTextWidthKern(sz_title, "To", 1))
+  S01GlyphsReport()
+  sc_step = 8
+EndProcedure
+
+Procedure S01Setup()
+  ; the scene's glyphs (already generated at boot; these are cache hits)
+  ScPrepare(sz_big, "PureMetal")
+  ScPrepare(sz_title, "LibPureMetal64")
+  ScPrepare(sz_body, "The Nintendo 64 library for PureMetal Forge")
+  s01_t = 0 : s01_pos = 0.0 : s01_blk = 0
+  s01_cinema = 0
+  s01_rq = sc_rq
+  s01c_n = 0 : s01c_bad = 0 : s01c_first(0) = 0 : s01c_first(1) = 0 : s01c_first(2) = 0
+  s01c_tab = ScSceneAlloc(#S01_CARD_MAX * 16)
+  If s01c_tab : S01CardLayout(0) : S01CardLayout(1) : Else : s01c_bad = s01c_bad + 1 : EndIf
+  sc_measure_from = #S01_CARD + 60                        ; (the average: the title's own fields, from its 60th)
+  sc_music_hold = 1                                       ; (from before the scene's first buffers are primed)
+  S01GlyphsSetup(sz_body, "Rasterized on the console, cached as I8 textures, drawn by the RDP.")
+EndProcedure
+
+Procedure S01Update()
+  If sc_scene_frame < #S01_CARD : ProcedureReturn : EndIf
+  s01_t = s01_t + 1
+  s01_pos = s01_pos + 2.0 * ScEase(s01_t / 45.0)         ; up to 2 pixels a frame, eased in over 3/4 s
+EndProcedure
+
+Procedure S01Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), cx.i = w / 2, t0.i, h0.i, x.i, k.i, slide.i, blk.i
+  Protected f.i = sc_scene_frame - #S01_CARD, rw.i
+  If f < 0 : S01Card() : ProcedureReturn : EndIf
+  If f >= 600 : S01Cinema() : ProcedureReturn : EndIf
+  S01GlyphsCheck()
+  ; the caption band slides up from below the picture over the title's first half second, the score fades back in
+  sc_hud_drop = LpmT3dTrunc(46.0 * (1.0 - ScIn(f, 0, 30)))
+  sc_music_hold = 0
+  ; THE SKY: the horizon's colour breathing between blue and violet (a 26-second sine), stars panning slowly
+  ; (on the scene's clock: the opening cards' sky, continued)
+  S01Sky(w, h, sc_scene_frame)
+  ; the gold rule, drawn out from the centre over the first 50 fields (eased), and a glow under it
+  rw = LpmT3dTrunc((w / 2 - 40) * ScEase(f / 50.0))
+  If rw > 0
+    LpmRdpModeFlat(255, 176, 48, 60)
+    LpmRdpFillRect(cx - rw, 90, cx + rw, 96)
+    LpmRdpModeFlat(255, 176, 48, 255)
+    LpmRdpFillRect(cx - rw, 92, cx + rw, 94)
+  EndIf
+  sc_step = 2                                    ; (the largest move a frame: the sliding line's 2 pixels)
+  If s01_blk = 0                                 ; the still text, recorded once
+    LpmRdpBlockBegin(#S01_BLOCK, 65536)
+    ScTextMode()
+    ScTextC(sz_big, cx, ScTextY(sz_big, 70), "PureMetal", $FFD040)
+    ScTextC(sz_title, cx, ScTextY(sz_title, 118), "LibPureMetal64", $FFFFFF)
+    ScTextC(sz_body, cx, ScTextY(sz_body, 140), "The Nintendo 64 library for PureMetal Forge", $A8D8FF)
+    x = cx - (ScTextWidth(sz_head, "Orbitron 14") + ScTextWidth(sz_body, "Lato 13") + ScTextWidth(sz_small, "Lato 11") + 32) / 2
+    x = ScText(sz_head, x, ScTextY(sz_head, 168), "Orbitron 14", $FFB060)       ; (the line centred: it ran off the right before)
+    x = ScText(sz_body, x + 16, ScTextY(sz_body, 168), "Lato 13", $B0FFB0)
+    x = ScText(sz_small, x + 16, ScTextY(sz_small, 168), "Lato 11", $B0D0FF)
+    s01_blk = LpmRdpBlockEnd()
+  EndIf
+  ; (the backdrop's commands handed to the RDP and read first: the measured text starts with an empty
+  ; list and an idle RDP, as the twin's does - with the sky still in the list, the text's hand-over to the
+  ; RSP waited for the RDP to take it: the RDP's time, not the text's)
+  LpmRdpKick()
+  While PeekL($A410000C) & $40 : Wend                 ; DPC_STATUS: the command buffer busy
+  t0 = sc_text_ticks : h0 = sc_glyph_hits
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  blk = s01_blk                                  ; (in a local while timed, as the twin holds its own)
+  k = LpmCpuCount()
+  LpmRspqRdpCall(blk)                            ; the still text: the RSP hands it to the RDP (one command: the sliding
+                                                 ; line's hand-over, next, wakes the RSP and is the fence)
+  x = LpmCpuCount()
+  slide = LpmT3dTrunc(s01_pos) % (w + 360)
+  S01GlyphsDraw(w - slide - #S01_SLIDE_X)
+  sc_text_ticks = sc_text_ticks + (LpmCpuCount() - k)
+  ScLoud()
+  S01GlyphsReport()
+  ScMotes(w, h, 36, sc_scene_frame, $FFD890, 1.0) ; (motes of light in front of the text, after the timed part)
+  ScVeil(ScDipAlpha(f, 600, 18))                 ; (the cut to the larger shot at 600: eased down to black)
+  s01_run_ns = ((x - k) & $FFFFFFFF) * 64000 / 3000   ; the still block's own cost (rspq_block_run's, the twin's)
+  k = sc_text_ticks - t0
+  s01_us = (k * 64) / 3000                       ; 46.875 MHz ticks to microseconds
+  s01_hits = sc_glyph_hits - h0
+  sc_metric = s01_us : sc_metric2 = s01_run_ns
+EndProcedure
+
+Procedure S01Teardown()
+  LpmRspqSync()                                  ; (the RDP has every block before the next scene)
+  S01GlyphsCheck() : S01GlyphsReport()
+EndProcedure

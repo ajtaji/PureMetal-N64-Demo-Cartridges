@@ -1,0 +1,226 @@
+; sc_s12_assets.n64 - scene 12, assets: the cartridge's file system (lpm_fs) and LZ4 (lpm_lz4), and READING
+; INSIDE A COMPRESSED FILE - which libdragon cannot do.
+; THE FILE: data/level.bin, a 256 x 256 tile map of 16-bit tiles (128 KB, the same for both
+; sides), on the cartridge LZ4-compressed in 16 KB blocks (12 KB stored). libdragon's twin
+; (assets_twin.c) packs the same bytes with mkasset -c 1 (its LZ4) and
+; reads them through asset_load / asset_fopen.
+; THE JOBS (the twin does the same, the same positions):
+;   every frame - 256 bytes read at a position in the file, a different 16 KB block each frame (so every
+;     read decodes a block: no help from the block kept): LpmFsOpen, LpmFsSeek, LpmFsRead, LpmFsClose.
+;     The scene's number. libdragon cannot seek a compressed file: asset_fopen's fseek marks the file and
+;     the next read asserts (src/asset.c:383) - forward too, though asset.h says a forward seek is
+;     simulated; the twin does it once, last, and the assertion is its output. So its best way to the same
+;     bytes is asset_fopen and fread through to them, or the whole file decoded (asset_loadf_into) and
+;     the bytes copied out; the twin times both at each position and takes the faster.
+; MEASURED 2026-11-06 (one early build): ours 1,951 us a read vs libdragon 7,202 (AHEAD);
+;   the whole file ours 14,182 vs libdragon 8,414 (BEHIND: lpm_lz4 / lpm_fs).
+;   After lpm_lz4's created output lines, the prefix decode, the next block fetched during a decode and the
+;   whole-cache write-back (the same day): 1,183 vs 7,202 AHEAD; 11,031 vs 8,414 still BEHIND - libdragon's
+;   file is 8,876 bytes packed to our 12,456 (its encoder finds longer matches: fewer sequences to decode).
+;   RE-PACKED with an optimal LZ4 parse (level 12, 2026-11-06): 8,672 bytes in the
+;   image vs mkasset's 8,876 (AHEAD, the ROM-size row); 256 bytes 1,042 vs 7,202 AHEAD; the whole file 9,784
+;   in the show vs 8,414 still BEHIND (a test program loading it alone: 8,830 - 8,673 the read, 143 the open;
+;   measured there: ~2,700 load misses, ~2,500 store misses and ~4,000 dirty evictions a load - the
+;   output is 16 times the D-cache - and 512 write-backs at the end, which the contract needs and asset_load
+;   does not do).
+;   every 60th frame (and at the start) - the whole file: LpmFsLoad. The second number.
+;   Every read is checked: the count of reads that differ is on screen (0).
+; ON SCREEN: the level, scrolling, drawn from the copy loaded whole; a marker over the 128 tiles just read.
+; THE PICTURE'S PACE (2026-11-18): the CPU went to 140 % of a picture where one picture carried the whole file's decode
+; (every 60th) or, in the stream, two pages' decode and check. Now: the picture of the whole file's decode makes no
+; 256-byte read (each number still times the same call); the tile view is drawn from a table of the map made once,
+; one LpmRdpFillRects a kind of tile; the stream's pump does one decode and one check a picture
+; (sc_asset_stream.n64, s12x_paced), the decoder reading the encoded page through the data cache.
+#S12_RAM = #SC_SCENE_RAM                  ; the whole map, 128 KB, cached
+#S12_BYTES = 131072
+#S12_READ = 256
+#S12_TILE = 8
+#S12_VIEW_ROWS = 22                       ; the view's rows of the map: 180 .. 201
+#S12_VIEW_COLS = 41
+#S12_KINDS = 5                            ; the kinds of tile drawn: 1, 2, 3, 4, 5 - 15 (one fill colour each)
+Global s12_size.i, s12_load.i, s12_us_read.i, s12_us_load.i, s12_pos.i, s12_bad.i, s12_reads.i, s12_err.i
+Global s12_n.i, s12_scroll.i, s12_rom.i = -1      ; s12_rom: level.bin's bytes in the image (LpmFsEntryStored)
+Global Dim s12_buf.q[#S12_READ / 8]
+; THE TILE VIEW'S TABLES (CPU only, the program's variables): s12_mask(kind x 256 + column) the view's rows (bit 0 =
+; row 180) whose tile is of that kind, made once from the set-up's load (s12_masked = 1); s12_col the kinds' fill
+; colours; s12_rec a kind's fill records (x0, y0, x1, y1, colour) for one LpmRdpFillRects, written by S12Draw and
+; read by the library during the call only.
+Global Dim s12_mask.i(#S12_KINDS * 256)
+Global Dim s12_col.i(#S12_KINDS)
+Global Dim s12_rec.i(#S12_VIEW_ROWS * #S12_VIEW_COLS * 5)
+Global s12_masked.i
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_asset_movie.n64"
+
+Procedure.i S12Us(t0.i)
+  ProcedureReturn ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; The k-th read's position: block (5 k) mod 8 - a different block each time - and an offset in it that
+; leaves room for the 256 bytes (the twin's table is the same formula).
+Procedure.i S12Pos(k.i)
+  ProcedureReturn ((k * 5) & 7) * 16384 + ((k * 1237) % (16384 - #S12_READ))
+EndProcedure
+
+Procedure S12LoadWhole()
+  Protected t0.i
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  t0 = LpmCpuCount()
+  s12_load = LpmFsLoad("data/level.bin", #S12_RAM, #S12_BYTES)
+  s12_us_load = S12Us(t0)
+  ScLoud()
+EndProcedure
+
+; The kind of tile t (0 .. 4), or -1: not drawn (S12Draw's five kinds: 1, 2, 3, 4, 5 - 15).
+Procedure.i S12Kind(t.i)
+  If t >= 1 And t <= 4 : ProcedureReturn t - 1 : EndIf
+  If t >= 5 And t <= 15 : ProcedureReturn 4 : EndIf
+  ProcedureReturn -1
+EndProcedure
+
+; THE TILE VIEW'S TABLE, made once from the map as loaded (the set-up's load; every later load is the same file,
+; and every read is checked): for each kind and each of the 256 columns, the view's rows whose
+; tile is of that kind. 5,632 map reads, once, under the set-up's black.
+Procedure S12MaskMake()
+  Protected c.i, y.i, j.i
+  For j = 0 To #S12_KINDS * 256 - 1 : s12_mask(j) = 0 : Next
+  For c = 0 To 255
+    For y = 0 To #S12_VIEW_ROWS - 1
+      j = S12Kind(PeekW(#S12_RAM + ((180 + y) * 256 + c) * 2))
+      If j >= 0 : s12_mask(j * 256 + c) = s12_mask(j * 256 + c) | (1 << y) : EndIf
+    Next
+  Next
+  s12_col(0) = LpmRgb16(120, 80, 40) : s12_col(1) = LpmRgb16(60, 180, 60) : s12_col(2) = LpmRgb16(200, 200, 210)
+  s12_col(3) = LpmRgb16(255, 210, 40) : s12_col(4) = LpmRgb16(150, 100, 60)
+  s12_masked = 1
+EndProcedure
+
+Procedure S12Setup()
+  s12_n = 0 : s12_bad = 0 : s12_reads = 0 : s12_err = 0 : s12_scroll = 0 : s12_masked = 0
+  s12_rom = LpmFsEntryStored(LpmFsFind("data/level.bin"))   ; ROM size: ours (level 12, the optimal
+                                                            ; parse) against libdragon's mkasset -c 1 (its LZ4): 8,876
+  If sc_ram_ok And s12_rom > 0 : PokeL(#SC_REPORT + #SC_RB_ROM_BYTES, s12_rom) : PokeL(#SC_REPORT + #SC_RB_ROM, 1) : EndIf   ; (the credits' board)
+  S12LoadWhole()
+  If s12_load = #S12_BYTES : S12MaskMake() : EndIf
+  S12MoviePrepare()
+EndProcedure
+
+Procedure S12Update()
+  Protected t0.i, h.i, r.i, i.i, whole.i
+  If sc_scene_frame >= 600 : S12MovieUpdate() : ProcedureReturn : EndIf
+  ; THE WHOLE FILE, every 60th picture: that picture's one job (its 256-byte read is not made - the next picture
+  ; makes the next read; the reads' positions run on unchanged)
+  whole = Bool(sc_scene_frame % 60 = 59)
+  If whole : S12LoadWhole() : EndIf
+  If s12_load <> #S12_BYTES : ProcedureReturn : EndIf
+  If whole = 0
+    s12_pos = S12Pos(s12_n) : s12_n = s12_n + 1
+    ScQuiet()
+    t0 = LpmCpuCount()
+    h = LpmFsOpen("data/level.bin")
+    If h > 0
+      r = LpmFsSeek(h, s12_pos)
+      If r = #LPM_FS_OK : r = LpmFsRead(h, @s12_buf[0], #S12_READ) : EndIf
+      LpmFsClose(h)
+    Else
+      r = h
+    EndIf
+    s12_us_read = S12Us(t0)
+    ScLoud()
+    If r <> #S12_READ
+      s12_err = r
+    Else
+      s12_reads = s12_reads + 1
+      For i = 0 To #S12_READ - 1                  ; (byte by byte: the position may be odd)
+        If PeekA(@s12_buf[0] + i) <> PeekA(#S12_RAM + s12_pos + i) : s12_bad = s12_bad + 1 : Break : EndIf
+      Next
+    EndIf
+  EndIf
+  sc_metric = s12_us_read : sc_metric2 = s12_us_load
+  ScHealth(s12_bad = 0 And s12_err = 0 And s12_reads > 0)
+  ; THE CAMERA over the level (2026-11-09): an eased dolly of 800 pixels over the part's 600 fields - it
+  ; starts, travels and settles - instead of a pixel a field that wrapped back to the start every 29 seconds
+  s12_scroll = LpmT3dTrunc(800.0 * ScEase(sc_scene_frame / 600.0))
+EndProcedure
+
+; The view: 41 x 22 tiles of rows 180..201, one batch a kind of tile (one fill colour each). From the table
+; (S12MaskMake): a kind's columns in view, each set row a fill record - the kind's colour on the first record
+; (LpmRdpFillRects then sets fill mode and the colour, as LpmRdpModeFill did), #LPM_RDP_KEEP after - and ONE
+; LpmRdpFillRects. The same rectangles in the same colours as one LpmRdpFillRect a tile; within a kind they go
+; column by column (they are opaque and never overlap: the same pixels).
+Procedure S12Tiles(kind.i)
+  Protected x.i, y.i, m.i, c0.i = s12_scroll / #S12_TILE, sx.i = s12_scroll % #S12_TILE, px.i, py.i, n.i, r.i
+  For x = 0 To #S12_VIEW_COLS - 1
+    If c0 + x > 255 : Break : EndIf
+    m = s12_mask(kind * 256 + c0 + x)
+    If m
+      px = x * #S12_TILE - sx
+      y = 0
+      While m
+        If m & 1
+          py = 17 + y * #S12_TILE
+          r = n * 5
+          s12_rec(r) = px : s12_rec(r + 1) = py : s12_rec(r + 2) = px + #S12_TILE : s12_rec(r + 3) = py + #S12_TILE
+          s12_rec(r + 4) = #LPM_RDP_KEEP
+          n = n + 1
+        EndIf
+        m = m >> 1 : y = y + 1
+      Wend
+    EndIf
+  Next
+  If n > 0
+    s12_rec(4) = s12_col(kind)
+    LpmRdpFillRects(@s12_rec(0), n)
+  EndIf
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): the level's sky a gradient that breathes, the camera dollying along the level
+; (eased in S12Update), the panel and its rows easing in, and the cut to the stream at 600 made under black.
+Procedure S12Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), y.i, row.i, col.i, f.i = sc_scene_frame, dy.i
+  If sc_scene_frame >= 600 : S12MovieDraw() : ProcedureReturn : EndIf
+  ScSky(w, h, 120, $3C78C8, ScMix($8CC4F0, $A8C8E8, 0.5 + 0.5 * LpmT3dSin(f * 0.006)), $4A86C8)
+  If s12_load = #S12_BYTES And s12_masked
+    For row = 0 To #S12_KINDS - 1 : S12Tiles(row) : Next
+  EndIf
+  dy = ScPanel(6, ScAreaY(19), w - 6, ScAreaY(114), $000014, 190, $FFB030, ScIn(f, 2, 26))
+  ScTextFade(ScRowA(f, 0))
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 31 + dy), "level.bin: 128 KB, LZ4 in 16 KB blocks", $FFD040)
+  If s12_load <> #S12_BYTES
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 44), "could not load it: " + Str(s12_load), $FF8080)
+    ScTextMode()
+    ProcedureReturn
+  EndIf
+  sc_text_alpha = ScRowA(f, 1)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 44), "ours us", $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 44), "libdragon", $FFA8A8)
+  sc_text_alpha = ScRowA(f, 2)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 55), "256 bytes at " + Str(s12_pos) + ": seek, one block", $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 55), Str(s12_us_read), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 55), ldref_n_asset_read, $FFA8A8)      ; libdragon's: sc_libdragon_ref.pmi
+  sc_text_alpha = ScRowA(f, 3)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 66), "the whole file, decoded", $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 66), Str(s12_us_load), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 66), ldref_n_asset_load, $FFA8A8)
+  sc_text_alpha = ScRowA(f, 4)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 77), "in ROM, bytes (LZ4)", $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, 77), Str(s12_rom), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 77), ldref_n_asset_rom, $FFA8A8)
+  y = 88
+  sc_text_alpha = ScRowA(f, 5)
+  If s12_err
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), "a read answered " + Str(s12_err), $FF8080)
+  Else
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), Str(s12_reads) + " reads checked against the whole file, " + Str(s12_bad) + " differ", $FFFFFF)
+  EndIf
+  If #LDREF_ASSET_SEEK <> #LDREF_WORKS                          ; (what its twin's fseek did: a constant)
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y + 11), "libdragon cannot seek in it: " + ldref_a_seek + " (asset.c:383)", $FFC8C8)
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y + 22), "its best: decode from the start, or all of it", $FFC8C8)
+  EndIf
+  ScTextMode()
+  ScVeil(ScDipAlpha(f, 600, 18))                 ; (the cut to the stream at 600: under black)
+  sc_step = 2
+EndProcedure
+
+Procedure S12Teardown()
+  S12MovieClose()
+EndProcedure

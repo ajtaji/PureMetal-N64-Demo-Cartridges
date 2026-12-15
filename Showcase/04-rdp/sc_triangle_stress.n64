@@ -1,0 +1,96 @@
+; Full-screen stress after the original twin workload:17x17 shared vertices,
+; 512 flat triangles. CPU writes16-byte records, RSP expands exact48-byte
+; commands. Input is RSP-fenced; three output lists retire on DP completion.
+#S03_COUNT = 512
+#S03_GRID = #SC_SCENE_RAM + $8000
+#S03_RECORDS = #SC_SCENE_RAM + $10000
+#S03_LIST = (#SC_SCENE_RAM | $A0000000) + $20000
+Global Dim s03_until.i[3]
+Global s03_started.i, s03_fence.i, s03_frames.i, s03_peak.i, s03_cost.i
+Global s03_previous.i, s03_bad.i, s03_checked.i
+
+Procedure S03StressSetup()
+  Protected i.i
+  s03_started = 0 : s03_fence = 0 : s03_frames = 0 : s03_peak = 0
+  s03_previous = 0 : s03_bad = 0 : s03_checked = 0
+  For i = 0 To 2 : s03_until[i] = 0 : Next
+  For i = 0 To 5 : PokeL(#SC_REPORT + $1000 + i * 4, 0) : Next
+EndProcedure
+
+Procedure S03StressDraw()
+  Protected x.i, y.i, px.i, py.i, a.i, b.i, c.i, d.i, at.i, col.i
+  Protected r.i, g.i, blue.i, t.i, slot.i, dst.i, t0.i, phase.i
+  If s03_started = 0
+    If sc_mn > 0 : sc_metric = sc_msum / sc_mn : EndIf
+    sc_fixed = 1 : s03_started = 1
+  EndIf
+  t0 = LpmCpuCount()
+  If s03_fence
+    LpmRspqWait(s03_fence)
+    ; Output is checked after completion, before rewriting records.
+    If PeekL(s03_previous) <> $27000000 Or PeekL(s03_previous + 8) <> $3A000000 Or PeekL(s03_previous + 12) <> PeekL(#S03_RECORDS + 12) Or PeekL(s03_previous + (#S03_COUNT - 1) * 48 + 12) <> PeekL(#S03_RECORDS + (#S03_COUNT - 1) * 16 + 12)
+      s03_bad = s03_bad + 1
+    EndIf
+    s03_checked = s03_checked + 1
+  EndIf
+  slot = s03_frames % 3 : dst = #S03_LIST + slot * $7000
+  While LpmRdpFramesDone() < s03_until[slot] : Wend
+  t = s03_frames * 2
+  ; Shared vertices prevent cracks. Screen boundaries stay fixed; interior
+  ; waves cannot fold a cell (20x15 spacing, at most4x3 displacement).
+  For y = 0 To 16
+    For x = 0 To 16
+      px = x * 20 : py = y * 15
+      If x > 0 And x < 16 : px = px + S03S(t + y * 19 + x * 11) / 256 : EndIf
+      If y > 0 And y < 16 : py = py + (S03S(t + x * 21 + y * 7) * 3) / 1024 : EndIf
+      PokeL(#S03_GRID + (y * 17 + x) * 4, (px << 16) | py)
+    Next
+  Next
+  at = #S03_RECORDS
+  For y = 0 To 15
+    For x = 0 To 15
+      a = PeekL(#S03_GRID + (y * 17 + x) * 4)
+      b = PeekL(#S03_GRID + (y * 17 + x + 1) * 4)
+      c = PeekL(#S03_GRID + ((y + 1) * 17 + x) * 4)
+      d = PeekL(#S03_GRID + ((y + 1) * 17 + x + 1) * 4)
+      ; One wrapped angle serves all three channels in the doubled sine
+      ; table. Values are identical to three separately wrapped lookups.
+      phase = (t + x * 13 + y * 9) % 360
+      r = 100 + s03_sin2[phase] / 16
+      g = 110 + s03_sin2[phase + 120] / 16
+      blue = 140 + s03_sin2[phase + 240] / 16
+      col = (r << 24) | (g << 16) | (blue << 8) | 255
+      PokeL(at, a) : PokeL(at + 4, b) : PokeL(at + 8, d) : PokeL(at + 12, col)
+      col = ((r + 22) << 24) | ((g + 22) << 16) | ((blue + 22) << 8) | 255
+      PokeL(at + 16, a) : PokeL(at + 20, d) : PokeL(at + 24, c) : PokeL(at + 28, col)
+      at = at + 32
+    Next
+  Next
+  ; CPU construction benefits from cached stores. Publish complete records
+  ; before RSP DMA, and retire dirty grid lines before scene RAM is reused.
+  ; Output lists stay uncached and retain their existing RSP/DP fences.
+  LpmCacheWritebackInvalidateData(#S03_GRID, 17 * 17 * 4)
+  LpmCacheWritebackInvalidateData(#S03_RECORDS, #S03_COUNT * 16)
+  LpmRdpModeFlat(0, 0, 0, 255)
+  LpmRspqRdpFlush(sc_rq)
+  LpmRspqCmd(sc_rq, 91, #S03_RECORDS & $1FFFFFFF, dst & $1FFFFFFF, #S03_COUNT)
+  LpmRspqRdpBlock(sc_rq, dst, #S03_COUNT * 48)
+  ; External list leaves a primitive in flight. Publish a trailing sync
+  ; through the queue before ordinary CPU text commands resume.
+  lpm_rdp_pipe = 1 : LpmRdpSyncPipe()
+  s03_fence = LpmRspqRdpFlush(sc_rq)
+  s03_until[slot] = lpm_rdp_frames_sent + 1 : s03_previous = dst
+  s03_cost = ((LpmCpuCount() - t0) * 64) / 3000
+  If s03_cost > s03_peak : s03_peak = s03_cost : EndIf
+  s03_frames = s03_frames + 1 : sc_step = 1
+  PokeL(#SC_REPORT + $1000, #S03_COUNT) : PokeL(#SC_REPORT + $1004, s03_frames)
+  PokeL(#SC_REPORT + $1008, s03_peak) : PokeL(#SC_REPORT + $100C, s03_fence)
+  PokeL(#SC_REPORT + $1010, s03_bad) : PokeL(#SC_REPORT + $1014, s03_checked)
+  LpmRdpModeFlat(3, 8, 22, 220) : LpmRdpFillRect(0, ScAreaY(17), 320, ScAreaY(44))
+  LpmRdpFillRect(0, ScAreaY(169), 320, ScAreaY(194) + 3)
+  ScTextMode()
+  ScTextC(sz_head, 160, ScTextY(sz_head, 35), "512 facets / RSP triangle expander", $FFD040)
+  ScTextC(sz_small, 160, ScTextY(sz_small, 180), "16-byte records; exact shared triangle edges", $C8D0E0)
+  ScTextC(sz_small, 160, ScTextY(sz_small, 193), "CPU move + queue: " + Str(s03_cost) + " us", $A8FFA8)
+  ScVeil(ScDipAlpha(sc_scene_frame, 600, 18))     ; (the dip's second half: the facets come up out of black)
+EndProcedure

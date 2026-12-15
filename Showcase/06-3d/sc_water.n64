@@ -1,0 +1,393 @@
+; Island chapter, shared by the complete show and the water-only preview.
+; Three analytic waves update positions and normals on the CPU; the RSP does
+; transforms, lighting, specular highlights and clipping, the RDP draws them.
+; Assets are loaded into the reusable asset bank when the island begins.
+; After a queue fence, the second ocean buffer replaces finished benchmark meshes.
+; A PICTURE, AND WHAT IT WAITS FOR (2026-11-18, rewritten to hold its 30 fps): the ocean AND the foam each have two
+; buffers, by the picture's parity - picture k writes buffer k only once the fence of picture k - 2 (the last to
+; draw it) is reached - so nothing waits for the RSP to draw the island: the CPU makes the next picture's waves while
+; the RSP and the RDP draw this one (the picture ends through the queue: the scene's kick hook, sc_s05_3d.n64).
+; Until then the foam was one buffer, and every picture waited (LpmRspqSync) for the whole island to be drawn.
+; The waves are read and written through the data cache (the vertex areas written back once a picture, before the
+; draws are queued), with no divide; the sun and the clouds are batch calls with their row widths made once.
+#WATER_FIELDS = 900
+#WATER_U = #SC_SCENE_RAM | $A0000000
+#WATER_A = $0
+#WATER_LAND = $10000
+#WATER_PALM = $18000
+#WATER_FOAM = $20000
+#WATER_PARAMS = $24000
+#WATER_WORK = $10000
+#WATER_STATE = $18000
+#WATER_FOAM2 = $20000                       ; the foam's second buffer in the scene's memory (16 KB, free in the shots)
+#WATER_Z = $40000
+Global water_ok.i, water_started.i, water_bytes.i, water_nv.i, water_vo.i
+Global water_land.i, water_palm.i, water_foam.i, water_refused.i, water_frames.i
+Global water_us.i, water_max_us.i, water_assets.i, water_fv.i, water_fvo.i
+Global water_ca.i, water_sa.i, water_eye.i, water_radius.i
+Global water_lastn.i, water_foamb.i, water_pc.i, water_vbytes.i, water_fbytes.i
+Global Dim water_mesh.i(2)
+Global Dim water_foamm.i(2)                 ; the foam's two buffers (handles), by parity as the ocean's
+Global Dim water_vc.i(2)                    ; the ocean's buffer k's vertex area, through the data cache (KSEG0)
+Global Dim water_fc.i(2)                    ; the foam's buffer k's vertex area, through the data cache
+Global Dim water_fence.i(2)
+Global Dim water_srt.f(9)
+; THE 2D's TABLES (made at WaterBegin, Globals of the program): the sun's four discs' row half-widths (disc g, row i
+; at g x 37 + i + 18: radii 18, 15, 12 and the core's 10), the clouds' (row + 6), the batch's records (x0, y0, x1, y1,
+; colour - LpmRdpFillRects; #LPM_RDP_KEEP: the mode's own colour), the three clouds' places this picture
+Global Dim water_rw.i(4 * 37)
+Global Dim water_cw.i(13)
+Global Dim water_rect.i(40 * 5)
+Global Dim water_cx.i(3)
+Global Dim water_cy.i(3)
+
+Procedure.i WaterLoad(path.s, off.i, room.i)
+  water_lastn = LpmFsLoad(path, (water_assets & $9FFFFFFF) + off, room)
+  If water_lastn > 64
+    ProcedureReturn LpmT3dMeshAt(water_assets + off)
+  EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure WaterSetup()
+  water_ok = 0 : water_started = 0 : water_refused = 0 : water_frames = 0 : water_max_us = 0
+  water_fence(0) = 0 : water_fence(1) = 0
+  water_assets = 0
+EndProcedure
+
+Procedure WaterLoadAssets()
+  Protected n.i, cached.i = ScSceneAlloc($30000)
+  If cached = 0 : ProcedureReturn : EndIf
+  water_assets = cached | $A0000000
+  water_bytes = LpmFsLoad("models/water_ocean.lpmm", cached + #WATER_A, $10000)
+  If water_bytes <= 80 : ProcedureReturn : EndIf
+  water_mesh(0) = LpmT3dMeshAt(water_assets + #WATER_A)
+  water_land = WaterLoad("models/water_island.lpmm", #WATER_LAND, $8000)
+  water_palm = WaterLoad("models/water_palm.lpmm", #WATER_PALM, $8000)
+  water_foam = WaterLoad("models/water_foam.lpmm", #WATER_FOAM, $4000)
+  water_foamb = water_lastn
+  n = LpmFsLoad("models/water_waves.bin", cached + #WATER_PARAMS, $C000)
+  water_nv = PeekL(water_assets + #WATER_A + 20)
+  water_vo = PeekL(water_assets + #WATER_A + 56)
+  If water_foam = 0 : ProcedureReturn : EndIf
+  water_fv = PeekL(water_foam + 20) : water_fvo = PeekL(water_foam + 56)
+  If n <> 64 + water_nv * 16 + water_fv * 12 Or water_nv > 1536 : ProcedureReturn : EndIf
+  If PeekL(water_assets + #WATER_PARAMS + 12) <> water_fv : ProcedureReturn : EndIf
+  If PeekL(water_assets + #WATER_PARAMS) <> $57415452 : ProcedureReturn : EndIf
+  water_ok = Bool(water_mesh(0) And water_land And water_palm And water_foam And sc_rq)
+EndProcedure
+
+Procedure WaterBegin()
+  Protected i.i, n.i, s.i, g.i, rad.i, v.i
+  LpmRspqSync()
+  water_started = 1
+  WaterLoadAssets()
+  If water_ok = 0 : ProcedureReturn : EndIf
+  ; No RSP still reads the earlier scene's models after this fence: the scene's memory from 0 takes the ocean's
+  ; second buffer, from #WATER_FOAM2 the foam's. THE CACHE FIRST: the asset bank's lines written back and dropped
+  ; (the loader wrote its files back: they are clean), and the scene memory's dropped without a write (the shots'
+  ; cached data there is done with; a stale dirty line must not land later on the copies)
+  s = water_assets & $9FFFFFFF                      ; the asset bank through the data cache
+  LpmCacheWritebackInvalidateData(s, $30000)
+  LpmCacheInvalidateData(#SC_SCENE_RAM, #WATER_FOAM2 + $4000)
+  ; the ocean's and the foam's second buffers: copied 8 bytes at a time through the cache (both views coherent now),
+  ; written back and dropped before LpmT3dMeshAt marks them through the uncached view
+  n = (water_bytes + 7) & ~7
+  For i = 0 To n - 8 Step 8 : PokeQ(#SC_SCENE_RAM + i, PeekQ(s + #WATER_A + i)) : Next
+  LpmCacheWritebackInvalidateData(#SC_SCENE_RAM, n)
+  water_mesh(1) = LpmT3dMeshAt(#WATER_U)
+  n = (water_foamb + 7) & ~7
+  If n < 64 Or n > $4000 : water_ok = 0 : ProcedureReturn : EndIf
+  For i = 0 To n - 8 Step 8 : PokeQ(#SC_SCENE_RAM + #WATER_FOAM2 + i, PeekQ(s + #WATER_FOAM + i)) : Next
+  LpmCacheWritebackInvalidateData(#SC_SCENE_RAM + #WATER_FOAM2, n)
+  water_foamm(0) = water_foam : water_foamm(1) = LpmT3dMeshAt(#WATER_U + #WATER_FOAM2)
+  If water_mesh(1) = 0 Or water_foamm(1) = 0 : water_ok = 0 : ProcedureReturn : EndIf
+  ; the vertex areas WaterWaves writes, by buffer, through the data cache; the parameters likewise (read only)
+  water_vc(0) = s + #WATER_A + water_vo : water_vc(1) = #SC_SCENE_RAM + water_vo
+  water_fc(0) = s + #WATER_FOAM + water_fvo : water_fc(1) = #SC_SCENE_RAM + #WATER_FOAM2 + water_fvo
+  water_vbytes = (water_nv >> 3) * 192 : water_fbytes = (water_fv >> 3) * 192
+  water_pc = s + #WATER_PARAMS
+  ; a moving vertex's normal y is 32,767 in every picture: written once here, in both buffers (WaterWaves then
+  ; writes the other five fields)
+  For i = 0 To water_nv - 1
+    If PeekW(water_pc + 64 + i * 16 + 12) > 0
+      v = (i >> 3) * 192 + ((i & 7) << 1) + 64
+      PokeW(water_vc(0) + v, 32767) : PokeW(water_vc(1) + v, 32767)
+    EndIf
+  Next
+  LpmCacheWritebackData(water_vc(0), water_vbytes) : LpmCacheWritebackData(water_vc(1), water_vbytes)
+  ; THE 2D's row half-widths, once (they were a square root a row a picture)
+  For g = 0 To 3
+    rad = 18 - g * 3 : If g = 3 : rad = 10 : EndIf
+    For i = -rad To rad : water_rw(g * 37 + i + 18) = LpmT3dTrunc(LpmT3dSqrt(rad * rad - i * i)) : Next
+  Next
+  For i = -6 To 6 : water_cw(i + 6) = LpmT3dTrunc(LpmT3dSqrt(36.0 - i * i) * 2.8) : Next
+  LpmT3dWork(#WATER_U + #WATER_WORK, $8000)
+  water_started = 1
+EndProcedure
+
+; THE WAVES of picture k into buffer k (the ocean's and the foam's), through the data cache. The numbers are the
+; same as before 2026-11-18, step for step: three waves by angle addition (six sines a picture), the products in the
+; CPU's 64-bit integers, the attenuation before the shift. What changed is only how they are reached: the
+; parameters (16 bytes a vertex) and the vertex areas through KSEG0 instead of halfword by halfword uncached, the
+; three waves written out (no Select a wave a vertex), and no divide - `/ 8` of an index is `>> 3`, and crest / 3
+; is (crest x 11) >> 5, the same for every crest the sum can give: 65,536 plus two sines of at most 32,767 each,
+; shifted by 12, is 0 .. 31, and the two agree on all 32. (The glint's two divides stay: only the vertices in the
+; glint's band reach them.) The vertex areas are written back at the end, before the draws are queued.
+Procedure WaterWaves(k.i, f.i)
+  Protected i.i, p.i, v.i, q.i, vb.i, fb.i, atten.i, sn.i, cs.i, ht.i, dx.i, dz.i, ss.i, cc.i
+  Protected s0.i, c0.i, s1.i, c1.i, s2.i, c2.i
+  Protected deep.i, crest.i, forward.i, side.i, slope.i, err.i, width.i, glint.i, gain.i, x.i, z.i
+  s0 = LpmT3dTrunc(LpmT3dSin(f * 0.045) * 32767.0) : c0 = LpmT3dTrunc(LpmT3dCos(f * 0.045) * 32767.0)
+  s1 = LpmT3dTrunc(LpmT3dSin(f * -0.031) * 32767.0) : c1 = LpmT3dTrunc(LpmT3dCos(f * -0.031) * 32767.0)
+  s2 = LpmT3dTrunc(LpmT3dSin(f * 0.071) * 32767.0) : c2 = LpmT3dTrunc(LpmT3dCos(f * 0.071) * 32767.0)
+  vb = water_vc(k)
+  p = water_pc + 64
+  For i = 0 To water_nv - 1
+    atten = PeekW(p + 12)
+    If atten > 0
+      v = vb + (i >> 3) * 192 + ((i & 7) << 1)
+      ; wave 0: amplitude 28, slope 2884 / 901; wave 1: 17, -757 / 1514; wave 2: 9, 1606 / 1032 (the crest: 0 and 1)
+      ss = PeekW(p) : cc = PeekW(p + 2)
+      sn = (ss * c0 + cc * s0) >> 15 : cs = (cc * c0 - ss * s0) >> 15
+      ht = sn * 28 : dx = cs * 2884 : dz = cs * 901 : crest = 65536 + sn
+      ss = PeekW(p + 4) : cc = PeekW(p + 6)
+      sn = (ss * c1 + cc * s1) >> 15 : cs = (cc * c1 - ss * s1) >> 15
+      ht = ht + sn * 17 : dx = dx - cs * 757 : dz = dz + cs * 1514 : crest = crest + sn
+      ss = PeekW(p + 8) : cc = PeekW(p + 10)
+      sn = (ss * c2 + cc * s2) >> 15 : cs = (cc * c2 - ss * s2) >> 15
+      ht = ht + sn * 9 : dx = dx + cs * 1606 : dz = dz + cs * 1032
+      ht = (ht * atten) >> 30
+      dx = ((dx >> 15) * atten) >> 15 : dz = ((dz >> 15) * atten) >> 15
+      PokeW(v + 16, ht)
+      PokeW(v + 48, -dx) : PokeW(v + 80, -dz)       ; (the normal's y, 32,767, written once at WaterBegin)
+      ; Broad wave colour remains legible at the native 320x240 raster. The
+      ; light's moving specular response is added by the RSP, not baked here.
+      deep = PeekW(p + 14)
+      crest = crest >> 12
+      ; A rough sun reflection uses the local view ray and wave slope.
+      ; The fixed-function directional specular path uses an infinite viewer;
+      ; this finite-eye lobe places the glints below the visible low sun.
+      x = PeekW(v) : z = PeekW(v + 32)
+      forward = water_radius - ((x * water_ca + z * water_sa) >> 15)
+      side = (x * water_sa - z * water_ca) >> 15
+      glint = 0
+      If forward > 256
+        err = side * 32768 - forward * 10158
+        If err < 0 : err = -err : EndIf
+        width = forward * 5000
+        If err < width
+          gain = (width - err) * 255 / width
+          slope = (dx * water_ca + dz * water_sa) >> 15
+          err = water_eye * 32768 - forward * (2949 + 2 * slope)
+          If err < 0 : err = -err : EndIf
+          width = forward * 2400
+          If err < width
+            glint = ((width - err) * gain / width) * (crest + 24) >> 5
+            If glint > 244 : glint = 244 : EndIf
+          EndIf
+        EndIf
+      EndIf
+      PokeW(v + 96, 6 + ((crest * 11) >> 5) + glint)
+      gain = 140 - ((deep * 95) >> 15) + crest + ((glint * 3) >> 2)
+      If gain > 255 : gain = 255 : EndIf
+      PokeW(v + 112, gain)
+      PokeW(v + 128, 158 - ((deep * 62) >> 15) + crest - (glint >> 3))
+    EndIf
+    p = p + 16
+  Next
+  ; The foam follows the same triangle heights the RDP sees (buffer k's, just
+  ; made), with twelve Q8 units of separation: three ocean vertices and their
+  ; Q15 weights a foam vertex.
+  fb = water_fc(k)
+  For i = 0 To water_fv - 1
+    q = PeekW(p) : ht = PeekW(vb + (q >> 3) * 192 + ((q & 7) << 1) + 16) * PeekW(p + 6)
+    q = PeekW(p + 2) : ht = ht + PeekW(vb + (q >> 3) * 192 + ((q & 7) << 1) + 16) * PeekW(p + 8)
+    q = PeekW(p + 4) : ht = ht + PeekW(vb + (q >> 3) * 192 + ((q & 7) << 1) + 16) * PeekW(p + 10)
+    PokeW(fb + (i >> 3) * 192 + ((i & 7) << 1) + 16, (ht >> 15) + 12)
+    p = p + 12
+  Next
+  LpmCacheWritebackData(vb, water_vbytes)           ; in RDRAM for the RSP before the draws are queued
+  LpmCacheWritebackData(fb, water_fbytes)
+EndProcedure
+
+; Cloud banks and distant birds are background geometry: the ocean and
+; island cover them normally. Their motion does not alter the camera.
+; (2026-11-18) The clouds a row height at a time: every puff's row at that height has the same colour, so one mode
+; and one LpmRdpFillRects of up to 9 rows (13 + 13 calls a picture, not 117 + 117); the widths from water_cw.
+Procedure WaterSkyDetails(f.i, w.i, hy.i)
+  Protected i.i, j.i, row.i, cx.i, xx.i, yy.i, wing.i, n.i, r.i, cy.i
+  For i = 0 To 2
+    water_cx(i) = 38 + i * 112 + f / (80 + i * 20)
+    water_cy(i) = 20 + (hy - 24) * (i + 1) / 5
+  Next
+  For row = -6 To 6
+    n = 0 : xx = water_cw(row + 6)
+    For i = 0 To 2
+      For j = 0 To 2
+        yy = water_cy(i) + row - (j & 1) * 3
+        If yy > 15 And yy < hy - 8
+          r = n * 5 : cx = water_cx(i) + j * 15
+          water_rect(r) = cx - xx : water_rect(r + 1) = yy : water_rect(r + 2) = cx + xx + 1 : water_rect(r + 3) = yy + 1
+          water_rect(r + 4) = #LPM_RDP_KEEP
+          n = n + 1
+        EndIf
+      Next
+    Next
+    If n > 0
+      LpmRdpModeFlat(244, 224 + row, 199 + row * 2, 38)
+      LpmRdpFillRects(@water_rect(0), n)
+    EndIf
+  Next
+  LpmRdpModeFlat(53, 69, 79, 210)
+  For i = 0 To 2
+    cx = ((f / 5 + i * 99) & 511) - 40
+    cy = hy - 28 - i * 8 + LpmT3dTrunc(3.0 * LpmT3dSin(f * 0.012 + i))
+    wing = LpmT3dTrunc(3.0 * LpmT3dSin(f * 0.16 + i * 2.0))
+    If cy > 18 And cx > -8 And cx < w + 8
+      LpmRdpTriangle(cx, cy, cx - 7, cy - wing, cx - 3, cy + 1)
+      LpmRdpTriangle(cx, cy, cx + 7, cy - wing, cx + 3, cy + 1)
+    EndIf
+  Next
+EndProcedure
+
+Procedure WaterDrawMesh(fr.i, ob.i, mesh.i)
+  If LpmT3dDrawObject(sc_rq, fr, ob, mesh) = 0 : water_refused = water_refused + 1 : EndIf
+EndProcedure
+
+Procedure WaterDraw(f.i)
+  Protected k.i, i.i, p.i, fr.i, ob.i, w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight()
+  Protected t0.i, hy.i, cy.i, cx.i, g.i, n.i, rad.i, r.i
+  Protected u.d, a.d, radius.d, ey.d, ex.d, ez.d, ty.d, q.d, dip.d
+  t0 = LpmCpuCount()
+  If water_started = 0 : WaterBegin() : EndIf
+  t0 = LpmCpuCount() ; cartridge loading is transition work, not a steady-state frame
+  If water_ok = 0
+    LpmRdpModeFill(LpmRgb16(10, 20, 30)) : LpmRdpFillRect(0, 0, w, h)
+    s05_cap = "Island assets could not load; rebuild the asset pack."
+    sc_metric = 0 : ProcedureReturn
+  EndIf
+  k = (f >> 1) & 1
+  If water_fence(k) : LpmRspqWait(water_fence(k)) : EndIf    ; (picture k - 2's draws of buffer k and state k done)
+  fr = #WATER_U + #WATER_STATE + k * $1000
+  ob = fr + $800
+  u = f / (#WATER_FIELDS * 1.0)
+  a = 0.65 + 3.6 * ScEase(u)
+  If u < 0.5
+    q = ScEase(u * 2.0) : radius = 25.0 - 8.0 * q : ey = 9.0 - 7.2 * q
+  Else
+    q = ScEase((u - 0.5) * 2.0) : radius = 17.0 + 7.0 * q : ey = 1.8 + 4.2 * q
+  EndIf
+  ex = radius * LpmT3dCos(a) : ez = radius * LpmT3dSin(a) : ty = 1.5
+  water_ca = LpmT3dTrunc(ex / radius * 32767.0) : water_sa = LpmT3dTrunc(ez / radius * 32767.0)
+  water_eye = LpmT3dTrunc(ey * 256.0) : water_radius = LpmT3dTrunc(radius * 256.0)
+  WaterWaves(k, f)
+  LpmT3dViewport(0, 0, w, h)
+  LpmT3dPerspective(3, 50.0, w / (h * 1.0), 0.25, 110.0)
+  LpmT3dLookAt(4, ex, ey, ez, 0.0, ty, 0.0, 0.0, 1.0, 0.0)
+  hy = h / 2 - LpmT3dTrunc((h / 2) * ((ey - ty) / radius) / 0.46631)
+  If hy < 16 : hy = 16 : EndIf
+  ; The sky's upper band (ScSky's top two triangles): its lower band lay under
+  ; the opaque sea below, which is drawn over it from the horizon down.
+  LpmRdpModeShade()
+  LpmRdpShadeTriangle(0, 0, $306D9F, w, 0, $306D9F, w, hy, $F3CD9B)
+  LpmRdpShadeTriangle(0, 0, $306D9F, w, hy, $F3CD9B, 0, hy, $F3CD9B)
+  ; The distant sea extends to the geometric horizon. The finite, animated
+  ; mesh fades into this atmosphere-coloured sea, not back into the sky.
+  LpmRdpModeFlat($54, $83, $97, 255)
+  LpmRdpFillRect(0, hy, w, h)
+  WaterSkyDetails(f, w, hy)
+  ; A round sun in the distant sky, drawn before opaque world geometry: three
+  ; soft discs and the core, each one mode and one batch of its rows.
+  cy = hy - 22 : cx = w * 3 / 4
+  For g = 0 To 3
+    rad = 18 - g * 3 : If g = 3 : rad = 10 : EndIf
+    n = 0
+    For i = -rad To rad
+      r = n * 5 : p = water_rw(g * 37 + i + 18)
+      water_rect(r) = cx - p : water_rect(r + 1) = cy + i : water_rect(r + 2) = cx + p + 1 : water_rect(r + 3) = cy + i + 1
+      water_rect(r + 4) = #LPM_RDP_KEEP
+      n = n + 1
+    Next
+    If g < 3 : LpmRdpModeFlat(255, 222, 158, 18 + g * 12) : Else : LpmRdpModeFlat(255, 237, 186, 255) : EndIf
+    LpmRdpFillRects(@water_rect(0), n)
+  Next
+  LpmT3dAmbient(0.45, 0.49, 0.54)
+  ; Keep the warm key light on the visible sun's side of the view. Its
+  ; reflected half-vector produces a broad moving highlight on the waves.
+  LpmT3dLightDir(0, -ex / radius + 0.31 * ez / radius, 0.09, -ez / radius - 0.31 * ex / radius, 1.0, 0.81, 0.57, 1.0, 0.82, 0.54)
+  LpmT3dLights(1) : LpmT3dShininess(24)
+  LpmT3dFog(#T3D_FOG_LINEAR, 26.0, 52.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_SPEC | #T3D_F_FOG)
+  LpmT3dFrame(fr, 3, 4)
+  LpmT3dAmbient(0.34, 0.42, 0.50)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_FOG)
+  LpmT3dFrame(fr + $300, 3, 4)
+  LpmT3dIdentity(5) : LpmT3dObject(ob, 5)
+  For i = 0 To 4
+    p = water_assets + #WATER_PARAMS + 16 + i * 16
+    If i < 3
+    water_srt(0) = PeekW(p + 6) / 256.0 : water_srt(1) = water_srt(0) : water_srt(2) = water_srt(0)
+    water_srt(3) = 0.025 * LpmT3dSin(f * 0.025 + i)
+    water_srt(4) = PeekW(p + 8) * 0.0000958738
+    water_srt(5) = 0.018 * LpmT3dSin(f * 0.019 + i * 2.0)
+    water_srt(6) = PeekW(p) / 256.0 : water_srt(7) = PeekW(p + 2) / 256.0 : water_srt(8) = PeekW(p + 4) / 256.0
+    Else
+      water_srt(0) = 0.58 : water_srt(1) = 0.58 : water_srt(2) = 0.58
+      water_srt(3) = 0.03 * LpmT3dSin(f * 0.025 + i)
+      water_srt(4) = i * 1.7 : water_srt(5) = 0.02 * LpmT3dSin(f * 0.019 + i)
+      If i = 3
+        water_srt(6) = -2.7 : water_srt(7) = 1.1 : water_srt(8) = 0.0
+      Else
+        water_srt(6) = 1.3 : water_srt(7) = 0.9 : water_srt(8) = 2.4
+      EndIf
+    EndIf
+    LpmT3dObjectSRT(ob + (i + 1) * 96, @water_srt(0))
+  Next
+  LpmRdpZBuffer(#WATER_U + #WATER_Z) : LpmRdpZClear() : LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 1, 0)
+  LpmRdpOtherModes(lpm_rdp_om_hi, (lpm_rdp_om_lo & ~$FFFF4000) | $0AF04000)
+  lpm_rdp_pipe = 1 : LpmRdpSyncPipe()
+  LpmRdpCmd($38000000, $548397FF)
+  LpmRspqRdpFlush(sc_rq)
+  ; FRONT TO BACK (Z on: a hidden pixel fails its compare, which on the console costs less than one that passes):
+  ; the palms, the island they stand on, the ocean round it, then the foam - kept after the ocean it lies on
+  For i = 0 To 4 : WaterDrawMesh(fr + $300, ob + (i + 1) * 96, water_palm) : Next
+  WaterDrawMesh(fr + $300, ob, water_land)
+  WaterDrawMesh(fr, ob, water_mesh(k))
+  WaterDrawMesh(fr + $300, ob, water_foamm(k))
+  ; (no wait for the RSP here: buffer k is not written again before this picture's fence, two pictures on)
+  lpm_rdp_pipe = 1 : lpm_rdp_cycle = -1 : LpmRdpDepth(#LPM_Z_OFF)
+  dip = 1.0 - ScEase(f / 22.0)
+  If f > #WATER_FIELDS - 24 : dip = ScEase((f - (#WATER_FIELDS - 24)) / 22.0) : EndIf
+  If dip > 0.0 : LpmRdpModeFlat(0, 0, 0, LpmT3dTrunc(255.0 * dip)) : LpmRdpFillRect(0, 0, w, h) : EndIf
+  LpmRdpSyncPipe() : water_fence(k) = LpmRspqRdpFlush(sc_rq)
+  ; THE ISLAND'S FRAME (its maximum): the CPU's own work of the picture - the waves, the 2D, the matrices,
+  ; the draws queued. (Until 2026-11-18 it also held the wait for the RSP to draw the island.)
+  water_us = ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+  If water_us > water_max_us : water_max_us = water_us : EndIf
+  If water_frames = 0 : s05_cap = "Island breeze: gold reflections, drifting clouds, living surf" : EndIf
+  water_frames = water_frames + 1
+  sc_fixed = 1 : sc_metric = water_us : sc_metric2 = 4324
+  If water_refused : sc_metric = 0 : EndIf
+  If sc_ram_ok
+    PokeL(#SC_REPORT + $1050, water_frames)
+    PokeL(#SC_REPORT + $1054, water_refused)
+    PokeL(#SC_REPORT + $1058, water_max_us)
+  EndIf
+EndProcedure
+
+Procedure WaterEnd()
+  LpmRspqSync()
+  ; the island's cached views (the asset bank's ocean, foam and parameters; the scene memory's two copies) written
+  ; back and dropped, now that the RSP is done: nothing of the island left dirty for the memory's next owner
+  If water_assets
+    LpmCacheWritebackInvalidateData(water_assets & $9FFFFFFF, $30000)
+    LpmCacheWritebackInvalidateData(#SC_SCENE_RAM, #WATER_FOAM2 + $4000)
+  EndIf
+  water_ok = 0 : water_started = 0 : water_assets = 0
+  water_mesh(0) = 0 : water_mesh(1) = 0
+  water_foamm(0) = 0 : water_foamm(1) = 0
+  water_land = 0 : water_palm = 0 : water_foam = 0
+EndProcedure

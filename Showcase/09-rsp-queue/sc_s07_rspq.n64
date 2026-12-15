@@ -1,0 +1,296 @@
+; sc_s07_rspq.n64 - scene 7, the RSP queue (lpm_rspq): small jobs handed to the RSP while the CPU goes on,
+; and two RSP programs (overlays) taking turns under the same queue.
+; THE OVERLAYS: sc07_add.n64rsp (eight words += a value) and sc07_double.n64rsp (eight words doubled), both
+; PureMetal compiled for the RSP, beside lpm's RESIDENT kernel (rspq_resident.n64rsp) since 2026-12-13; on the
+; cartridge with .rspfile (files 1, 2 and, the kernel, 99: the PMFS image is file 0). libdragon's twin (rspq_twin.c, -O3 -flto) does the same with
+; two overlays of its own in RSP assembly (rsp_add.S, rsp_dbl.S) through rspq_write.
+; THE JOBS, every frame (CPU us, each until the RSP has finished it):
+;   A  the round trip of an EMPTY queue (the RSP asleep): a fence and the wait for it
+;      (libdragon: rspq_syncpoint_new + rspq_syncpoint_wait)
+;   B  32 commands TAKING TURNS between the two overlays (16 switches each way), then the wait; the eight
+;      words are checked: x -> (x + 1) * 2, sixteen times from 0 (D too). The timing starts with the scene's own
+;      program on the RSP, so it holds the resident kernel's load (LpmRspqResident) and all 32 overlay loads.
+;   C  32 commands to ONE overlay, then the wait
+;   D  the 32 taking turns again in ONE PROGRAM (sc_p07_rspq.n64rsp: the kernel and, since 2026-12-14, both commands in
+;      one code segment, sc07_batch.n64rsp): THE SCENE'S NUMBER, ours at its best against libdragon's at its best
+;      (both commands in one overlay: nothing to load between the turns on either side). Until then two segments, one
+;      loaded at every turn: 174 us on the console for libdragon's 170. The second: B, against its two overlays.
+; THE RSP STARTS AT THE FIRST COMMAND (2026-12-13): the library defers its wakes, so a job's 32 commands were all
+;   written - about 70 us - while the RSP slept, and it began at the sync. The jobs now run with LpmRspqDefer(0): the
+;   first command wakes the RSP, a later one only when it has run dry, and it works while the CPU writes. The clock
+;   is the same: from before the first command to the last one's result.
+; libdragon's figures are sc_libdragon_ref.pmi's #LDREF_RSPQ_* constants (ruling 2026-11-10).
+; MEASURED 2026-11-06 (one early build): A 6-13 vs 9; D 324 vs 189 BEHIND; B 805 vs 189 (an overlay
+;   switch drains the queue and waits on the CPU); C 266 vs 121. The cause: lpm_rspq's CPU side - each
+;   LpmRspqCmd ~4 us (interrupts off, room check, ring write, a wake through the SP registers every command)
+;   where rspq_write is a few inline stores.
+; THE PICTURE'S PACE (2026-11-18): every picture ran ALL SIX jobs, each to its end on the RSP, and the CPU waited for each - the
+; scene's CPU was 92 % of a picture on average and up to 127 %. Now:
+;   - A, B, C and D take turns, ONE a picture (A, B, C, D, A, ...): each times exactly the work it timed before
+;     (from an idle queue, the same commands, to the same sync, the sampler quiet); its number is measured every
+;     4th picture and shown until the next. E and F still run every picture.
+;   - ONE COPY OF THE PROGRAM: D, E and F run on the program the show put on the RSP for this scene (sc_rq - the
+;     same file, sc_p07_rspq, the music's commands name it). Until now the scene loaded a second copy of the same
+;     file and the RSP was switched between the two every picture (a drain and a ~10 KB load each way). After B or
+;     C the program is put back at once, outside the timing (LpmRspqProgramBack).
+;   - The backdrop's stars as one batch (S07Stars): 192 library calls a picture to 2.
+#S07_DATA = (#SC_SCENE_RAM & $1FFFFFFF) + $8000   ; the eight words, physical (the RSP DMAs them)
+#S07_OVA = #SC_SCENE_RAM | $A0000000              ; the overlays in RDRAM (8 KB + 16 each)
+#S07_OVB = (#SC_SCENE_RAM | $A0000000) + $2100
+#S07_KERN = (#SC_SCENE_RAM | $A0000000) + $4200   ; the resident kernel, the same
+#S07_CF_KERN = 99                                 ; its cartridge file (sc_cart.pmi)
+Global s07_ova.i, s07_ovb.i, s07_kern.i, s07_ok.i, s07_bad.i, s07_frames.i
+#S07_BATCH_RECORDS = (#SC_SCENE_RAM | $A0000000) + $9000
+Global s07_us_batch.i, s07_us_stress.i, s07_batch_ok.i
+Global s07_us_rt.i, s07_us_turns.i, s07_us_one.i, s07_us_seg.i, s07_prog.i, s07_seg_ok.i
+Global s07_turn.i                                  ; the single job this picture times: 0 A, 1 B, 2 C, 3 D
+Global s07_x16.i                                   ; the eight words after 16 turns from 0: x -> (x + 1) * 2 (B and D)
+Global s07_due.i                                   ; the update ran this picture: the jobs are due (run at the draw's end)
+Global Dim s07_star.i(96 * 5)                      ; the stars' fill records (x0, y0, x1, y1, colour): S07Stars
+
+Procedure.i S07Us(t0.i)
+  ProcedureReturn ((LpmCpuCount() - t0) & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+Procedure S07Setup()
+  Protected i.i
+  ScRspqOn()
+  s07_ova = LpmRspqOverlay(LpmCartFile(1), #S07_OVA)
+  s07_ovb = LpmRspqOverlay(LpmCartFile(2), #S07_OVB)
+  s07_kern = LpmRspqOverlay(LpmCartFile(#S07_CF_KERN), #S07_KERN)
+  If s07_kern = 0 : s07_ova = 0 : EndIf            ; (no kernel, no overlays: the page says so)
+  s07_prog = sc_rq                                 ; the scene's program, as the show put it on (0: refused - no D, E, F)
+  s07_ok = 0 : s07_bad = 0 : s07_frames = 0 : s07_seg_ok = 0 : s07_batch_ok = 0 : s07_turn = 0
+  s07_x16 = 0 : s07_due = 0
+  For i = 1 To 16 : s07_x16 = (s07_x16 + 1) * 2 : Next
+  ScStarsInit(707)
+  For i = 0 To 63
+    If i & 1
+      PokeL(#S07_BATCH_RECORDS + i * 8, #S07_PDOUBLE) : PokeL(#S07_BATCH_RECORDS + i * 8 + 4, 0)
+    Else
+      PokeL(#S07_BATCH_RECORDS + i * 8, #S07_PADD) : PokeL(#S07_BATCH_RECORDS + i * 8 + 4, 1)
+    EndIf
+  Next
+EndProcedure
+
+; THE JOBS AT THE PAGE'S END (2026-12-09). The jobs start from an idle queue (their first LpmRspqSync), and the
+; queue is not idle at the update: the runtime has just fed the song (ScMusicUpdate, before SceneUpdate), and a
+; buffer made there is a mix on the RSP. The update sat waiting for it, the CPU idle on the picture's critical
+; path - 5-7 ms where the song is dense (the scene's own cartridge, its second visit: the update 6-8.5 ms against
+; 1-4, the pictures 16-19.5 ms of CPU back to back from its 120th picture on, the display's slack gone). Now the
+; update only marks the jobs due and the page runs them after its own ~8 ms of CPU work, when that mix has
+; finished: the same jobs, timed the same way from an idle queue (the sync still comes first), the sampler quiet
+; as before. The page shows the numbers of the picture before (each is shown until it is measured again).
+Procedure S07Update()
+  s07_due = 1
+EndProcedure
+
+; JOBS B, C AND D, timed (from before the first command to the last one's result): 32 commands, the two given in turn (a job
+; of one command gives it twice), to the kernel kern first when it is not 0: the microseconds.
+; IT IS A PROCEDURE OF ITS OWN, IN THE INSTRUCTION CACHE'S FIXED RUN (2026-12-14), with the library's routine that its loop
+; calls with every command (LpmRspqCmdToSlow_, the switch to the other overlay). In the show's build of the race cart
+; the loop lay 16 KB from it, three lines of the one on three of the other: a command took 850 cycles instead of 420, so
+; the RSP ran dry and had to be woken for every second command (1,700), and B was 477 us; 228 in this scene's own
+; cartridge, from the same source. Two members of one run cannot meet, wherever the rest of the program lies. (Only the loop's
+; procedure: the compiler keeps every frequent procedure off the run's lines, and S07Jobs whole in it, 3.7 KB, made the
+; scene's program 170 KB longer than this does.) C and D have the same loop since the same day: in S07Jobs, C read 148 us in one
+; build of this scene and 219 in the next, from the same source.
+ASM
+  .hotrun S07Turns
+EndASM
+Procedure.i S07Turns(kern.i, o.i, o2.i, c.i, c2.i, v.i, v2.i)   ; (o, c, v: the first one's overlay or program, command, value)
+  Protected t0.i, i.i
+  t0 = LpmCpuCount()
+  If kern : LpmRspqResident(kern) : EndIf          ; (the resident kernel first: the program is on the RSP)
+  o2 = o + o2 : c2 = c + c2 : v2 = v + v2
+  For i = 1 To 32
+    LpmRspqCmd(o, c, #S07_DATA, v, 0)
+    o = o2 - o : c = c2 - c : v = v2 - v           ; (the other one's turn)
+  Next
+  LpmRspqSync()
+  ProcedureReturn S07Us(t0)
+EndProcedure
+
+Procedure S07Jobs()
+  Protected t0.i, f.i, i.i, x.i, d.i = #S07_DATA | $A0000000
+  If s07_ova = 0 Or s07_ovb = 0 : ProcedureReturn : EndIf
+  For i = 0 To 7 : PokeL(d + i * 4, 0) : Next
+  LpmRspqSync()                                  ; (every job from an idle queue, as libdragon's twin: an event wait)
+  ScQuiet()                                      ; (the HUD's sampler off while the jobs are timed)
+  ; THE FOUR SINGLE JOBS IN TURN, ONE A PICTURE (2026-11-18): each the same work, timed the same way, as when all
+  ; four ran in every picture; its number is the last one measured.
+  x = s07_x16
+  LpmRspqDefer(0)                                ; (THE RSP STARTS AT THE FIRST COMMAND, above)
+  Select s07_turn
+    Case 0
+      ; A: an empty queue's round trip. The second of two is the one timed (2026-12-14): libdragon's twin takes its figure in a
+      ; loop, so its code is in the instruction cache; here the page's drawing has just thrown ours out, and the first
+      ; timed the cartridge's program being read from the RDRAM again as much as the queue.
+      For i = 1 To 2
+        t0 = LpmCpuCount()
+        f = LpmRspqFence()
+        LpmRspqWait(f)
+        s07_us_rt = S07Us(t0)
+        LpmRspqSync()
+      Next
+    Case 1
+      ; B: 32 commands taking turns (S07Turns, above)
+      s07_us_turns = S07Turns(s07_kern, s07_ova, s07_ovb, #S07_ADD, #S07_DOUBLE, 1, 0)
+      If PeekL(d) = x And PeekL(d + 28) = x : s07_ok = s07_ok + 1 : Else : s07_bad = s07_bad + 1 : EndIf
+    Case 2
+      ; C: 32 commands to one overlay (the resident kernel put on first, as in B)
+      s07_us_one = S07Turns(s07_kern, s07_ova, s07_ova, #S07_ADD, #S07_ADD, 1, 1)
+    Case 3
+      ; D: the same 32 taking turns, as ONE PROGRAM - both commands in one code segment, which the first of them loads
+      ; (the program is on: B and C put it back after their overlays, below, outside their timing)
+      If s07_prog
+        s07_us_seg = S07Turns(0, s07_prog, s07_prog, #S07_PADD, #S07_PDOUBLE, 1, 0)
+        If PeekL(d) = x And PeekL(d + 28) = x : s07_seg_ok = s07_seg_ok + 1 : Else : s07_bad = s07_bad + 1 : EndIf
+      EndIf
+  EndSelect
+  LpmRspqDefer(1)
+  s07_turn = (s07_turn + 1) & 3
+  ; THE PROGRAM BACK (after B or C, an overlay on the RSP): the scene's program - the one copy, sc_rq - put on
+  ; again from its copy in RDRAM, its segment table named to the kernel, the cartridge not read
+  ; (LpmRspqProgramBack; nothing to do when it is on). Outside every timing; the queue is idle (the job's sync), so
+  ; the switch's drain returns at once. The music's next command then finds its own program on the RSP.
+  If s07_prog : LpmRspqProgramBack(s07_prog) : EndIf
+  ; E/F: the identical32 jobs, then64 jobs, each from one queue command.
+  ; Records are immutable from setup; timing includes validation, all actual
+  ; segment loads, every original job's DMA, completion report and CPU wait.
+  If s07_prog
+    For f = 32 To 64 Step 32
+      For i = 0 To 9 : PokeL(d + i * 4, 0) : Next
+      t0 = LpmCpuCount()
+      LpmRspqCmd(s07_prog, #S07_BATCH, #S07_DATA, #S07_BATCH_RECORDS & $1FFFFFFF, f)
+      LpmRspqSync()
+      If f = 32 : s07_us_batch = S07Us(t0) : Else : s07_us_stress = S07Us(t0) : EndIf
+      x = 0
+      For i = 1 To f / 2 : x = ((x + 1) * 2) & $FFFFFFFF : Next
+      For i = 0 To 7
+        If (PeekL(d + i * 4) & $FFFFFFFF) <> x : s07_bad = s07_bad + 1 : EndIf
+      Next
+      If PeekL(d + 32) = f And PeekL(d + 36) = f : s07_batch_ok = s07_batch_ok + 1 : Else : s07_bad = s07_bad + 1 : EndIf
+    Next
+  EndIf
+  ScLoud()
+  PokeL(#SC_REPORT + $3F8, s07_us_batch) : PokeL(#SC_REPORT + $3FC, s07_batch_ok)
+  s07_frames = s07_frames + 1
+  ScHealth(s07_bad = 0 And s07_ok > 0 And s07_seg_ok > 0 And s07_batch_ok > 0)
+  sc_metric = s07_us_seg : sc_metric2 = s07_us_turns
+EndProcedure
+
+Procedure S07Row(y.i, what.s, ours.i, theirs.s)
+  Protected w.i = LpmDisplayWidth()
+  sc_text_alpha = ScRowA(sc_scene_frame, (y - 44) / 12 + 1)
+  If sc_text_alpha <= 0 : ProcedureReturn : EndIf   ; (not faded in yet: nothing to see, nothing laid out - S07Draw)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, y), what, $C8D0E0)
+  ScTextR(sz_small, w - 70, ScTextY(sz_small, y), Str(ours), $A8FFA8)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, y), theirs, $FFA8A8)
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): a night sky behind the page (its horizon breathing, the stars panning, motes
+; rising), the panel eased in and its rows one after another, and the queue alive: its 32 cells come in one by
+; one and a pulse runs along them and back (eased), the RSP taking the two programs' turns. All of it drawn
+; after the update's timed jobs - the jobs and their numbers are unchanged.
+; THE STARS (the runtime's ScStars - the same stars: the same places, twinkle and colours) as ONE batch, as the
+; 3D scene's S05Stars: each star a fill record with its own colour (as each star's LpmRdpModeFill was) in s07_star,
+; then one LpmRdpFillRects - 192 library calls a picture to 2. The pan's wrap: one `%` a picture and a correction a
+; star (a star's x is 0 .. w - 1 and sx % w lies between -w and w); (v * 9) / 8 as a shift (v is at least 12).
+Procedure S07Stars(w.i, sx.i, f.i, fade.d)
+  Protected k.i, x.i, y.i, v.i, a.d, big.i, n.i, r.i, sxm.i
+  sxm = sx % w
+  For k = 0 To 95
+    a = LpmT3dSin(f * (0.021 + (k & 7) * 0.004) + k * 1.7)
+    v = LpmT3dTrunc(sc_star_b(k) * (0.62 + 0.38 * a) * fade)
+    If v < 12 : Continue : EndIf
+    x = sc_star_x(k) + sxm
+    If x < 0 : x = x + w : EndIf
+    If x >= w : x = x - w : EndIf
+    y = sc_star_y(k)
+    big = (k & 1) * Bool(v > 150)
+    r = n * 5
+    s07_star(r) = x : s07_star(r + 1) = y : s07_star(r + 2) = x + 1 + big : s07_star(r + 3) = y + 1 + big
+    s07_star(r + 4) = LpmRgb16(v, v, ((v * 9) >> 3) + 16)
+    n = n + 1
+  Next
+  If n > 0
+    LpmRdpModeFill(s07_star(4))                     ; (fill mode first: each record's colour then goes in place)
+    LpmRdpFillRects(@s07_star(0), n)
+  EndIf
+EndProcedure
+
+; THE BACKDROP (the runtime's ScBackdrop with this scene's colours, its stars through S07Stars): the sky's
+; breathing horizon, the panning stars, 18 motes rising.
+Procedure S07Backdrop(w.i, h.i, f.i)
+  Protected hor.i = ScMix($18305A, $2A2458, 0.5 + 0.5 * LpmT3dSin(f * 0.0045)), hy.i = (h * 5) / 8
+  ScSky(w, h, hy, $070C1C, hor, $05070E)
+  S07Stars(w, LpmT3dTrunc(f * 0.09), f, 0.85)
+  ScMotes(w, h, 18, f, $B0D8FF, 0.9)
+EndProcedure
+
+Procedure S07Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), k.i, x.i, f.i = sc_scene_frame, dy.i
+  Protected e.d, sweep.d, dd.d, glow.i, r.i, g.i, b.i
+  S07Backdrop(w, h, f)
+  ; the queue drawn: 32 cells, the two overlays' turns, each coming in on its own; the pulse of the RSP's
+  ; turn running along them and back on an eased sine
+  sweep = 31.0 * (0.5 - 0.5 * LpmT3dCos(f * 0.021))
+  For k = 0 To 31
+    x = 12 + k * 9
+    e = ScIn(f, 16 + k, 14)
+    If e > 0.0
+      dd = k - sweep : If dd < 0.0 : dd = -dd : EndIf
+      glow = 0 : If dd < 3.0 : glow = LpmT3dTrunc(90.0 * ScEase(1.0 - dd / 3.0)) : EndIf
+      If k & 1 : r = 255 : g = 160 + glow : b = 60 + glow : Else : r = 80 + glow : g = 160 + glow : b = 255 : EndIf
+      If g > 255 : g = 255 : EndIf
+      If r > 255 : r = 255 : EndIf
+      LpmRdpModeFlat(r, g, b, LpmT3dTrunc(255.0 * e))
+      LpmRdpFillRect(x, ScAreaY(153) + LpmT3dTrunc(6.0 * (1.0 - e)) - glow / 30, x + 7, ScAreaY(153) + 14 + LpmT3dTrunc(6.0 * (1.0 - e)))
+    EndIf
+  Next
+  dy = ScPanel(6, ScAreaY(19), w - 6, ScAreaY(141), $18223A, 235, $FFB030, ScIn(f, 2, 26))
+  ; THE ROWS NOT YET FADED IN ARE NOT LAID OUT (2026-12-09). Every text below fades in on its own row's clock
+  ; (ScRowA: row r from frame 10 + 4 r), and a text at alpha 0 leaves no pixel (ScTextFade's mode: the texel's
+  ; alpha times the primitive's). They were all laid out from the visit's first picture all the same - the
+  ; page's 23 calls live in the first two pictures (the text cache has no room until the first page's end, then
+  ; sees each layout once) and recorded four a picture over the next five - 7-8.5 ms of a 16.7 ms field in each
+  ; of the visit's first seven pictures, when the pipeline has no picture in hand yet: 15-19 ms pictures back to
+  ; back, and the second picture of a visit was held two fields (1 late in 368, its record run of 2026-12-09 and
+  ; again on the scene's own cartridge, its second visit's picture 2). Now a row's texts start when the row
+  ; does; as the rows come in one after another (visible ones always a leading run of the calls below, so the
+  ; cache's call sites keep their numbers) each picture lays out at most one row's new texts and records the
+  ; row before's. What is on screen is unchanged.
+  ScTextFade(ScRowA(f, 0))
+  If sc_text_alpha > 0
+    ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 31 + dy), "RSP segments and batches", $FFD040)
+  EndIf
+  If s07_ova = 0 Or s07_ovb = 0
+    ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 46), "the overlays did not load", $FF8080)
+    ScTextMode()
+    ProcedureReturn
+  EndIf
+  sc_text_alpha = ScRowA(f, 1)
+  If sc_text_alpha > 0
+    ScTextR(sz_small, w - 70, ScTextY(sz_small, 44), "ours us", $A8FFA8)
+    ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 44), "libdragon", $FFA8A8)
+  EndIf
+  ; libdragon's column: sc_libdragon_ref.pmi's constants (its twin is measured outside this ROM)
+  S07Row(56, "an empty queue's round trip", s07_us_rt, ldref_n_rspq_rt)
+  S07Row(68, "32 taking turns: in one program", s07_us_seg, ldref_n_rspq_turns)
+  S07Row(80, "32 taking turns: two overlays", s07_us_turns, ldref_n_rspq_two)
+  S07Row(92, "32 commands, one overlay", s07_us_one, ldref_n_rspq_one)
+  S07Row(104, "32 actual segment jobs, one batch", s07_us_batch, "--")
+  S07Row(116, "64 actual segment jobs, one batch", s07_us_stress, "--")
+  sc_text_alpha = ScRowA(f, 8)
+  If sc_text_alpha > 0 : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 134), "results checked: " + Str(s07_ok) + " right, " + Str(s07_bad) + " wrong; " + Str(LpmRspqSwitches()) + " switches", $FFFFFF) : EndIf
+  sc_text_alpha = ScRowA(f, 10)
+  If sc_text_alpha > 0 : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 181), "blue: add 1   orange: double; batch results + loads checked", $C8D0E0) : EndIf
+  ScTextMode()
+  If s07_due : s07_due = 0 : S07Jobs() : EndIf
+  sc_step = 3
+EndProcedure
+
+Procedure S07Teardown()
+  LpmRspqSync()
+EndProcedure

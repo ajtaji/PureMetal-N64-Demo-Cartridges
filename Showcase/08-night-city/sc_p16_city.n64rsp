@@ -1,0 +1,14 @@
+; sc_p16_city.n64rsp - the city's own RSP program (scene id 16, cartridge file #SC_CF_CITY): THE NIGHT CITY -
+; lit, textured, clipped draws (the generated streets, buildings, lamps and sky dome; the camera flies between
+; and over them, so triangles cross the near plane), the draw counters for its triangles-a-frame figure, and
+; Warden's March: the linear mixer, the FM / noise synthesiser and the reverb. Built from sc_prog.pmi with these
+; options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 16
+#SC_PROG_OPTS = #SC_O_T3D | #SC_O_DUMP | #SC_O_MIX | #SC_O_SYN | #SC_O_SYNJUMP
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST   ; (the draw list: the blocks an atlas at a time, the far ground's runs)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

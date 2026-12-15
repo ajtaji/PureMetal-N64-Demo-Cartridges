@@ -1,0 +1,25 @@
+; Scene8's separate32PCM layer joins the stream/synth L/R/send sums before
+; reverb. Both layers are rendered by the normal library MixRun. Queue
+; ordering keeps these shared sums alive until MixRev consumes them.
+; Vector addition saturates exactly as the mixer's channel accumulation.
+#RSP_SEGMENT_S08Sum = 14
+Global Dim s08_sum_task.l[8]
+Global Dim s08_sum_a.v[8]
+Global Dim s08_sum_b.v[8]
+Global s08_sum_at.l, s08_sum_i.l
+Procedure S08Sum(task.l)
+  ; VSUB clears any carried vector flags from the preceding module. Its
+  ; result is discarded by the first DMA; sample additions then start clean.
+  s08_sum_a(0) = s08_sum_a(0) - s08_sum_a(0)
+  rsp_dma_in(@s08_sum_task(0), task, 32)
+  s08_sum_at = 0
+  While s08_sum_at < s08_sum_task(3) * 384
+    rsp_dma_in(@s08_sum_a(0), s08_sum_task(0) + s08_sum_at, 128)
+    rsp_dma_in(@s08_sum_b(0), $745000 + s08_sum_at, 128)
+    For s08_sum_i = 0 To 7
+      s08_sum_a(s08_sum_i) = s08_sum_a(s08_sum_i) + s08_sum_b(s08_sum_i)
+    Next
+    rsp_dma_out(@s08_sum_a(0), s08_sum_task(0) + s08_sum_at, 128)
+    s08_sum_at = s08_sum_at + 128
+  Wend
+EndProcedure

@@ -1,0 +1,287 @@
+; sc_s04_sprites.n64 - scene 4, sprites through lpm_sprite: the same picture
+; in all nine of the RDP's formats, a swarm of sprites, and a sheet's frames
+; scaled and mirrored.
+; THE JOB, every frame (libdragon's twin, sprite_twin.c, does the same through
+; rdpq_sprite_blit): 200 sprites, 32 x 32 RGBA16 (gfx/orb.png, converted by
+; each side's own tool), copy mode, a clear texel not drawn, at positions from
+; the same integer sine table.
+; MEASURED: the CPU microseconds to work out those 200 sprites' places and
+; write their commands, two ways on alternate frames: (A) the sprite library's
+; table call, LpmSpriteDraws, one call for the 200; (B) the texture loaded
+; once a picture - its load's commands are in the picture's block, which
+; begins with TMEM unknown (the RDP runs the block after lists that may have
+; loaded anything), as the twin's rdpq_sprite_upload runs every frame - then
+; the 200 copies of it at their places in ONE LpmRdpTextureRectsXY (a table
+; of 200 (x, y) pairs, 1.6 KB). Timed: the recording block begun and ended,
+; the mode, the load, the places and the commands - not the block's
+; hand-over to the queue after. The twin
+; measures its own two: rdpq_sprite_blit
+; 200 times, and rdpq_sprite_upload once + 200 rdpq_texture_rectangle.
+; HOLDING ITS PACE (2026-11-18): until then the CPU kicked the backdrop and SPUN on DPC_STATUS until
+; the RDP had drawn it (and the picture before's tail), so that the timed job
+; would start with an idle RDP - the spin was inside every picture's CPU time;
+; and each sprite's place cost four 64-bit divides (two % 360, two / 1024).
+; Now the job's commands are RECORDED into a block (two, by the picture's
+; parity) and handed to the RDP through the queue after the timing, so no RDP
+; wait can fall inside it and nothing spins; the picture ends through the
+; queue (the kick hook, as scene 3). The places are the twin's numbers from
+; the same table with no divide: the angles stepped and wrapped by a
+; subtraction, the truncating / 1024 as a shift with the sign's correction.
+; NOT SHOWN, because lpm_sprite / lpm_rdp cannot do them yet (not faked):
+; rotated sprites (the RDP draws rotation as textured triangles,
+; which lpm_rdp has not) and mipmaps.
+; MOVIE QUALITY (2026-11-06): the flat backdrop is a night sky (a gradient, 96 stars panning slowly and
+; twinkling), motes of light drift up in front; the sheet no longer steps from frame to frame - each frame
+; cross-fades into the next over its 8 (the next drawn over it by the combiner, TEXEL x the primitive's
+; alpha), so the band turns smoothly. The swarm's motion is the twin's (its positions are part of the
+; measured job); it is already moving when the scene fades in.
+#S04_RAM = #SC_SCENE_RAM | $A0000000      ; the sprites, uncached (the RDP reads RDRAM): 16 KB each
+#S04_SLOT = $4000
+#S04_SWARM = 200
+Global Dim s04_spr.i[10]                  ; the nine formats' orbs, then the sheet
+Global Dim s04_ok.i[10]                   ; each one's load result (#LPM_SPRITE_OK or why not)
+Global Dim s04_sin2.i[720]                ; sine x 1024 by the degree, twice round (the twins' table)
+Global s04_t.i, s04_us.i, s04_drawn.i, s04_us_a.i, s04_us_b.i
+Global s04_lx.i = -1, s04_ly.i
+; THE TIMED JOB'S TWO BLOCKS (cached scene RAM, after the comets' lists at +$30000 - +$4B000): picture by parity, so
+; the RDP may still read the one before while the next is recorded. s04_jdone: for each, the RDP frame count that
+; says the picture that used it has been drawn (lpm_rdp_frames_sent + 1 when it was queued).
+#S04_JOB = #SC_SCENE_RAM + $4C000
+#S04_JOB_BYTES = $2000
+Global Dim s04_jdone.i[2]
+; THE TABLES THE BATCH CALLS READ (the library reads them during the call only): the swarm for LpmSpriteDraws (spr,
+; x, y - spr written once), the swarm for LpmRdpTextureRectsXY (x, y as .l: 8 bytes a sprite, 1.6 KB - until
+; 2026-11-19 a 72-byte LpmRdpTextureRects record, written 50 at a time), the format orbs that loaded (spr, x, y,
+; made once), the stars (x0, y0, x1, y1, colour: one LpmRdpFillRects a picture)
+Global Dim s04_tab.i[600]
+Global Dim s04_xy.l[400]
+; THE SINE THE PLACES READ, as halfwords: s04_sin2's values for 0-359 degrees, stored + 1024 (0 .. 2048, so the value
+; never depends on whether a halfword is read signed) - 720 bytes the loop keeps in the cache, against 5,760
+Global Dim s04_sinw.w(360)
+; THE SWARM'S ORB THROUGH THE DATA CACHE: slot 0's KSEG0 address (the same RDRAM as s04_spr[0]). LpmSpriteDraws reads
+; a sprite's header words for every record; through the KSEG1 slot that was 1,600 uncached loads a picture. The CPU
+; only reads through this view (the RDP reads the texels from RDRAM); its header lines are dropped before the load
+; and at the scene's end.
+Global s04_orbc.i
+Global Dim s04_fmt.i[27]
+Global s04_nfmt.i
+Global Dim s04_star.i[480]
+
+; x / 1024 truncated toward zero, as the compiler's 64-bit divide (and the twin's C) gives it, with no divide: a
+; negative x gets 1023 added before the arithmetic shift ((x >> 63) is -1 for a negative x, 0 otherwise)
+Macro S04Div1024(x)
+  (((x) + (((x) >> 63) & 1023)) >> 10)
+EndMacro
+
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_sprite_stress.n64"
+
+Global s04_name.s, s04_file.s
+Procedure S04Name(i.i)            ; the format's name into s04_name, its file's into s04_file
+  s04_name = "sheet"
+  Select i
+    Case 0 : s04_name = "RGBA16" : s04_file = "rgba16"
+    Case 1 : s04_name = "RGBA32" : s04_file = "rgba32"
+    Case 2 : s04_name = "CI4" : s04_file = "ci4"
+    Case 3 : s04_name = "CI8" : s04_file = "ci8"
+    Case 4 : s04_name = "IA4" : s04_file = "ia4"
+    Case 5 : s04_name = "IA8" : s04_file = "ia8"
+    Case 6 : s04_name = "IA16" : s04_file = "ia16"
+    Case 7 : s04_name = "I4" : s04_file = "i4"
+    Case 8 : s04_name = "I8" : s04_file = "i8"
+  EndSelect
+EndProcedure
+
+Procedure S04Setup()
+  Protected d.i, s.i, i.i, k.i, path.s
+  LpmRspqKickHookSet()                          ; (the CPU's list ends the picture through the queue, as the job does)
+  For d = 0 To 179
+    s = (4 * d * (180 - d) * 1024) / (40500 - d * (180 - d))
+    s04_sin2[d] = s : s04_sin2[d + 180] = -s : s04_sin2[d + 360] = s : s04_sin2[d + 540] = -s
+  Next
+  For d = 0 To 359 : s04_sinw(d) = s04_sin2[d] + 1024 : Next
+  s04_orbc = (#S04_RAM & $1FFFFFFF) | $80000000
+  LpmCacheInvalidateData(s04_orbc, 64)           ; (no stale line of the slot's header left to be evicted over the load)
+  For i = 0 To 9
+    s04_spr[i] = #S04_RAM + i * #S04_SLOT
+    If i < 9 : S04Name(i) : path = "gfx/orb_" + s04_file + ".spr" : Else : path = "gfx/sheet.spr" : EndIf
+    s04_ok[i] = LpmSpriteLoad(path, s04_spr[i], #S04_SLOT)
+  Next
+  LpmCacheInvalidateData(s04_orbc, 64)           ; (and none from before it: the header is read from RDRAM)
+  s04_t = 0 : s04_lx = -1
+  s04_jdone[0] = 0 : s04_jdone[1] = 0
+  ; the tables' fields that never change: written once here, a picture writes only the places
+  For i = 0 To #S04_SWARM - 1 : s04_tab[i * 3] = s04_orbc : Next
+  s04_nfmt = 0                                    ; the format orbs that loaded, in order, at their places
+  For i = 0 To 8
+    If s04_ok[i] = #LPM_SPRITE_OK
+      k = s04_nfmt * 3 : s04_fmt[k] = s04_spr[i] : s04_fmt[k + 1] = 22 + i * 31 : s04_fmt[k + 2] = 22
+      s04_nfmt = s04_nfmt + 1
+    EndIf
+  Next
+  ScStarsInit(777)
+  S04StressSetup()
+EndProcedure
+
+; THE STARS: ScStars(w, sx, f, 1.0)'s stars, the same places, sizes and colours, but into one table drawn by ONE
+; LpmRdpFillRects (each record its own colour, as each star's LpmRdpModeFill was) instead of two library calls a
+; star; the pan's modulo once a picture, not once a star (sx % w, then a subtraction: the same x for any sx).
+Procedure S04Stars(w.i, sx.i, f.i)
+  Protected k.i, x.i, y.i, v.i, a.d, big.i, n.i, r.i
+  sx = sx % w : If sx < 0 : sx = sx + w : EndIf
+  For k = 0 To 95
+    a = LpmT3dSin(f * (0.021 + (k & 7) * 0.004) + k * 1.7)
+    v = LpmT3dTrunc(sc_star_b(k) * (0.62 + 0.38 * a))        ; (ScStars' "* fade" with fade 1.0: the same number)
+    If v < 12 : Continue : EndIf
+    x = sc_star_x(k) + sx
+    While x >= w : x = x - w : Wend
+    y = sc_star_y(k)
+    big = (k & 1) * Bool(v > 150)
+    r = n * 5
+    s04_star[r] = x : s04_star[r + 1] = y : s04_star[r + 2] = x + 1 + big : s04_star[r + 3] = y + 1 + big
+    s04_star[r + 4] = LpmRgb16(v, v, ((v * 9) >> 3) + 16)     ; (v >= 12: the shift is ScStars' / 8)
+    n = n + 1
+  Next
+  If n : LpmRdpFillRects(@s04_star[0], n) : EndIf
+EndProcedure
+
+Procedure S04Update()
+  s04_t = s04_t + 1
+  If sc_fixed = 0 : sc_metric = s04_us_a : sc_metric2 = s04_us_b : EndIf
+EndProcedure
+
+Procedure S04Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), i.i, t0.i, f.i, pix.i, orb.i, a.i, dx.i, dy.i
+  Protected g.i = sc_scene_frame, par.i, rec.i, blk.i, k.i
+  ; the places' numbers as .l: they fit 32 bits (an angle 0-359, a sine x 120 within +-122,880, a place within
+  ; the picture), so the compiler may use its 32-bit forms
+  Protected x.l, y.l, p.l, ax.l, ay.l
+  ; THE SKY behind the swarm (into the CPU's list; it reaches the RDP through the queue ahead of the job's block)
+  If sc_scene_frame >= 600
+    ; (the comet part's: only above, between and below its two opaque panels, THE RDP'S TIME IN THE COMET PART)
+    ScHudSee()
+    If S04Open(0, ScAreaY(17)) : ScSky(w, h, 150, $081230, $2A3C72, $06081C) : EndIf
+    If S04Open(ScAreaY(45), ScAreaY(169)) : ScSky(w, h, 150, $081230, $2A3C72, $06081C) : EndIf
+    If S04Open(ScAreaY(194) + 3, h) : ScSky(w, h, 150, $081230, $2A3C72, $06081C) : EndIf
+    S04Open(0, h)
+    S04Stars(w, LpmT3dTrunc(g * 0.1), g)
+    S04StressDraw()
+    ScHudKeep()                                   ; (nothing above was drawn outside ScHudSee's rows: THE HUD KEPT)
+    ProcedureReturn
+  EndIf
+  ScSky(w, h, 150, $081230, $2A3C72, $06081C)
+  S04Stars(w, LpmT3dTrunc(g * 0.1), g)
+  ; THE SWARM: 200 sprites, 1:1, copy mode - the measured job, RECORDED into this picture's block (by parity) and
+  ; handed to the RDP through the queue after its timing: nothing in the timing waits on the RDP, and the CPU never
+  ; spins on it (until 2026-11-18 it kicked the sky and spun on DPC_STATUS until the RDP was idle, every picture).
+  orb = s04_orbc                                 ; (the swarm's orb through the data cache: s04_orbc above)
+  s04_drawn = 0
+  par = s04_t & 1
+  blk = #S04_JOB + par * #S04_JOB_BYTES
+  ; the block's picture of two pictures ago drawn before it is written again (with three buffers it always is -
+  ; the CPU cannot be two pictures ahead of the RDP - so this does not wait; it is the guard, outside the timing)
+  While LpmRdpFramesDone() < s04_jdone[par] : Wend
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  ; TIMED FROM HERE: the block begun, the mode, the 200 places, the commands written, the block ended and handed to
+  ; the queue - "these 200 sprites on their way to the RDP", the buffer's bookkeeping included (rdpq's is inside its
+  ; own calls, which write straight into its queue: so our hand-over, LpmRspqRdpRun, is timed too, since 2026-12-13).
+  t0 = LpmCpuCount()
+  rec = LpmRdpBlockBegin(blk, #S04_JOB_BYTES)
+  If s04_ok[0] = #LPM_SPRITE_OK And LpmRdpModeCopy(1)
+    ; THE PLACES, the twin's numbers: x = 144 + sin(2t + 7i) x 120 / 1024, y = 110 + sin(3t + 11i + 90) x 60 / 1024,
+    ; the sine from the same table (its halfword copy, + 1024). Each angle is reduced once a picture and then stepped
+    ; by 7 / 11 with one subtraction when it passes 360; the / 1024 is S04Div1024 - no divide.
+    ax = (s04_t * 2) % 360 : ay = (s04_t * 3 + 90) % 360
+    k = 0
+    If par = 0                                    ; (A) the sprite library: the table of 200, ONE LpmSpriteDraws
+      For i = 0 To #S04_SWARM - 1
+        p = (s04_sinw(ax) - 1024) * 120 : s04_tab[k + 1] = 144 + S04Div1024(p)
+        p = (s04_sinw(ay) - 1024) * 60 : s04_tab[k + 2] = 110 + S04Div1024(p)
+        ax = ax + 7 : If ax >= 360 : ax = ax - 360 : EndIf
+        ay = ay + 11 : If ay >= 360 : ay = ay - 360 : EndIf
+        k = k + 3
+      Next
+      s04_drawn = LpmSpriteDraws(@s04_tab[0], #S04_SWARM)
+    ElseIf LpmRdpLoadTexture(orb + (PeekL(orb + 16) & $FFFFFFFF), 32, 32, #LPM_TEX_RGBA16)   ; (B) loaded (in the block)
+      For i = 0 To #S04_SWARM - 1                 ;     then the 200 places, two .l each,
+        p = (s04_sinw(ax) - 1024) * 120 : s04_xy[k] = 144 + S04Div1024(p)
+        p = (s04_sinw(ay) - 1024) * 60 : s04_xy[k + 1] = 110 + S04Div1024(p)
+        ax = ax + 7 : If ax >= 360 : ax = ax - 360 : EndIf
+        ay = ay + 11 : If ay >= 360 : ay = ay - 360 : EndIf
+        k = k + 2
+      Next
+      LpmRdpTextureRectsXY(@s04_xy[0], #S04_SWARM, 32, 32)   ; and ONE call draws the 200 copies
+      s04_drawn = #S04_SWARM
+    EndIf
+  EndIf
+  k = 0
+  If rec : k = LpmRdpBlockEnd() : EndIf
+  If k : LpmRspqRdpRun(sc_rq, k) : EndIf          ; the job to the RDP, after the sky, through the queue
+  s04_us = (((LpmCpuCount() - t0) & $FFFFFFFF) * 64) / 3000          ; (Count wraps every 91.6 s)
+  ScLoud()
+  If k : s04_jdone[par] = lpm_rdp_frames_sent + 1 : EndIf   ; (this picture's SYNC_FULL: the next DetachShow's)
+  If par = 0 : s04_us_a = s04_us : Else : s04_us_b = s04_us : EndIf
+  ; the motion step: the first sprite's move since the last frame (the swarm's largest is the same size) - sprite
+  ; 0's place, the job's numbers, worked out here after the timing
+  If s04_drawn > 0
+    p = (s04_sinw((s04_t * 2) % 360) - 1024) * 120 : x = 144 + S04Div1024(p)
+    p = (s04_sinw((s04_t * 3 + 90) % 360) - 1024) * 60 : y = 110 + S04Div1024(p)
+    If s04_lx >= 0
+      dx = x - s04_lx : dy = y - s04_ly : If dx < 0 : dx = -dx : EndIf : If dy < 0 : dy = -dy : EndIf
+      If dx > dy : sc_step = dx + dy / 2 : Else : sc_step = dy + dx / 2 : EndIf
+    EndIf
+    s04_lx = x : s04_ly = y
+  EndIf
+  ; EVERY FORMAT: the same orb, nine ways, blended by its alpha (the orbs that loaded: one table, one call)
+  LpmRdpModeTexture(1)
+  If s04_nfmt : LpmSpriteDraws(@s04_fmt[0], s04_nfmt) : EndIf
+  ; THE SHEET: its frames in turn, scaled 2x (left) and mirrored (right) -
+  ; a frame is 32 rows of the sheet, loaded as its own texture
+  ; (cross-faded: frame f drawn whole, then frame f + 1 over it at (frame's position in its 8) / 8 - the
+  ; combiner's colour the texel, its alpha the texel's times the primitive's)
+  If s04_ok[9] = #LPM_SPRITE_OK
+    LpmRdpModeOneCycle(1)
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+    For i = 0 To 1
+      f = ((s04_t / 8) + i) & 3
+      a = 255 : If i = 1 : a = LpmT3dTrunc(255.0 * ScEase((s04_t & 7) / 8.0)) : EndIf   ; (eased into the next)
+      If a > 0
+        LpmRdpPrimColour(255, 255, 255, a)
+        pix = s04_spr[9] + (PeekL(s04_spr[9] + 16) & $FFFFFFFF) + f * 32 * 32 * 2
+        If LpmRdpLoadTexture(pix, 32, 32, #LPM_TEX_RGBA16)
+          LpmRdpTextureRect(4, 120, 68, 184, 0, 0, 512, 512)              ; half a texel a pixel: 2x
+          LpmRdpTextureRect(252, 120, 316, 184, 31, 0, -512, 512)         ; from the right edge, stepping left: mirrored
+        EndIf
+      EndIf
+    Next
+  EndIf
+  ScMotes(w, h, 30, g, $C8E0FF, 1.0)
+  LpmRdpModeFlat(0, 0, 0, 170)                  ; a band under the numbers
+  LpmRdpFillRect(0, ScAreaY(168), w, ScAreaY(194))
+  ; panels under the labels, so the swarm (the measured job, its path the
+  ; twin's) passes beneath them instead of through the words
+  LpmRdpFillRect(0, ScAreaY(57), w, ScAreaY(85))                  ; the format names
+  LpmRdpFillRect(12, ScAreaY(110), 32, ScAreaY(124))               ; "2x"
+  LpmRdpFillRect(w - 62, ScAreaY(110), w - 12, ScAreaY(124))       ; "mirrored"
+  ScTextMode()
+  For i = 0 To 8
+    S04Name(i) : ScTextC(sz_small, 38 + i * 31, ScTextY(sz_small, 64 + (i & 1) * 10), s04_name, $C8D0E0)
+  Next
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 116), "2x", $FFD040)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 116), "mirrored", $FFD040)
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 178), "LpmSpriteDraws x200: " + Str(s04_us_a) + " us (rdpq blit: " + ldref_n_sprite_blit + ")", $A8FFA8)
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 190), "load + RectsXY x200: " + Str(s04_us_b) + " us (rdpq: " + ldref_n_sprite_rect + ")", $A8FFA8)   ; (libdragon's: sc_libdragon_ref.pmi)
+  ScVeil(ScDipAlpha(sc_scene_frame, 600, 18))     ; (the cut to the comets at 600: under black)
+EndProcedure
+
+Procedure S04Teardown()
+  If s04_fence : LpmRspqWait(s04_fence) : EndIf
+  LpmRspqSync()                                 ; (every block and list queued has reached the RDP)
+  While LpmRdpFramesDone() < lpm_rdp_frames_sent : Wend
+  lpm_rdp_kickhook = 0                          ; (the CPU's own kick again, as every other scene)
+  ; the scene's cached areas - the comets' records, the job's two blocks - written back and dropped from the data
+  ; cache, now that the RSP and the RDP are done with them: nothing of the scene left in the cache for the memory's
+  ; next owner
+  LpmCacheWritebackInvalidateData(#S04_RECORDS, 8 + #S04_COUNT * 8)
+  LpmCacheWritebackInvalidateData(#S04_JOB, 2 * #S04_JOB_BYTES)
+  LpmCacheWritebackInvalidateData(s04_orbc, 64)  ; (the orb's header lines, read through the cached view)
+EndProcedure

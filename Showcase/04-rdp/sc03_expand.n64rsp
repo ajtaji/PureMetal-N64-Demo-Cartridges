@@ -1,0 +1,108 @@
+; Compact flat triangles:16-byte records [u16 x1,y1,x2,y2,x3,y3,u32 RGBA].
+; Coordinates0..320,0..240, either winding. One record becomes48 bytes:
+; pipe sync, primitive colour,32-byte edge command. Degenerate triangles
+; become six pipe syncs (fixed-size slots, no drawing). This is a flat
+; triangle path, not a claim to compress176-byte textured/shaded commands.
+; Physical8-aligned, disjoint src/dst spans; count1..2048. Caller owns
+; records through the RSP fence and output through DP completion. All
+; records validated before any output. Bounded128/384-byte DMA windows.
+; Scalar divides are exact signed truncating16.16 slopes. No approximate
+; reciprocals: neighbouring triangles must agree at shared edges.
+#RSP_SEGMENT_S03Expand = 14
+Global Dim s03_in.l[32]
+Global Dim s03_out.l[96]
+Global s03_at.l, s03_n.l, s03_i.l, s03_j.l, s03_k.l, s03_t.l
+Global s03_x1.l, s03_y1.l, s03_x2.l, s03_y2.l, s03_x3.l, s03_y3.l
+Global s03_hx.l, s03_hy.l, s03_mx.l, s03_my.l, s03_nz.l, s03_lft.l
+Global s03_dxh.l, s03_dxm.l, s03_dxl.l
+; Exact s15.16 slopes for the already validated screen-coordinate domain:
+; abs(dx)<=320 and 1<=dy<=240. The generic RSP divide takes32 restoring
+; steps. Common grid heights use exact shift/add identities instead.
+; For dy15:65536=15*4369+1, so q=a*4369+floor(a/15).
+; floor(a/15)=(a*2185)>>15 over0..320: rounding error is less than1/15.
+; For dy14:32768=7*4681+1, so q=a*4681+floor(a/7).
+; floor(a/7)=(a*586)>>12 over0..320: rounding error is less than1/7.
+; The products below are sums of powers of two, not software multiplies.
+; Restore the sign after dividing the magnitude to truncate toward zero.
+; Power-of-two denominators divide the16 fractional zero bits exactly,
+; including negative dx. All other heights retain the generic exact divide.
+#RSP_SEGMENT_S03Slope = 14
+Procedure.l S03Slope(dx.l, dy.l)
+  Protected a.l, q.l
+  Select dy
+    Case 15
+      a = dx : If a < 0 : a = -a : EndIf
+      q = (a << 12) + (a << 8) + (a << 4) + a + (((a << 11) + (a << 7) + (a << 3) + a) >> 15)
+    Case 14
+      a = dx : If a < 0 : a = -a : EndIf
+      q = (a << 12) + (a << 9) + (a << 6) + (a << 3) + a + (((a << 9) + (a << 6) + (a << 3) + (a << 1)) >> 12)
+    Case 1 : ProcedureReturn dx << 16
+    Case 16 : ProcedureReturn dx << 12
+    Default : ProcedureReturn (dx << 16) / dy
+  EndSelect
+  If dx < 0 : q = -q : EndIf
+  ProcedureReturn q
+EndProcedure
+
+Procedure S03Expand(src.l, dst.l, count.l)
+  If (src & 7) Or (dst & 7) : ProcedureReturn : EndIf
+  If src < 0 Or dst < 0 Or count < 1 Or count > 2048 : ProcedureReturn : EndIf
+  If src > $800000 - count * 16 Or dst > $800000 - count * 48 : ProcedureReturn : EndIf
+  If src < dst + count * 48 And dst < src + count * 16 : ProcedureReturn : EndIf
+  s03_at = 0
+  While s03_at < count
+    s03_n = count - s03_at : If s03_n > 8 : s03_n = 8 : EndIf
+    rsp_dma_in(@s03_in(0), src + s03_at * 16, s03_n * 16)
+    For s03_i = 0 To s03_n - 1
+      For s03_j = 0 To 2
+        s03_t = s03_in(s03_i * 4 + s03_j)
+        If ((s03_t >> 16) & 65535) > 320 Or (s03_t & 65535) > 240 : ProcedureReturn : EndIf
+      Next
+    Next
+    s03_at = s03_at + s03_n
+  Wend
+  s03_at = 0
+  While s03_at < count
+    s03_n = count - s03_at : If s03_n > 8 : s03_n = 8 : EndIf
+    rsp_dma_in(@s03_in(0), src + s03_at * 16, s03_n * 16)
+    For s03_i = 0 To s03_n - 1
+      s03_j = s03_i * 4 : s03_k = s03_i * 12
+      s03_x1 = s03_in(s03_j) >> 16 : s03_y1 = s03_in(s03_j) & 65535
+      s03_x2 = s03_in(s03_j + 1) >> 16 : s03_y2 = s03_in(s03_j + 1) & 65535
+      s03_x3 = s03_in(s03_j + 2) >> 16 : s03_y3 = s03_in(s03_j + 2) & 65535
+      If s03_y2 < s03_y1
+        s03_t = s03_x1 : s03_x1 = s03_x2 : s03_x2 = s03_t
+        s03_t = s03_y1 : s03_y1 = s03_y2 : s03_y2 = s03_t
+      EndIf
+      If s03_y3 < s03_y2
+        s03_t = s03_x2 : s03_x2 = s03_x3 : s03_x3 = s03_t
+        s03_t = s03_y2 : s03_y2 = s03_y3 : s03_y3 = s03_t
+      EndIf
+      If s03_y2 < s03_y1
+        s03_t = s03_x1 : s03_x1 = s03_x2 : s03_x2 = s03_t
+        s03_t = s03_y1 : s03_y1 = s03_y2 : s03_y2 = s03_t
+      EndIf
+      s03_hx = s03_x3 - s03_x1 : s03_hy = s03_y3 - s03_y1
+      s03_mx = s03_x2 - s03_x1 : s03_my = s03_y2 - s03_y1
+      s03_nz = s03_hx * s03_my - s03_hy * s03_mx
+      For s03_t = 0 To 5
+        s03_out(s03_k + s03_t * 2) = $27000000 : s03_out(s03_k + s03_t * 2 + 1) = 0
+      Next
+      If s03_nz <> 0
+        s03_lft = 0 : If s03_nz < 0 : s03_lft = 1 : EndIf
+        s03_dxh = S03Slope(s03_hx, s03_hy)
+        s03_dxm = 0 : s03_dxl = 0
+        If s03_my > 0 : s03_dxm = S03Slope(s03_mx, s03_my) : EndIf
+        If s03_y3 > s03_y2 : s03_dxl = S03Slope(s03_x3 - s03_x2, s03_y3 - s03_y2) : EndIf
+        s03_out(s03_k + 2) = $3A000000 : s03_out(s03_k + 3) = s03_in(s03_j + 3)
+        s03_out(s03_k + 4) = $08000000 | (s03_lft << 23) | (s03_y3 << 2)
+        s03_out(s03_k + 5) = (s03_y2 << 18) | (s03_y1 << 2)
+        s03_out(s03_k + 6) = s03_x2 << 16 : s03_out(s03_k + 7) = s03_dxl
+        s03_out(s03_k + 8) = s03_x1 << 16 : s03_out(s03_k + 9) = s03_dxh
+        s03_out(s03_k + 10) = s03_x1 << 16 : s03_out(s03_k + 11) = s03_dxm
+      EndIf
+    Next
+    rsp_dma_out(@s03_out(0), dst + s03_at * 48, s03_n * 48)
+    s03_at = s03_at + s03_n
+  Wend
+EndProcedure

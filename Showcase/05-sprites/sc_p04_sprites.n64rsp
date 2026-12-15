@@ -1,0 +1,9 @@
+; sc_p04_sprites.n64rsp - plan scene 4's own RSP program (scene id 3, cartridge file 6): sprites: the kernel and compact-record expander.
+; Built from sc_prog.pmi with these options; see sc_progs.pmi.
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_progs.pmi"
+#SC_PROG_ID = #SC_PID + 3
+#SC_PROG_OPTS = #SC_O_SPRITES | #SC_O_MIX | #SC_O_SYN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mixer_opts.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_synth_opts.pmi"
+#LPM_MIX_OPTIONS = #LPM_MIX_OPT_PCM16 | #LPM_MIX_OPT_FM_ONLY
+XIncludeFile "Mips/Examples/Demos/Showcase/sc_prog.pmi"

@@ -1,0 +1,128 @@
+; Scene 6 shares the scarecrow player and generated assets. Its scratch
+; uses the large-display arena ($400000..$680000: the animated meshes' second
+; copies from $640000), unused at 320x240; fonts start at $680000. No duplicate renderer or separate animation timeline.
+#SCAR_EMBEDDED = 1
+#SCAR_CART_OFFSET = 19
+; 30 FPS (2026-11-16, the rigged scarecrow): VI fields a picture (SceneFields). At 60 the scene never held a picture to
+; its field: run 40's cartridge (the old figure) 629 of 3,369 pictures late in the show, and the rig alone at 60 read
+; CPU 117% / RDP 91% of a field on average.
+; The records are the scene's own
+; 60 a second; a picture plays every second one (sc_scene_frame steps by 2).
+#S06_FIELDS = 2
+; HELD TO ITS PACE (2026-11-18): the scene stays at 30 fps; its RDP - the scene's limit - is given room in the player's
+; Showcase build (#SCAR_EMBEDDED): the sky's flat bands drawn as fill rectangles and the sky and the stars sent as
+; three batch calls (ScarSky), the draws front to back with Z on (ScarDrawOrder: the backdrop's trees, buildings,
+; windows, then its ground; the figure and the birds before the lawn), the second mesh copies read from cached memory.
+; And nothing is drawn where it cannot be seen (2026-12-12): under an opaque wash, under the HUD's two bands (S06Draw
+; gives the player ScHudSee's rows), and of the sky below the horizon only what the ground may leave bare.
+XIncludeFile "Mips/Examples/Diagnostics/LpmT3dScarecrow/scarecrow_player.pmi"
+Global s06_ok.i
+Global s06_next.i, s06_buffer.i
+; A MEASURING BUILD ONLY (#S06_PLOG = 1; 0 in the show): a picture at a time, its record and the show's 2 kHz samples
+; since the picture before (all, RSP running, RDP busy) and the mixer's underruns so far, at #S06_PLOG_AT (the scene's
+; free 16 KB after the texture descriptors), 8 bytes a picture, 2,048 pictures - to say which shot a peak is in
+#S06_PLOG = 0
+CompilerIf #S06_PLOG
+#S06_PLOG_AT = $A04AC000
+Global s06_pn.i, s06_ps.i, s06_pr.i, s06_pd.i
+CompilerEndIf
+
+; THE FRAMES OVERLAPPED (2026-11-16): the player keeps two frames' RSP inputs (THE PIPELINE TWO FRAMES DEEP,
+; scarecrow_player.pmi), so a picture ends without waiting for the RSP: the CPU's list (the HUD, the frame's
+; end) goes to the RDP through the queue, after the scene's draws, in the queue's order (LpmRspqKickHookSet:
+; lpm_rdp's kick hands it to the RSP instead of spinning for it to reach the end of the 3D). Until then each
+; picture queued its frame, built the next, then waited for the RSP to finish this one before the HUD - the
+; CPU's queueing and the RSP / RDP's drawing one after the other inside every picture.
+; THE RDP'S BUFFERS ARE THE SCENE'S OWN (2026-12-09; lpm_t3d.n64's LpmT3dRdpBuffers, "the size is the scene's"): two
+; of 128 KB, libdragon's 64 KB twice over, in this program's own memory (the CPU never touches them after the call).
+; WHY (measured: this scene's own cartridge with #S06_PLOG = 1, 1,689 pictures, the 2 kHz samples a picture): the
+; show's late pictures are the RSP's. A picture is 66.7 samples at its pace; the 52 that took 72 - 90 were in three
+; stretches - the opening's campus layer as it comes down to the field (frames 752 - 784: RSP 70 - 89%, RDP 81 - 91%
+; of the picture), and the two close-ups of his face (frames 1533 - 1692 and 2436 - 2592: the head at full detail,
+; RSP 93 - 100% of the picture while the RDP was busy only 57 - 82%). The RSP and the RDP took turns: with the
+; library's 2 x 16 KB the RSP fills a buffer, waits at the switch (lpm_t3d.n64rsp segment 5's t3d_tbw) until the
+; RDP has drawn the other, and the RDP then starves while the RSP lights and clips the next 16 KB of the skinned
+; head - the picture's time near the SUM of the two instead of the larger. With 128 KB a buffer the RSP runs on
+; through most of a picture while the RDP draws behind it. The RDP's and the RSP's own work is the same.
+; AND THE PLAYER'S HAND-OVERS COPIED (2026-12-09, lpm_t3d.n64's LpmT3dRdpFlushHookSet): the buffers alone took the show's
+; late pictures from 16 to 12. The rest is the hand-overs: the player sends the CPU's commands between its draws (the
+; sky, then a material at every texture change, then the overlays) with LpmRspqRdpFlush, each a list of its own that
+; the next draw waits for the RDP to have TAKEN - everything before it drawn (lpm_t3d.n64rsp's t3d_oww) - so the RSP
+; spun at every material while the RDP had nothing queued behind it. With the hook every such hand-over of the scene
+; is copied into the 3D pipeline's own list (the city's LpmT3dRdpFlush): the RDP is given the same words in the same
+; order, and the RSP no longer waits for it between draws. Set after the kick hook, cleared first in S06Teardown.
+Global Dim s06_rdpq.q[131072 / 4 + 2]
+
+Procedure S06Setup()
+  If LpmT3dRdpBuffers(@s06_rdpq[0], 2 * 131072 + 16) = 0 : s06_ok = 0 : ProcedureReturn : EndIf   ; (before any frame block)
+CompilerIf #S06_PLOG
+  ; (the scene's own cartridge plays it again at its end: only its first visit is logged - the report's shown count
+  ; of the scene survives the reload, the log's index does not)
+  s06_pn = 0 : If PeekL(ScRs(sc_scene) + #SC_RS_SHOWN) : s06_pn = 2048 : EndIf
+  s06_ps = sc_samples_all : s06_pr = sc_rsp_all : s06_pd = sc_rdp_all
+CompilerEndIf
+  s06_ok = ScarLoad(sc_rq)
+  scar_step = #S06_FIELDS              ; (the picture held for a dissolve: the last one played before the cut)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)             ; the player's hand-overs copied into the 3D pipeline's list (above)
+  s06_buffer = 0 : s06_next = -1
+EndProcedure
+
+Procedure S06Update()
+EndProcedure
+
+; A frame of the scene: its record built from the waypoints and events (ScarBuild) unless it was built as the
+; frame before's next; played; then the next frame's record built and its animated points made while the RSP
+; draws this one (ScarPrepare: the frames end serially here).
+Procedure S06Draw()
+  Protected k.i = sc_scene_frame, n.i
+  If s06_ok
+    If k >= scar_nframes : k = scar_nframes - 1 : EndIf
+    If k <> s06_next
+      If ScarBuild(k, #SCAR_REC + s06_buffer * #SCAR_RECMAX) = 0 : s06_ok = 0 : EndIf
+    EndIf
+    If s06_ok
+      n = k + #S06_FIELDS                       ; (the next picture's record: a picture a #S06_FIELDS fields)
+      If n >= scar_nframes : n = scar_nframes - 1 : EndIf
+      ScHudSee() : scar_row0 = sc_see_y0 : scar_row1 = sc_see_y1      ; (nothing drawn under the HUD's opaque bands)
+      ScarPlay(#SCAR_REC + s06_buffer * #SCAR_RECMAX, sc_fb)
+      s06_next = -1
+      If n <> k
+        If ScarBuild(n, #SCAR_REC + (1 - s06_buffer) * #SCAR_RECMAX)
+          ScarPrepare(#SCAR_REC + (1 - s06_buffer) * #SCAR_RECMAX)
+          s06_next = n
+        EndIf
+      EndIf
+      ScarFinishDone()                 ; the figures of the frames the RSP has finished (no wait)
+      s06_buffer = 1 - s06_buffer
+      ; (a picture under an opaque wash draws no triangle - ScarPlay: the count shown stays the last drawn picture's)
+      If PeekL(#SCAR_OUT + $2C) : sc_metric = PeekL(#SCAR_OUT + $2C) : EndIf
+      sc_metric2 = PeekL(#SCAR_OUT + $38)
+      If PeekL(#SCAR_OUT + $34) : s06_ok = 0 : EndIf
+    EndIf
+  EndIf
+  If s06_ok = 0
+    LpmRdpModeFill(LpmRgb16(40, 0, 0))
+    LpmRdpFillRect(0, 0, 320, 240)
+    sc_metric = 0
+  EndIf
+  ScHealth(s06_ok)
+CompilerIf #S06_PLOG
+  If s06_pn < 2048
+    PokeL(#S06_PLOG_AT + s06_pn * 8, (sc_scene_frame << 16) | ((sc_samples_all - s06_ps) & $FFFF))
+    PokeL(#S06_PLOG_AT + s06_pn * 8 + 4, (((sc_rsp_all - s06_pr) & $3FFF) << 18) | ((LpmMixerUnderrunsAll() & 15) << 14) | ((sc_rdp_all - s06_pd) & $3FFF))
+  EndIf
+  s06_pn = s06_pn + 1 : s06_ps = sc_samples_all : s06_pr = sc_rsp_all : s06_pd = sc_rdp_all
+CompilerEndIf
+EndProcedure
+
+Procedure S06Teardown()
+  LpmRspqSync()
+  LpmT3dRdpFlushHookSet(0)             ; (every LpmRspqRdpFlush a block of its own again, as every other scene)
+  ScarFinish()                         ; (both frames done: their fences cleared)
+  lpm_rdp_kickhook = 0                 ; (the CPU's own kick again, as every other scene)
+  LpmT3dTexture(0)
+  LpmT3dWorkDefault()
+  LpmT3dRdpBuffersDefault()            ; (lpm_t3d's own RDP buffers again: every picture is drawn)
+  ScarRelease()                        ; (nothing of the scene's left dirty in the data cache)
+EndProcedure

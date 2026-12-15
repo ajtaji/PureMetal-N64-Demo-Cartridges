@@ -1,0 +1,284 @@
+; sc_s15_credits.n64 - scene 15, the credits: THE SCOREBOARD against libdragon, then the credits and the
+; fonts' licences.
+; THE SCOREBOARD IS LIVE: every "ours" number is the one THIS RUN measured - the average a scene wrote into
+; the show's report (the scene's record, ScRs(id) + #SC_RS_METRIC: from its 60th frame on, as the twins average theirs) or,
+; for the saves, scene 11's own timings. A scene not yet played since power-on shows "-", never a number
+; from elsewhere. libdragon's figures are CONSTANTS (sc_libdragon_ref.pmi, ruling 2026-11-10), measured
+; outside this ROM by its twins (built at its best, its fastest path
+; for each job) - the same constants each scene's caption shows, each with its source.
+; The verdict is worked out here from the two numbers (every job
+; on the board is a time: lower is better). The dimensions the show does not measure yet are listed as such,
+; not scored.
+; MORE ROWS THAN FIT turn in pages of #S15_PAGE, every 240 VI fields (the count below the board is all of them).
+; THE SCENE'S NUMBER: how many jobs on the board ours wins this run (the second: how many were measured).
+; HONEST BY CONSTRUCTION (2026-11-09):
+;   - LIVE: each page's cards are composed again from the report in the last 40 fields before the page
+;     turns to them (one card every 10 fields, while the page before is on screen), so what a card says is
+;     what the report held a moment before it appeared - not what it held when the scene began;
+;   - EQUAL JOBS: the 7-light torus and the skinned walker are now the twins' own jobs (scene 5: no specular,
+;     one light on the walkers); before, ours did more and the rows compared the two as if they were one;
+;   - MEASURED: the robustness row counts, from the codes the calls gave back, the failures NOT answered with
+;     their code (it was "stopped the program": a constant 0 in a program still running to show it);
+;   - SAID ON SCREEN: what the twins are (libdragon and tiny3d at -O3
+;     -flto), under the header; a row with a caveat carries a star, and its page says the caveat beneath.
+#S15_ROWS = 25
+#S15_PAGE = 3                            ; cards a page (the fourth place: the page's caveats); every 240 VI fields
+Global s15_won.i, s15_measured.i
+
+; Row k: its job into s15_job, libdragon's figure into s15_ld (0: the row is not a twin's) and that figure's
+; source flags into s15_src (sc_libdragon_ref.pmi), ours
+; into s15_ours (-1: not measured this run), its caveat into s15_note ("" none: the row stars itself when it
+; has one). s15_ld_src: every row's flags OR'd.
+Global s15_job.s, s15_ld.i, s15_src.i, s15_ours.i, s15_note.s, s15_ld_src.i
+Procedure.i S15Avg(id.i)
+  If sc_ram_ok = 0 : ProcedureReturn -1 : EndIf
+  If PeekL(ScRs(id) + #SC_RS_FRAMES) < 61 : ProcedureReturn -1 : EndIf        ; not played past its 60th frame
+  ProcedureReturn PeekL(ScRs(id) + #SC_RS_METRIC)
+EndProcedure
+Procedure.i S15Avg2(id.i)                                                          ; its second number
+  If S15Avg(id) < 0 : ProcedureReturn -1 : EndIf
+  ProcedureReturn PeekL(ScRs(id) + #SC_RS_METRIC2)
+EndProcedure
+; A number from the report, or -1 when its count or "measured" word is 0 - the scene not played since power-on
+Procedure.i S15Rep(off.i, cnt.i)
+  If sc_ram_ok = 0 : ProcedureReturn -1 : EndIf
+  If PeekL(#SC_REPORT + cnt) = 0 : ProcedureReturn -1 : EndIf
+  ProcedureReturn PeekL(#SC_REPORT + off)
+EndProcedure
+Procedure S15Row(k.i)
+  s15_note = "" : s15_src = 0
+  ; libdragon's / tiny3d's figure in each row: sc_libdragon_ref.pmi's constant, its source flags in s15_src
+  Select k
+    Case 0 : s15_job = "title text, CPU us a frame" : s15_ld = #LDREF_TEXT_US : s15_src = #LDREF_TEXT_US_SRC : s15_ours = S15Avg(0)
+    Case 1 : s15_job = "display mode switch, us" : s15_ld = #LDREF_DISPLAY_SWITCH_US : s15_src = #LDREF_DISPLAY_SWITCH_US_SRC : s15_ours = S15Avg(1)
+    Case 2 : s15_job = "RDP scene, CPU us a frame" : s15_ld = #LDREF_RDP_US : s15_src = #LDREF_RDP_US_SRC : s15_ours = S15Avg(2)
+    Case 3 : s15_job = "200 sprites, CPU us" : s15_ld = #LDREF_SPRITE_BLIT_US : s15_src = #LDREF_SPRITE_BLIT_US_SRC : s15_ours = S15Avg(3)
+    Case 4 : s15_job = "4 pads read, CPU us a frame" : s15_ld = #LDREF_PAD_POLL_US : s15_src = #LDREF_PAD_POLL_US_SRC : s15_ours = S15Avg(9)
+      s15_note = "pads: the SI transfer itself is untimed on both sides"
+    Case 5 : s15_job = "EEPROM probe, us" : s15_ld = #LDREF_EEP_PROBE_US : s15_src = #LDREF_EEP_PROBE_US_SRC : s15_ours = S15Rep(#SC_RB_EEP_PROBE, #SC_RB_EEP)
+    Case 6 : s15_job = "EEPROM write returns, us" : s15_ld = #LDREF_EEP_WRITE_US : s15_src = #LDREF_EEP_WRITE_US_SRC : s15_ours = S15Rep(#SC_RB_EEP_WRITE, #SC_RB_EEP)
+    Case 7 : s15_job = "EEPROM read after a write, us" : s15_ld = #LDREF_EEP_AFTER_US : s15_src = #LDREF_EEP_AFTER_US_SRC : s15_ours = S15Rep(#SC_RB_EEP_AFTER, #SC_RB_EEP)
+    Case 8 : s15_job = "whole EEPROM read warm, us" : s15_ld = #LDREF_EEP_WARM_US : s15_src = #LDREF_EEP_WARM_US_SRC : s15_ours = S15Rep(#SC_RB_EEP_WARM, #SC_RB_EEP)   ; (the twin's protocol: right after the write)
+    Case 9 : s15_job = "256 bytes inside a compressed file, us" : s15_ld = #LDREF_ASSET_READ_US : s15_src = #LDREF_ASSET_READ_US_SRC | #LDREF_ASSET_SEEK_SRC : s15_ours = S15Avg(11)
+      s15_note = "libdragon cannot seek in it: its fastest way, timed"
+    Case 10 : s15_job = "128 KB compressed file loaded, us" : s15_ld = #LDREF_ASSET_LOAD_US : s15_src = #LDREF_ASSET_LOAD_US_SRC : s15_ours = S15Avg2(11)
+      s15_note = "ours includes the cache write-back; asset_load has none"
+    Case 11 : s15_job = "a fault caught and resumed, us" : s15_ld = #LDREF_CRASH_RESUME_US : s15_src = #LDREF_CRASH_RESUME_US_SRC : s15_ours = S15Avg(13)
+    Case 12 : s15_job = "of 5 failures, answered with no code" : s15_ld = ldref_robust_unanswered : s15_src = ldref_robust_src : s15_ours = S15Avg(12)
+      s15_note = ldref_robust_note
+    Case 13 : s15_job = "32 RSP commands taking turns, us" : s15_ld = #LDREF_RSPQ_TURNS_US : s15_src = #LDREF_RSPQ_TURNS_US_SRC : s15_ours = S15Avg(6)
+      s15_note = "ours: one program, two segments"
+    Case 14 : s15_job = "32 PCM ch cubic, RSP % x100" : s15_ld = #LDREF_MIX_RSP_PCT100 : s15_src = #LDREF_MIX_RSP_PCT100_SRC : s15_ours = S15Avg(7)   ; both cubic, both sampled
+    Case 16 : s15_job = "32 PCM ch cubic, CPU % x100" : s15_ld = #LDREF_MIX_CPU_PCT100 : s15_src = #LDREF_MIX_CPU_PCT100_SRC : s15_ours = S15Rep(#SC_RB_MIX_CPU, #SC_RB_MIX)
+    Case 18 : s15_job = "128 KB map in ROM, LZ4, bytes" : s15_ld = #LDREF_ASSET_ROM_BYTES : s15_src = #LDREF_ASSET_ROM_BYTES_SRC : s15_ours = S15Rep(#SC_RB_ROM_BYTES, #SC_RB_ROM)   ; mkasset -c 1
+      s15_note = "both LZ4 (mkasset -c 1); its other codecs are not LZ4"
+    Case 17 : s15_job = "32 PCM ch ours linear, RSP % x100" : s15_ld = 0 : s15_ours = S15Avg2(7)   ; no twin: libdragon has no linear
+    Case 15 : s15_job = "a still text block run, CPU ns" : s15_ld = #LDREF_TEXT_BLOCK_RUN_NS : s15_src = #LDREF_TEXT_BLOCK_RUN_NS_SRC : s15_ours = S15Avg2(0)   ; rspq_block_run's own
+    ; scene 5 against tiny3d's twins (RSP cycles a draw; a walker's CPU in us x 10), each the twin's job
+    ; exactly (2026-11-09: the 7 lights without specular, the walkers with one light, as tiny3d's)
+    Case 19 : s15_job = "lit torus, 2 lights, RSP a draw" : s15_ld = #LDREF_T3D_LIT2 : s15_src = #LDREF_T3D_LIT2_SRC : s15_ours = S15Rep($5A0, $5A4)
+    Case 20 : s15_job = "7 lights (2 dir + 5 point), RSP a torus" : s15_ld = #LDREF_T3D_LIT7 : s15_src = #LDREF_T3D_LIT7_SRC : s15_ours = S15Rep($5AC, $5B0)
+    Case 21 : s15_job = "textured torus, 1 light, RSP a draw" : s15_ld = #LDREF_T3D_TEX : s15_src = #LDREF_T3D_TEX_SRC : s15_ours = S15Rep($5B8, $5BC)
+    Case 22 : s15_job = "skinned walker, 1 light, RSP a draw" : s15_ld = #LDREF_T3D_SKIN : s15_src = #LDREF_T3D_SKIN_SRC : s15_ours = S15Rep($5C4, $5C8)
+    Case 23 : s15_job = "walker anim update, CPU us x10" : s15_ld = #LDREF_T3D_ANIM_US10 : s15_src = #LDREF_T3D_ANIM_US10_SRC : s15_ours = S15Rep($5E0, $5E8)
+    Case 24 : s15_job = "walker bone matrices, CPU us x10" : s15_ld = #LDREF_T3D_SKEL_US10 : s15_src = #LDREF_T3D_SKEL_US10_SRC : s15_ours = S15Rep($5E4, $5E8)
+  EndSelect
+EndProcedure
+
+; Depth at scene+0 (320x240x2). Row mesh at26000, 29 live I4 textures
+; at28000..45000, double-buffered RSP state at48000..4A000. The shared
+; logo's vertex work remains at96000; no scene storage reaches its neighbour.
+#S15_CARDS = 29
+#S15_PAGES = 10
+#S15_FIELDS = 2400
+#S15_U = #SC_SCENE_RAM | $A0000000
+#S15_TEX = #S15_U + $28000
+#S15_STATE = #S15_U + $48000
+Global s15_mesh.i, s15_ok.i, s15_failed.i, s15_seen.i, s15_composed.i
+Global Dim s15_fence.i(2)
+
+; Compose the actual measured strings into a 256x32 I4 row. Each row fits
+; TMEM exactly. The cached glyph atlas remains the single source of type.
+Procedure S15Ink(tex.i, x.i, baseline.i, text.s)
+  Protected i.i, c.i, k.i, px.i, py.i, xx.i, yy.i, a.i, addr.i, old.i, src.i
+  For i = 0 To Len(text) - 1
+    c = PeekA(@text + i) & 255 : k = ScKey(sz_small, c)
+    If k >= 0
+      If ScGState(k) <> 2 : ScGlyph(sz_small, k, c) : EndIf
+      src = sc_gbase + ScGPage(k) * 4096 + ScGT(k) * 64 + ScGS(k)
+      For py = 0 To ScGH(k) - 1
+        yy = baseline - ScGTop(k) + py
+        For px = 0 To ScGW(k) - 1
+          xx = x + ScGLeft(k) + px
+          If xx >= 0 And xx < 256 And yy >= 0 And yy < 32
+            a = (PeekA(src + py * 64 + px) & 255) >> 4
+            If a > 1
+              addr = tex + yy * 128 + (xx >> 1) : old = PeekA(addr) & 255
+              If xx & 1 : PokeA(addr, (old & $F0) | a) : Else : PokeA(addr, (old & $0F) | (a << 4)) : EndIf
+            EndIf
+          EndIf
+        Next
+      Next
+      x = x + ScGAdv(k)
+    EndIf
+  Next
+  If x > 252 : s15_failed = s15_failed + 1 : EndIf
+EndProcedure
+
+; Card k composed from the report as it is now: its texture cleared to the panel's shade and the two lines
+; inked; a row with a caveat stars its job (the page's footer says the caveat). The RDP is told the texture
+; changed (it may hold the old one in TMEM).
+Procedure S15Compose(k.i)
+  Protected j.i, tex.i, first.s, second.s, verdict.s
+  tex = #S15_TEX + k * 4096
+  For j = 0 To 4092 Step 4 : PokeL(tex + j, $11111111) : Next
+  If k < #S15_ROWS
+      S15Row(k) : first = s15_job
+      If s15_note <> "" : first = first + " *" : EndIf
+      If s15_ours < 0
+        second = "ours: -   not measured this run"
+      Else
+        verdict = "no twin"
+        If s15_ld > 0
+          If s15_ours < s15_ld : verdict = "AHEAD" : ElseIf s15_ours = s15_ld : verdict = "EVEN" : Else : verdict = "BEHIND" : EndIf
+        EndIf
+        If s15_ld = 0
+          second = "ours " + Str(s15_ours) + "    no twin"
+        Else
+          LdRefNum(s15_ld, s15_src)                    ; libdragon's figure and its source mark
+          second = "ours " + Str(s15_ours) + "   twin " + ldref_s + "   " + verdict
+        EndIf
+      EndIf
+  Else
+      Select k
+        Case 25 : first = "PureMetal Forge - LibPureMetal64" : second = "Measured live on this run"
+        Case 26 : first = "Orbitron - The Orbitron Project Authors" : second = "(c) 2018 - SIL Open Font License 1.1"
+        Case 27 : first = "Lato - Lukasz Dziedzic" : second = "SIL Open Font License 1.1"
+        Case 28 : first = "Not scored: RAM use, boot, audio latency" : second = "Unmeasured dimensions are not victories"
+      EndSelect
+  EndIf
+  S15Ink(tex, 4, 13, first) : S15Ink(tex, 4, 27, second)
+  LpmRdpTextureForget(tex)
+EndProcedure
+
+Procedure S15Setup()
+  Protected k.i
+  s15_ok = 0 : s15_failed = 0 : s15_composed = 0
+  s15_fence(0) = 0 : s15_fence(1) = 0
+  If ScLogoSetup() = 0 : ProcedureReturn : EndIf
+  If LpmFsLoad("models/credits_row.lpmm", #SC_SCENE_RAM + $26000, $1000) <= 80 : ProcedureReturn : EndIf
+  s15_mesh = LpmT3dMeshAt(#S15_U + $26000)
+  If s15_mesh = 0 : ProcedureReturn : EndIf
+  For k = 0 To #S15_CARDS - 1 : S15Compose(k) : Next
+  ScStarsInit(1515)
+  s15_ok = Bool(s15_failed = 0)
+EndProcedure
+
+Procedure S15Update()
+  Protected k.i
+  s15_won = 0 : s15_measured = 0 : s15_ld_src = 0
+  For k = 0 To #S15_ROWS - 1
+    S15Row(k)
+    s15_ld_src = s15_ld_src | s15_src
+    If s15_ours >= 0 And s15_ld > 0
+      s15_measured = s15_measured + 1
+      If s15_ours < s15_ld : s15_won = s15_won + 1 : EndIf
+    EndIf
+  Next
+  sc_metric = s15_won : sc_metric2 = s15_measured
+EndProcedure
+
+Procedure S15Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), k.i = sc_frame & 1
+  Protected j.i, card.i, tex.i, st.i, ob.i, page.i = (sc_scene_frame / 240) % #S15_PAGES
+  Protected f.d = sc_scene_frame * 1.0, tilt.d, entry.d, leaving.d, alpha.i
+  ; past the last page (the show's fade out runs on the scene's clock) the last page stays gone: the
+  ; page number wrapped to page 1, whose cards began to fade back in under the fade to black
+  If sc_scene_frame >= #S15_PAGES * 240 : page = -1 : EndIf
+  ; LIVE: the next page's four cards composed from the report as it is now, one every 10 fields over the
+  ; current page's last 40 (they are not drawn until the page turns: the RDP is not reading them)
+  j = sc_scene_frame % 240
+  If page >= 0 And j >= 200 And (j - 200) % 10 = 0 And (j - 200) / 10 < #S15_PAGE
+    card = (page + 1) * #S15_PAGE + (j - 200) / 10
+    If page + 1 < #S15_PAGES And card < #S15_CARDS : S15Compose(card) : s15_composed = s15_composed + 1 : EndIf
+  EndIf
+  ScSky(w, h, h / 2, $050A22, $1C304C, $070C19)
+  ScStars(w, sc_scene_frame / 8, sc_scene_frame, 0.65)
+  If s15_ok
+    If ScLogoDraw(sc_rq, #SC_SCENE_RAM, 8, 18, 112, 42, sc_scene_frame, 0, 0, 0, 0) = 0 : s15_failed = s15_failed + 1 : EndIf
+    If s15_fence(k) : LpmRspqWait(s15_fence(k)) : EndIf
+    st = #S15_STATE + k * $1000
+    LpmT3dViewport(0, 64, w, h - 112)
+    LpmT3dPerspective(3, 40.0, w / ((h - 112) * 1.0), 1.0, 40.0)
+    ; a slow drift of the camera round the cards (two incommensurate sines: continuous, never still)
+    LpmT3dLookAt(4, 0.45 * LpmT3dSin(f * 0.0029), 0.18 * LpmT3dSin(f * 0.0047 + 1.0), 6.0 + 0.25 * LpmT3dSin(f * 0.0019), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_TEX)
+    LpmT3dFrame(st, 3, 4)
+    entry = ScEase((sc_scene_frame % 240) / 16.0)
+    leaving = ScEase((238 - (sc_scene_frame % 240)) / 16.0)
+    alpha = LpmT3dTrunc(255.0 * entry * leaving)
+    For j = 0 To #S15_PAGE - 1
+      card = page * #S15_PAGE + j
+      If page < 0 Or card >= #S15_CARDS : Break : EndIf
+      ob = st + #T3D_FRAME_BYTES + j * 96
+      LpmT3dIdentity(5)
+      LpmT3dTranslate(5, (leaving - entry) * 0.35, 1.62 - j * 1.08, 0.03 * LpmT3dSin(f * 0.009 + j))   ; (the fourth place, -1.62: the caveats)
+      tilt = 2.5 * LpmT3dSin(f * 0.006 + j * 0.3)
+      LpmT3dRotate(5, tilt, 0.0, 1.0, 0.0)
+      LpmT3dObject(ob, 5)
+      LpmRdpDepth(#LPM_Z_ON)
+      LpmRdpMode3D(1, 1, 1)
+      ; Opaque dark panels at rest; ease the entire panel through clear at
+      ; each page boundary. Texel intensity must not become its opacity.
+      LpmRdpPrimColour(255, 255, 255, alpha)
+      LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      tex = LpmRdpLoadTexture(#S15_TEX + card * 4096, 256, 32, #LPM_TEX_I4)
+      LpmRspqRdpFlush(sc_rq)
+      If LpmT3dTexture(tex) = 0 Or tex = 0
+        s15_failed = s15_failed + 1
+      ElseIf LpmT3dDrawObject(sc_rq, st, ob, s15_mesh) = 0
+        s15_failed = s15_failed + 1
+      Else
+        s15_seen = s15_seen | (1 << card)
+      EndIf
+    Next
+    LpmT3dTexture(0)
+    lpm_rdp_pipe = 1 : lpm_rdp_cycle = -1
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmRdpSyncPipe()
+    s15_fence(k) = LpmRspqRdpFlush(sc_rq)
+  EndIf
+  ScTextMode()
+  ScText(sz_head, 126, ScTextY(sz_head, 31), "Scoreboard", $FFD040)
+  ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 31), "ahead " + Str(s15_won) + " / " + Str(s15_measured), $A8FFA8)
+  ; WHERE AND AGAINST WHAT: every row, always on screen. Ours are this run's, live, on whatever runs it;
+  ; libdragon's and tiny3d's are sc_libdragon_ref.pmi's constants (their best builds).
+  ScText(sz_small, 126, ScTextY(sz_small, 44), "Ours live; libdragon + tiny3d:", $C8D0E0)
+  If s15_ld_src & #LDREF_EMULATOR                   ; (the longer wording only where it fits beside the logo)
+    If ScTextWidth(sz_small, "emulator-measured, console pending") <= w - 134
+      ScText(sz_small, 126, ScTextY(sz_small, 56), "emulator-measured, console pending", $FFD8A0)
+    Else
+      ScText(sz_small, 126, ScTextY(sz_small, 56), "emulator, console pending", $FFD8A0)
+    EndIf
+  Else
+    ScText(sz_small, 126, ScTextY(sz_small, 56), "measured on a console", $C8D0E0)
+  EndIf
+  ; the page's caveats, under the cards, fading with them
+  If page >= 0
+    ScTextFade(alpha)
+    j = h - 63
+    For card = page * #S15_PAGE To page * #S15_PAGE + #S15_PAGE - 1
+      If card < #S15_ROWS
+        S15Row(card)
+        If s15_note <> "" : ScTextFit(sz_small, "* " + s15_note, ScAreaRight() - ScAreaLeft()) : ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, j), sc_fit, $FFD8A0) : j = j + 11 : EndIf
+      EndIf
+    Next
+  EndIf
+  PokeL(#SC_REPORT + $3C, s15_seen)
+  PokeL(#SC_REPORT + $10C4, s15_composed)                 ; (cards composed again before their page: 26 a run)
+  ScHealth(s15_ok <> 0 And s15_failed = 0)
+EndProcedure
+
+Procedure S15Teardown()
+  ScLogoTeardown()
+EndProcedure

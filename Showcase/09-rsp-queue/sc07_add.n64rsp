@@ -1,0 +1,23 @@
+; sc07_add.n64rsp - scene 7's first RSP queue overlay: S07_ADD (the twin's rsp_add.S does the same).
+; Built BESIDE THE RESIDENT KERNEL (rspq_overlay.n64rsp) since 2026-12-13: the RSP loads it itself, in the queue's
+; order, when a command for it comes after one for the other (rspq_resident.n64rsp, cartridge file 99). Until then
+; it carried its own copy of the kernel, and the CPU had to wait for the queue to run empty and put 1.4 KB on the
+; RSP at every turn. The eight words are written out and the result is not waited for: sc07_batch.n64rsp, THE TWO
+; JOBS.
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_overlay.n64rsp"
+XIncludeFile "Mips/Examples/Demos/Showcase/sc07_ids.pmi"
+
+Global Dim buf.l[8]
+
+Procedure RspqCommand(id.l)
+  Protected k.l
+  If id = #S07_ADD
+    k = RspqArg(1)
+    rsp_dma_in(@buf(0), RspqArg(0), 32)
+    buf(0) = buf(0) + k : buf(1) = buf(1) + k
+    buf(2) = buf(2) + k : buf(3) = buf(3) + k
+    buf(4) = buf(4) + k : buf(5) = buf(5) + k
+    buf(6) = buf(6) + k : buf(7) = buf(7) + k
+    rsp_dma_out_async(@buf(0), RspqArg(0), 32)
+  EndIf
+EndProcedure

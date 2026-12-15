@@ -1,0 +1,119 @@
+; Scene 9: the live synthesiser, sequenced on the CPU and rendered on the RSP.
+; Uses the existing generated Warden's March score and its library-backed
+; sequencer. The RSP renders FM/noise, mixes wavetable voices, then reverbs.
+; THE SONG IS THE SHOW'S TO FEED (2026-11-12): wk_mix.n64 is the show's second engine (sc_calm_music.n64); the
+; scene starts it (WmStart, the pitch table in its memory) and names it (ScSongWarden), and the show's producer
+; (ScMusicFeed) makes every buffer from then on - its loop, its display wait, every library wait. This scene's
+; numbers read the producer's counts: buffers made (sc_song_made) and the CPU spent making them (sc_song_cpu).
+#S09_SONG = 95
+#S09_MIX = #SC_SCENE_RAM | $A0000000
+#S09_REV = #S09_MIX + $F000
+#S09_SYN = #S09_MIX + $10000
+Global s09_ok.i, s09_cpu0.i, s09_start.i, s09_samples.i, s09_busy.i, s09_pump0.i
+Global s09_active.i, s09_peak.i, s09_types.i, s09_rsp.i, s09_cpu100.i
+Global Dim s09_level.i(32)
+
+Procedure S09Setup()
+  Protected k.i, size.i
+  s09_ok = 0 : s09_peak = 0 : s09_types = 0
+  ; 588,088 synth bytes + the first 64 KB = 653,624, inside 640 KB.
+  ; Reverb constants occupy the unused tail of the mixer's first 64 KB.
+  If $10000 + LpmMixerSynthBytes(#WM_BLOCKS) > #SC_SCENE_ROOM : ProcedureReturn : EndIf
+  If LpmMixerRamBytes(#WM_BLOCKS) > $F000 : ProcedureReturn : EndIf
+  size = LpmCartFileLen(#S09_SONG)
+  ; The song uses the original player's arena, below the RDP lists. Its
+  ; upper portion shares the dormant fatal-crash picture, never live lists.
+  If size <= 0 Or size > (#LPM_RDP_LISTS & $1FFFFFFF) - (#WK_RAM & $1FFFFFFF) : ProcedureReturn : EndIf
+  If LpmCartLong(LpmCartFile(#S09_SONG) + 76) <> size : ProcedureReturn : EndIf
+  If LpmMixerChannels(32) <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  If LpmMixerInterp(#LPM_MIX_LINEAR) <> #LPM_MIX_OK : ProcedureReturn : EndIf
+  ; the pitch table in the scene asset bank, below the song (#WK_RAM); it goes with the bank's epoch
+  wmCentAt = ScSceneAlloc(#WM_CENTS * 8)
+  If wmCentAt = 0 Or wmCentAt + #WM_CENTS * 8 > #WK_RAM : wmCentAt = 0 : ProcedureReturn : EndIf
+  s09_ok = WmStart(LpmCartFile(#S09_SONG), sc_rq, #S09_MIX, #S09_SYN, #S09_REV)
+  If s09_ok = 0 : ProcedureReturn : EndIf
+  ScSongWarden()
+  For k = 0 To 31 : s09_level(k) = 0 : Next
+  For k = 0 To 2 : ScMusicFeed() : Next
+  s09_cpu0 = sc_song_cpu
+  s09_start = LpmTicks() : s09_samples = sc_samples_all : s09_busy = sc_rsp_all
+  s09_pump0 = LpmMixerCpuTicks()
+  sc_fixed = 1
+EndProcedure
+
+Procedure S09Update()
+  Protected k.i, dt.i, level.i, kind.i
+  If s09_ok = 0 : ScHealth(0) : ProcedureReturn : EndIf
+  s09_active = 0
+  For k = 0 To 31
+    level = 0
+    If vOn(k)
+      s09_active = s09_active + 1
+      kind = iKind(vIns(k))
+      If kind >= 1 And kind <= 3 : s09_types = s09_types | (1 << (kind - 1)) : EndIf
+      level = (vVel(k) * 72) / 127
+    EndIf
+    ; Note velocity is the target; eased release keeps ended voices from
+    ; disappearing abruptly. This is a voice display, not a fabricated FFT.
+    s09_level(k) = s09_level(k) + (level - s09_level(k)) / 4
+  Next
+  If s09_active > s09_peak : s09_peak = s09_active : EndIf
+  If sc_scene_frame = 60
+    s09_cpu0 = sc_song_cpu : s09_start = LpmTicks()
+    s09_samples = sc_samples_all : s09_busy = sc_rsp_all
+    s09_pump0 = LpmMixerCpuTicks()
+  EndIf
+  dt = LpmTicks() - s09_start
+  If dt > 0 : s09_cpu100 = (sc_song_cpu - s09_cpu0 + LpmMixerCpuTicks() - s09_pump0) * 10000 / dt : EndIf
+  If sc_samples_all > s09_samples
+    s09_rsp = (sc_rsp_all - s09_busy) * 10000 / (sc_samples_all - s09_samples)
+  EndIf
+  sc_metric = s09_rsp : sc_metric2 = s09_peak
+  PokeL(#SC_REPORT + $590, sc_song_made)
+  PokeL(#SC_REPORT + $594, s09_types)
+  PokeL(#SC_REPORT + $598, s09_cpu100)
+  PokeL(#SC_REPORT + $59C, LpmMixerUnderruns())
+  ScHealth(LpmMixerUnderruns() = 0 And LpmMixerRefused() = 0)
+EndProcedure
+
+Procedure S09Draw()
+  Protected k.i, x.i, c.i, kind.i
+  ScSky(320, 240, 140, $080C24, $282052, $060A18)
+  For k = 0 To 31
+    x = 16 + k * 9 : c = $283044
+    If vOn(k)
+      kind = iKind(vIns(k))
+      Select kind
+        Case 1 : c = $40C8FF
+        Case 2 : c = $FFD060
+        Case 3 : c = $D080FF
+      EndSelect
+    EndIf
+    LpmRdpModeFlat((c >> 16) & 255, (c >> 8) & 255, c & 255, 255)
+    LpmRdpFillRect(x, ScAreaY(176) - s09_level(k), x + 6, ScAreaY(176) + 1)
+  Next
+  ScTextMode()
+  ScText(sz_head, ScAreaLeft(), ScTextY(sz_head, 34), "FM / noise / wavetable", $FFD040)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 51), "Live score, 48 kHz stereo, RSP reverb", $C8D0E0)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 69), "voices " + Str(s09_active) + " / 32   peak " + Str(s09_peak), $FFFFFF)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 85), "row " + Str(wkRow) + "   notes " + Str(wkNotes), $C8D0E0)
+  ScText(sz_small, ScAreaLeft(), ScTextY(sz_small, 192), "cyan: wave   gold: noise   violet: FM", $C8D0E0)
+EndProcedure
+
+Procedure S09Teardown()
+  ; WmStart can open the mixer before synth initialization fails. Close that
+  ; partial start too; submitted buffers are still drained before RAM reuse.
+  If lpm_mx_on
+    ; Do not recycle scene RAM while the AI still reads a submitted buffer.
+    ; THE PUMP ONLY UNTIL THE LAST BUFFER IS WITH THE AI, then the mixer closed, then the AI left to play out
+    ; (2026-11-12). The pump was called until the AI was empty: one that finds it empty with buffers given
+    ; counts an UNDERRUN - and the last buffer ending is the end of the sound, not the AI run dry. Which call
+    ; met the empty AI went with the timing.
+    While LpmMixerBuffers() < sc_song_made : LpmMixerPump() : Wend
+    LpmMixerClose()
+    While LpmMixerAiHeld() > 0 : Wend
+  EndIf
+  LpmMixerManual(0)
+  LpmRspqSync()
+  wmCentAt = 0                                   ; (the pitch table goes with the scene's memory)
+EndProcedure

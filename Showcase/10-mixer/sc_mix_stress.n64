@@ -1,0 +1,143 @@
+; Combined audio owns scene RAM only. Four encoded PI pages are prefetched;
+; their decoder records live until a fence AFTER MIX_DEC. Three decoded
+; pages/raw tasks follow the mixer's three output slots and are reused only
+; when LpmMixerFree says the AI has retired that slot. No per-buffer wait.
+#S08X_RAM = #SC_SCENE_RAM | $A0000000
+#S08X_CS = #S08X_RAM + $2000
+#S08X_TASK = #S08X_RAM + $3000
+#S08X_OUT = #S08X_RAM + $4000
+#S08X_SUM = #S08X_RAM + $5000
+#S08X_SINE = #S08X_RAM + $7000
+#S08X_REV = #S08X_RAM + $8000
+#S08X_BOOK = #S08X_RAM + $8100
+#S08X_DIR = #S08X_RAM + $8400
+#S08X_REC = #S08X_RAM + $9000
+#S08X_HDR = #S08X_RAM + $9800
+#S08X_ENC = #S08X_RAM + $A000
+#S08X_PCM = #S08X_RAM + $E000
+#S08X_MIX = #S08X_RAM + $18000
+#S08X_SYN = #S08X_RAM + $28000
+Global s08x_cart.i, s08x_count.i, s08x_np.i, s08x_next.i, s08x_repeat.i, s08x_seq.i
+Global s08x_bad.i, s08x_sub.i, s08x_reads.i, s08x_loops.i, s08x_raw.i, s08x_main.i, s08x_noise.i
+Global s08x_t.i, s08x_s.i, s08x_b.i, s08x_rsp.i, s08x_fence.i, s08x_on.i
+Global Dim s08x_ticket.i(4)
+Global Dim s08x_release.i(4)
+Global Dim s08x_again.i(4)
+
+Procedure.i S08XRead(pi.i, ram.i, n.i)
+  Protected ticket.i = LpmPiRead(pi, ram, n)
+  If ticket = 0 : s08x_bad = s08x_bad + 1 : ProcedureReturn 0 : EndIf
+  While LpmPiDone(ticket) = 0 : Wend             ; setup only, while scene is black
+  ProcedureReturn 1
+EndProcedure
+
+Procedure S08XFetch(k.i)
+  Protected size.i, offset.i
+  If s08x_next >= s08x_count : s08x_next = 0 : s08x_repeat = 1 : s08x_loops = s08x_loops + 1 : EndIf
+  offset = PeekL(#S08X_DIR + s08x_next * 8) : size = PeekL(#S08X_DIR + s08x_next * 8 + 4)
+  If size <> 608 : s08x_bad = s08x_bad + 1 : ProcedureReturn : EndIf
+  s08x_again(k) = s08x_repeat
+  s08x_ticket(k) = LpmPiRead(s08x_cart + offset, #S08X_ENC + k * $1000, size)
+  If s08x_ticket(k) = 0 : s08x_bad = s08x_bad + 1 : EndIf
+  s08x_release(k) = 0 : s08x_next = s08x_next + 1 : s08x_reads = s08x_reads + 1
+EndProcedure
+
+Procedure.i S08XPrepare()
+  Protected k.i
+  s08x_bad = 0 : s08x_sub = 0 : s08x_reads = 0 : s08x_loops = 0 : s08x_raw = 0 : s08x_main = 0
+  s08x_next = 0 : s08x_repeat = 0 : s08x_seq = 0 : s08x_on = 0 : s08x_noise = $12345
+  s08x_cart = LpmCartFile(96)
+  If S08XRead(s08x_cart, #S08X_HDR, 64) = 0 : ProcedureReturn 0 : EndIf
+  If PeekL(#S08X_HDR) <> $4C505331 Or PeekL(#S08X_HDR + 4) <> 1 : ProcedureReturn 0 : EndIf
+  s08x_np = PeekL(#S08X_HDR + 16) : s08x_count = PeekL(#S08X_HDR + 20)
+  If s08x_np < 1 Or s08x_np > 16 Or s08x_count < 4 Or s08x_count > 256 : ProcedureReturn 0 : EndIf
+  If PeekL(#S08X_HDR + 8) <> s08x_count * 1024 Or PeekL(#S08X_HDR + 12) <> PeekL(#S08X_HDR + 8) : ProcedureReturn 0 : EndIf
+  If PeekL(#S08X_HDR + 24) <> 0 : ProcedureReturn 0 : EndIf
+  If S08XRead(s08x_cart + PeekL(#S08X_HDR + 28), #S08X_BOOK, s08x_np * 32) = 0 : ProcedureReturn 0 : EndIf
+  If S08XRead(s08x_cart + PeekL(#S08X_HDR + 32), #S08X_DIR, s08x_count * 8) = 0 : ProcedureReturn 0 : EndIf
+  For k = 0 To 3 : s08x_ticket(k) = 0 : s08x_release(k) = 0 : S08XFetch(k) : Next
+  ProcedureReturn Bool(s08x_bad = 0)
+EndProcedure
+
+Procedure.i S08XStart()
+  Protected k.i, a.i, hz.i, step.i, frac.i, pan.i, r.i
+  If $28000 + LpmMixerSynthBytes(32) > #SC_SCENE_ROOM : ProcedureReturn 0 : EndIf
+  If LpmMixerRamBytes(32) > $10000 : ProcedureReturn 0 : EndIf
+  For k = 0 To 513 : PokeL(#S08X_CS + k * 4, 0) : Next
+  For k = 0 To 35 : PokeL(#S08X_TASK + k * 4, 0) : Next
+  For k = 0 To 513 : PokeL(#S08X_SINE + k * 4, 0) : Next  ; noise needs no sine values
+  For k = 0 To 11 : PokeW(#S08X_REV + k * 2, PeekW(?WmRevLen + k * 2)) : Next
+  For k = 0 To 79 : PokeW(#S08X_REV + 24 + k * 2, PeekW(?WsRvk + k * 2)) : Next
+  For k = 0 To 31
+    a = #S08X_CS + k * 64 : hz = 24000 + 72000 * k / 31
+    step = hz / 48000 : frac = ((hz % 48000) * 2147483648) / 48000 : pan = 32767 * (k % 8) / 7
+    PokeL(a, 1) : PokeL(a + 4, #S08X_RAM & $1FFFFFFF) : PokeL(a + 8, 4096) : PokeL(a + 12, 4096)
+    ; The raw channel ABI stores the API's Q31 fraction shifted left once (F32).
+    PokeL(a + 28, step) : PokeL(a + 32, frac << 1) : PokeL(a + 36, 256 << 16)
+    PokeL(a + 44, (pan << 16) | (32767 - pan)) : PokeL(a + 48, 8192)
+  Next
+  PokeL(#S08X_CS + 2048, $FFFFFFFF)
+  r = LpmMixerManual(1) | LpmMixerChannels(2) | LpmMixerInterp(#LPM_MIX_LINEAR)
+  r = r | LpmMixerInit(sc_rq, #S08X_MIX, 48000, 32)
+  r = r | LpmMixerSynth(#S08X_SYN, #S08X_SINE, #S08X_REV)
+  r = r | LpmMixerStep(0, 1, 0) | LpmMixerStep(1, 1, 0)
+  r = r | LpmMixerVolume(0, 22000) | LpmMixerPan(0, 24576, 24576, 12000)
+  r = r | LpmMixerVolume(1, 1800) | LpmMixerPan(1, 18000, 26000, 18000)
+  s08x_t = LpmTicks() : s08x_s = sc_samples_all : s08x_b = sc_rsp_all
+  s08x_on = Bool(r = #LPM_MIX_OK)
+  ProcedureReturn s08x_on
+EndProcedure
+
+Procedure S08XPump()
+  Protected k.i, slot.i, page.i, rec.i, pcm.i, task.i, records.i, p.i, j.i, b.i, r.i, seed.i
+  If s08x_on = 0 : ProcedureReturn : EndIf
+  For k = 0 To 3
+    If s08x_ticket(k) = 0 And s08x_release(k)
+      If LpmRspqFenceDone(s08x_release(k)) : S08XFetch(k) : EndIf
+    EndIf
+  Next
+  While LpmMixerFree() And s08x_bad = 0
+    k = s08x_seq % 4
+    If s08x_ticket(k) = 0 : Break : EndIf
+    If LpmPiDone(s08x_ticket(k)) = 0 : Break : EndIf
+    slot = lpm_mx_mixq % #LPM_MIX_BUFS
+    page = #S08X_ENC + k * $1000 : rec = #S08X_REC + k * 32
+    pcm = #S08X_PCM + slot * $1000 : task = #S08X_TASK + slot * 48
+    If PeekL(page + 4) <> 1024 Or PeekL(page + 8) <> 64 : s08x_bad = s08x_bad + 1 : Break : EndIf
+    s08x_raw = s08x_raw | PeekL(task + 20)
+    s08x_main = s08x_main | PeekL(lpm_mx_cs + 2048)
+    PokeL(rec, (page + 32) & $1FFFFFFF) : PokeL(rec + 4, (#S08X_BOOK & $1FFFFFFF) | (s08x_np - 1))
+    PokeL(rec + 8, 1024) : PokeL(rec + 12, 0) : PokeL(rec + 16, 0) : PokeL(rec + 20, 0)
+    PokeL(rec + 24, PeekL(page + 12 + s08x_again(k) * 4)) : PokeL(rec + 28, 0)
+    ; Separate32PCM task: no channel is borrowed for the stream or synth.
+    PokeL(task, #S08X_CS & $1FFFFFFF) : PokeL(task + 4, 0) : PokeL(task + 8, 0)
+    PokeL(task + 12, #S08X_OUT & $1FFFFFFF) : PokeL(task + 16, 32)
+    PokeL(task + 24, 0) : PokeL(task + 28, 0) : PokeL(task + 32, #S08X_SUM & $1FFFFFFF)
+    PokeL(task + 36, 0) : PokeL(task + 40, 0) : PokeL(task + 44, 0)
+    LpmRspqCmd(sc_rq, #MIX_RUN, task & $1FFFFFFF, 0, 0)
+    LpmRspqCmd(sc_rq, #MIX_DEC, rec & $1FFFFFFF, pcm & $1FFFFFFF, 64)
+    s08x_release(k) = LpmRspqFence() : s08x_ticket(k) = 0
+    records = LpmMixerSynthRecs()
+    For b = 0 To 15
+      p = records + b * 152
+      For j = 0 To 37 : PokeL(p + j * 4, 0) : Next
+      PokeL(p, 1) : p = p + 8
+      PokeW(p, 2) : PokeW(p + 2, 1)     ; one noise record, mixer channel1
+      PokeL(p + 20, s08x_noise) : PokeL(p + 28, $08000000) : PokeL(p + 32, $08000000)
+      PokeL(p + 36, (s08x_noise & 16383) - 8192)
+      For j = 0 To 1                    ; exactly two phase wraps per64 samples
+        s08x_noise = ((s08x_noise >> 1) | (((s08x_noise ! (s08x_noise >> 3)) & 1) << 16)) & $1FFFF
+      Next
+    Next
+    r = LpmMixerPlay(0, pcm, 1024, 1024)
+    r = r | LpmMixerPlay(1, LpmMixerSynthRing(1), 1024, 1024)
+    r = r | LpmMixerSubmit()
+    If r <> #LPM_MIX_OK : s08x_bad = s08x_bad + 1 : EndIf
+    s08x_seq = s08x_seq + 1 : s08x_sub = s08x_sub + 1
+  Wend
+  If sc_samples_all > s08x_s : s08x_rsp = (sc_rsp_all - s08x_b) * 10000 / (sc_samples_all - s08x_s) : EndIf
+  PokeL(#SC_REPORT + $3C8, s08x_sub) : PokeL(#SC_REPORT + $3CC, s08x_reads)
+  PokeL(#SC_REPORT + $3D0, LpmMixerUnderruns()) : PokeL(#SC_REPORT + $3D4, s08x_raw)
+  PokeL(#SC_REPORT + $3D8, s08x_main) : PokeL(#SC_REPORT + $3DC, s08x_rsp)
+  PokeL(#SC_REPORT + $3E0, s08x_bad) : PokeL(#SC_REPORT + $3E4, s08x_loops)
+EndProcedure

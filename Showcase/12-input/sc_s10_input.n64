@@ -1,0 +1,173 @@
+; sc_s10_input.n64 - scene 10, input through lpm_pad / lpm_accessory: the
+; four ports live - what is plugged in, the buttons held, pressed and
+; released, the stick, the mouse's pointer, the pak in each controller's
+; slot, the Rumble Pak's motor (C-down pulses it).
+; THE JOB, every frame (libdragon's twin, input_twin.c, does the same): the
+; four ports' buttons and sticks, two ways on alternate frames:
+;   (A) the read the program does not wait for - LpmPadReadAsync at the end
+;       of one frame, LpmPadReadDone at the start of the next; both calls are
+;       timed, the SI's transfer itself runs on its interrupt. The twin times
+;       joypad_poll(), whose read runs in libdragon's vertical-blank
+;       interrupt (not timed either);
+;   (B) a fresh read, asked now and waited for - LpmPadRead; the twin's is
+;       joybus_exec() on the same four-channel read block.
+; WHY IT IS BETTER, beyond the number: lpm_pad reads WHEN THE PROGRAM ASKS,
+; so a game reads at the latest moment it can use; libdragon's joypad reads
+; at the vertical blank only, so the state a game polls is as old as the
+; time since then.
+; This scene owns the frame's read: the show's Input() calls S10Read
+; instead of LpmPadRead while it plays, and takes port 1 from it.
+Global s10_t.i, s10_us_a.i, s10_us_b.i, s10_async_ticks.i, s10_pending.i, s10_sum.i, s10_n.i
+Global Dim s10_acc.i[4]                    ; each port's pak, probed at the start
+Global Dim s10_press_n.i[4]                ; presses counted a port
+Global Dim s10_rel_n.i[4]                  ; releases counted a port
+Global s10_rumble.i                        ; frames the motor has left to run
+
+Procedure S10Setup()
+  Protected p.i
+  s10_t = 0 : s10_pending = 0 : s10_rumble = 0 : s10_sum = 0 : s10_n = 0
+  ScStarsInit(1010)
+  For p = 0 To 3
+    s10_acc[p] = LpmAccProbe(p)
+    s10_press_n[p] = 0 : s10_rel_n[p] = 0
+  Next
+  LpmMouseBounds(LpmDisplayWidth(), LpmDisplayHeight())
+EndProcedure
+
+; The frame's read, called by the show's Input() in place of LpmPadRead:
+; odd frames (B) the blocking read, timed; even frames (A) the read started at
+; the end of the frame before, taken now, timed with its start.
+Procedure S10Read()
+  Protected t0.i, p.i
+  s10_t = s10_t + 1
+  ScQuiet()                                      ; (the HUD's sampler off while timed: the twin has none)
+  If s10_t & 1
+    If s10_pending : While LpmPadReadDone() = 0 : Wend : s10_pending = 0 : EndIf
+    t0 = LpmCpuCount()
+    LpmPadRead()
+    s10_us_b = ((LpmCpuCount() - t0) * 64) / 3000
+    t0 = LpmCpuCount()                          ; (A)'s first half: start the next frame's read
+    s10_pending = Bool(LpmPadReadAsync())
+    s10_async_ticks = LpmCpuCount() - t0
+  ElseIf s10_pending
+    t0 = LpmCpuCount()
+    While LpmPadReadDone() = 0 : Wend            ; (a frame later it has long arrived: one look)
+    t0 = LpmCpuCount() - t0
+    s10_pending = 0
+    If s10_t > 16 And t0 > 0                     ; the mean, as the twin's; its first frames are not in it either
+      s10_sum = s10_sum + t0 + s10_async_ticks : s10_n = s10_n + 1
+      s10_us_a = (s10_sum * 64) / (s10_n * 3000)
+    EndIf
+    If s10_n = 0 : s10_us_a = ((t0 + s10_async_ticks) * 64) / 3000 : EndIf
+  Else
+    LpmPadRead()                                 ; (the queue was full: a fresh read instead, not timed)
+  EndIf
+  ScLoud()
+  For p = 0 To 3
+    If LpmPadPressed(p) : s10_press_n[p] = s10_press_n[p] + 1 : EndIf
+    If LpmPadReleased(p) : s10_rel_n[p] = s10_rel_n[p] + 1 : EndIf
+  Next
+EndProcedure
+
+Procedure S10Update()
+  If LpmPadPressed(0) & #LPM_PAD_C_DOWN And s10_acc[0] = #LPM_ACC_RUMBLE
+    LpmRumble(0, 1) : s10_rumble = 20
+  EndIf
+  If s10_rumble > 0
+    s10_rumble = s10_rumble - 1
+    If s10_rumble = 0 : LpmRumble(0, 0) : EndIf
+  EndIf
+  sc_metric = s10_us_a : sc_metric2 = s10_us_b
+EndProcedure
+
+Global s10_s.s
+Procedure S10Kind(p.i)
+  Select LpmPadKind(p)
+    Case #LPM_PAD_CONTROLLER : s10_s = "controller"
+    Case #LPM_PAD_MOUSE : s10_s = "mouse"
+    Case #LPM_PAD_OTHER : s10_s = "other device"
+    Default : s10_s = "empty"
+  EndSelect
+EndProcedure
+Procedure S10Pak(p.i)
+  s10_s = ""
+  If LpmPadKind(p) <> #LPM_PAD_CONTROLLER : ProcedureReturn : EndIf
+  Select s10_acc[p]
+    Case #LPM_ACC_CPAK : s10_s = "Controller Pak"
+    Case #LPM_ACC_RUMBLE : s10_s = "Rumble Pak"
+    Case #LPM_ACC_TRANSFER : s10_s = "Transfer Pak"
+    Default : s10_s = "no pak"
+  EndSelect
+EndProcedure
+
+; One button's lamp: lit while held.
+Procedure S10Lamp(x.i, y.i, held.i)
+  If held
+    LpmRdpModeFlat(255, 200, 80, 90) : LpmRdpFillRect(x - 2, y - 2, x + 9, y + 9)     ; its glow
+    LpmRdpModeFlat(255, 210, 60, 255)
+  Else
+    LpmRdpModeFlat(50, 56, 80, 255)
+  EndIf
+  LpmRdpFillRect(x, y, x + 7, y + 7)
+EndProcedure
+
+; MOVIE QUALITY (2026-11-09): a living sky behind the four ports; each port's panel eases in after the one
+; to its left, its lines after it; a held button's lamp glows. The input itself is drawn as read - live, never
+; smoothed (a smoothed stick would be a late one).
+Global Dim s10_dy.i[4]                    ; each port's panel: the pixels it still sits below its place
+Procedure S10Draw()
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), p.i, x.i, y.i, b.i, k.i, cx.i, cy.i
+  Protected f.i = sc_scene_frame, e.d
+  ScBackdrop(w, h, f, $0A0A20, $242A58, $1C3A50, $06060E, $A8C8FF, 16)
+  For p = 0 To 3
+    x = ScAreaLeft() + p * 72 : y = ScAreaY(22)
+    e = ScIn(f, 2 + p * 6, 26)
+    s10_dy[p] = ScPanel(x, y, x + 70, ScAreaBottom() - 2, $1E2240, 240, $FFB030, e)
+    y = y + s10_dy[p]
+    If LpmPadKind(p) = #LPM_PAD_CONTROLLER
+      b = LpmPadButtons(p)
+      ; the sixteen buttons, two rows of eight: A B Z St U D L R / rst - L R Cu Cd Cl Cr
+      For k = 0 To 15
+        S10Lamp(x + 4 + (k & 7) * 9, y + 34 + (k >> 3) * 10, b & (1 << (15 - k)))
+      Next
+      ; the stick: a box and a dot
+      cx = x + 35 : cy = y + 95
+      LpmRdpModeFlat(50, 56, 80, 255)
+      LpmRdpFillRect(cx - 26, cy - 26, cx + 27, cy + 27)
+      LpmRdpModeFlat(120, 255, 160, 255)
+      LpmRdpFillRect(cx + (LpmPadStickX(p) * 24) / 128 - 2, cy - (LpmPadStickY(p) * 24) / 128 - 2, cx + (LpmPadStickX(p) * 24) / 128 + 3, cy - (LpmPadStickY(p) * 24) / 128 + 3)
+    EndIf
+  Next
+  ; a mouse's pointer, on any port that has one
+  For p = 0 To 3
+    If LpmPadKind(p) = #LPM_PAD_MOUSE
+      LpmRdpModeFlat(255, 255, 255, 255)
+      LpmRdpFillRect(LpmMouseX(p) - 1, LpmMouseY(p) - 4, LpmMouseX(p) + 2, LpmMouseY(p) + 5)
+      LpmRdpFillRect(LpmMouseX(p) - 4, LpmMouseY(p) - 1, LpmMouseX(p) + 5, LpmMouseY(p) + 2)
+    EndIf
+  Next
+  LpmRdpModeFlat(0, 0, 0, LpmT3dTrunc(170.0 * ScIn(f, 30, 20)))
+  LpmRdpFillRect(0, ScAreaY(168), w, ScAreaY(194))
+  ScTextFade(255)
+  For p = 0 To 3
+    x = ScAreaLeft() + p * 72 : y = ScAreaY(22) + s10_dy[p]
+    sc_text_alpha = ScRowA(f, 1 + p * 2)
+    ScText(sz_head, x + 4, ScTextY(sz_head, y + 12), "Port " + Str(p + 1), $FFD040)
+    S10Kind(p) : ScText(sz_small, x + 4, ScTextY(sz_small, y + 24), s10_s, $C8D0E0)
+    S10Pak(p) : ScText(sz_small, x + 4, ScTextY(sz_small, y + 142), s10_s, $A8D8FF)
+    If LpmPadKind(p) = #LPM_PAD_CONTROLLER
+      ScText(sz_small, x + 4, ScTextY(sz_small, y + 131), "dn " + Str(s10_press_n[p]) + " up " + Str(s10_rel_n[p]), $D0D0D0)
+    EndIf
+  Next
+  sc_text_alpha = ScRowA(f, 10)
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 178), "read not waited for: " + Str(s10_us_a) + " us (joypad_poll: " + ldref_n_pad_poll + ")", $A8FFA8)
+  ScTextC(sz_small, w / 2, ScTextY(sz_small, 190), "fresh read, waited: " + Str(s10_us_b) + " us (joybus_exec: " + ldref_n_pad_fresh + ")", $A8FFA8)   ; (libdragon's: sc_libdragon_ref.pmi)
+  If s10_acc[0] = #LPM_ACC_RUMBLE : ScTextR(sz_small, ScAreaRight(), ScTextY(sz_small, 162), "C-down: rumble", $FFD040) : EndIf
+  ScTextMode()
+  sc_step = 1
+EndProcedure
+
+Procedure S10Teardown()
+  If s10_pending : While LpmPadReadDone() = 0 : Wend : s10_pending = 0 : EndIf
+  If s10_rumble > 0 : LpmRumble(0, 0) : s10_rumble = 0 : EndIf
+EndProcedure

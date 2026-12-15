@@ -1,0 +1,652 @@
+; sc_s00_forge.n64 - the intro's (scene 0's) first act, THE FORGE: the PureMetal being's head emerges from darkness
+; above an anvil lit by forge glow - its two eyes of molten light ignite, the crown trace lights from the brow over
+; the crown, the broken gold halo turns slowly behind it, and hammer-strike sparks fly from the anvil. Then the
+; logo's act (sc_s00_intro.n64) plays as before.
+; Included by sc_runtime.pmi with the intro.
+;
+; THE MODELS come from Blender (the head, 850 triangles, and the anvil, 212), exported at build time to
+; models/pm_head.lpmv and
+; models/anvil.lpmv - polygons with their corner colours (each material's tint), UVs as S T for 64-texel textures,
+; grouped by texture kind, in parts (the head's body, and the halo about its own pivot). Set-up makes ONE lpm_t3d
+; MESH A (PART, KIND) with lpm_mesh - flat polygons, each corner its own lane, fanned - so each draw has one
+; texture. THE TEXTURES are the kinds' procedural textures (64 x 64: I4 tinted greys, CI4 for
+; the molten light), loaded from textures/<kind>_64.lpmt: TEXEL0 x SHADE, bilinear, perspective-correct.
+;
+; THE LIGHT: no fog in this act (the darkness is the lights'): one cycle. The lit frame (key, rim, the forge's
+; flickering point light, Blinn specular) draws the anvil, the head and the halo (its arcs are single planes,
+; turned to face the camera); the GLOW frame (no lighting) draws the eyes and the crown
+; trace with the colours the CPU writes into their lanes each picture - the molten mesh is made twice and the
+; pictures alternate, so the RSP never reads a copy being written.
+;
+; MEMORY (no Globals): the state, its tables and the per-picture budget's histograms at a fixed place in the
+; scene's own memory after the impact sound (#S00_FS, $80740000 + $9C600 ..), the frame and object blocks after
+; them (uncached: the RSP reads them); the .lpmv files, the textures and the meshes in the scene asset bank
+; (ScSceneAlloc), released by the switch with everything else. Nothing is kept after the scene.
+;
+; THE BUDGET, a picture at a time (S00FLog, both acts): for each picture's loop, the CPU's busy time against a
+; picture's 33,333 us, and the RSP's and the RDP's busy share of the loop's own 2 kHz samples; histograms per act.
+#S00_FS = #SC_SCENE_RAM + $9C600                     ; the state (S00Forge, 512 B)
+#S00_FTX = #S00_FS + $200                            ; the 8 textures: their .lpmt's address (8 B each)
+#S00_FD = #S00_FS + $240                             ; the draws: 12 x 32 B (mesh, kind, object, frame)
+#S00_FL = #S00_FS + $3C0                             ; the molten lanes' parameter (a byte a lane, 256 lanes)
+#S00_FTP = #S00_FS + $4C0                            ; the crown trace in 8 pieces: x y z (doubles) and the lanes, 32 B each
+#S00_HIST = #S00_FS + $600                           ; the budget's histograms: 2 acts x 3 units x 256 halfwords
+#S00_FB = (#SC_SCENE_RAM | $A0000000) + $9D800       ; frame and object blocks, two sets ($C00 each)
+#S00_FBK = $C00
+#S00_F_LIT = 0                                       ; (frames inside a set: the lit one, the glow's)
+#S00_F_GLOW = $600
+#S00_O_HEAD = $900                                   ; (objects inside a set)
+#S00_O_HALO = $960
+#S00_O_ANVIL = $9C0
+#S00_ND = 12                                         ; draw slots
+#S00_PV = 8                                          ; matrix slots: P x V, the head, the halo, the anvil
+#S00_MH = 9
+#S00_MHALO = 10
+#S00_MA = 11
+#S00_HEAD_Y = 5.3                                    ; the head's centre (m) above the ground, and behind the anvil
+#S00_HEAD_Z = -2.2
+#S00_HEAD_S = 1.15
+#S00_ANVIL_TOP = 2.61                                ; the anvil's face (m), its stump on the ground
+#S00_TINT_MOLTEN = $FFE5A6                           ; the molten material's colour (its "Col": 255 229 166)
+
+Declare S00FReport()
+
+Structure S00Piece Align #PB_Structure_AlignC     ; a piece of the crown trace (#S00_FTP): its lanes' mean, the lanes
+  x.d
+  y.d
+  z.d
+  n.i
+EndStructure
+
+Structure S00Forge Align #PB_Structure_AlignC
+  ok.i                    ; 1: every model, texture and mesh made
+  bad.i                   ; draws or texture loads refused (must stay 0)
+  nd.i                    ; draw slots made
+  molten.i                ; the molten mesh's two copies
+  molten1.i
+  mlanes.i                ; its vertex lanes (padded to 16)
+  ftris.i                 ; the act's model triangles a picture
+  halo_x.d                ; the halo's pivot (m, the model's axes)
+  halo_y.d
+  halo_z.d
+  sparks.i                ; spark streaks drawn this picture
+  lx.d                    ; last picture's projected head centre (the motion step)
+  ly.d
+  busy0.i                 ; the budget: the CPU's busy ticks and the sampler's totals at the last log
+  smp0.i
+  rsp0.i
+  rdp0.i
+  loops.i
+  n0.i                    ; pictures logged, a act each
+  n1.i
+  setup_us.i
+  pw.d                    ; the last projected point's clip w (S00FProj: its distance, for a glow's size)
+  glow.i                  ; the glow sprite (32 x 32 I8, in the asset bank)
+  eye0x.d                 ; the two eyes' centres (m, the head's model space)
+  eye0y.d
+  eye0z.d
+  eye1x.d
+  eye1y.d
+  eye1z.d
+EndStructure
+
+; e^x for x <= 0, as S00Exp (sc_s00_intro.n64)
+Procedure.d S00FExp(x.d)
+  Protected k.i, y.d = 1.0 + x / 1024.0
+  If y <= 0.0 : ProcedureReturn 0.0 : EndIf
+  For k = 1 To 10 : y = y * y : Next
+  ProcedureReturn y
+EndProcedure
+
+; A hash of (i, j) to 0 .. 1 (sparks and embers: their own, the same every run)
+Procedure.d S00FHash(i.i, j.i)
+  Protected h.i = (i * $8DA6B343 + j * $D8163841 + $9E3779B9) & $FFFFFFFF
+  h = h ! (h >> 15) : h = (h * $2C1B3C6D) & $FFFFFFFF : h = h ! (h >> 12) : h = (h * $297A2D39) & $FFFFFFFF : h = h ! (h >> 15)
+  ProcedureReturn (h & $FFFFFF) / 16777216.0
+EndProcedure
+
+; The nb bytes of a .lpmv name at at (a kind's 24, a part's 16) against name (zero padded)
+Procedure.i S00FSame(at.i, nb.i, name.s)
+  Protected i.i, c.i, n.i = Len(name)
+  For i = 0 To nb - 1
+    c = 0 : If i < n : c = PeekA(@name + i) & 255 : EndIf
+    If (PeekA(at + i) & 255) <> c : ProcedureReturn 0 : EndIf
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; The scene's texture number (0-7) of the .lpmv kind record at at, or -1 (a kind this scene has no texture for)
+Procedure.i S00FKind(at.i)
+  If S00FSame(at, 24, "chrome_brushed") : ProcedureReturn 0 : EndIf
+  If S00FSame(at, 24, "obsidian_gloss") : ProcedureReturn 1 : EndIf
+  If S00FSame(at, 24, "gold_brushed") : ProcedureReturn 2 : EndIf
+  If S00FSame(at, 24, "molten_glow") : ProcedureReturn 3 : EndIf
+  If S00FSame(at, 24, "forged_iron") : ProcedureReturn 4 : EndIf
+  If S00FSame(at, 24, "polished_steel") : ProcedureReturn 5 : EndIf
+  If S00FSame(at, 24, "end_grain") : ProcedureReturn 6 : EndIf
+  If S00FSame(at, 24, "bark") : ProcedureReturn 7 : EndIf
+  ProcedureReturn -1
+EndProcedure
+
+; Texture k's file into the asset bank: its address, or 0
+Procedure.i S00FTexLoad(k.i)
+  Protected a.i = ScSceneAlloc(2176), n.i
+  If a = 0 : ProcedureReturn 0 : EndIf
+  Select k
+    Case 0 : n = LpmFsLoad("textures/chrome_brushed_64.lpmt", a, 2176)
+    Case 1 : n = LpmFsLoad("textures/obsidian_gloss_64.lpmt", a, 2176)
+    Case 2 : n = LpmFsLoad("textures/gold_brushed_64.lpmt", a, 2176)
+    Case 3 : n = LpmFsLoad("textures/molten_glow_64.lpmt", a, 2176)
+    Case 4 : n = LpmFsLoad("textures/forged_iron_64.lpmt", a, 2176)
+    Case 5 : n = LpmFsLoad("textures/polished_steel_64.lpmt", a, 2176)
+    Case 6 : n = LpmFsLoad("textures/end_grain_64.lpmt", a, 2176)
+    Case 7 : n = LpmFsLoad("textures/bark_64.lpmt", a, 2176)
+  EndSelect
+  If n < 64 Or PeekL(a) <> $4C504D54 Or PeekL(a + 8) <> 64 Or PeekL(a + 12) <> 64 : ProcedureReturn 0 : EndIf   ; "LPMT", 64 x 64
+  ProcedureReturn a
+EndProcedure
+
+; One mesh from part p of the .lpmv at lv: its polygons of kind index kind (the file's), flat - each corner a lane,
+; each polygon fanned - made in the asset bank (uncached when unc: the molten copies, whose colours the CPU
+; writes each picture). The mesh, or 0.
+Procedure.i S00FMesh(lv.i, p.i, kind.i, unc.i)
+  Protected rec.i = lv + 32 + 32 * PeekL(lv + 20) + 36 * p, q.i, np.i, i.i, n.i, c.i, corners.i, tris.i, a.i, b.i
+  Protected area.i, bytes.i, nx.i, ny.i, nz.i, m.i
+  np = PeekL(rec + 28) : q = lv + PeekL(rec + 32)
+  For i = 1 To np                                   ; count the kind's corners and triangles
+    n = PeekA(q) & 255
+    If (PeekA(q + 3) & 255) = kind : corners = corners + n : tris = tris + n - 2 : EndIf
+    q = q + 12 + 14 * n
+  Next
+  If corners = 0 : ProcedureReturn 0 : EndIf
+  bytes = LpmMeshBytes(corners, tris)
+  area = ScSceneAlloc(bytes)
+  If area = 0 : ProcedureReturn 0 : EndIf
+  If unc : area = area | $A0000000 : EndIf
+  If LpmMeshBegin(area, bytes, 8) = 0 : ProcedureReturn 0 : EndIf      ; positions in 1/256 m: the model's unit a metre
+  q = lv + PeekL(rec + 32)
+  For i = 1 To np
+    n = PeekA(q) & 255
+    If (PeekA(q + 3) & 255) = kind
+      nx = PeekW(q + 4) : ny = PeekW(q + 6) : nz = PeekW(q + 8)
+      a = -1
+      For c = 0 To n - 1
+        b = q + 12 + 14 * c
+        m = LpmMeshVertex(PeekW(b), PeekW(b + 2), PeekW(b + 4), nx, ny, nz,
+                          ((PeekA(b + 6) & 255) << 16) | ((PeekA(b + 7) & 255) << 8) | (PeekA(b + 8) & 255), PeekW(b + 10), PeekW(b + 12))
+        If m < 0 : ProcedureReturn 0 : EndIf
+        If c = 0 : a = m : EndIf
+      Next
+      For c = 1 To n - 2
+        If LpmMeshTriangle(a, a + c, a + c + 1) = 0 : ProcedureReturn 0 : EndIf
+      Next
+    EndIf
+    q = q + 12 + 14 * n
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; A draw slot: mesh m, the scene's texture k, the object (0 head, 1 halo, 2 anvil), the frame (#S00_F_ offset)
+Procedure S00FSlot(m.i, k.i, ob.i, fr.i)
+  Protected *s.S00Forge = #S00_FS
+  Protected d.i = #S00_FD + *s\nd * 32
+  If m = 0 Or k < 0 Or *s\nd >= #S00_ND : *s\bad = *s\bad + 1 : ProcedureReturn : EndIf
+  PokeI(d, m) : PokeI(d + 8, k) : PokeI(d + 16, ob) : PokeI(d + 24, fr)
+  *s\nd = *s\nd + 1
+  *s\ftris = *s\ftris + PeekL(m + 24)
+EndProcedure
+
+; Every part and kind of the .lpmv at lv into draw slots; the halo's part (named "halo_pivot") is object 1
+Procedure.i S00FModel(lv.i, ob.i)
+  Protected *s.S00Forge = #S00_FS
+  Protected nk.i = PeekL(lv + 20), p.i, k.i, rec.i, t.i, o.i, m.i
+  If PeekL(lv) <> $4C504D56 Or PeekL(lv + 4) <> 2 Or PeekL(lv + 24) <> 64 : ProcedureReturn 0 : EndIf   ; "LPMV" 2, texsize 64
+  For p = 0 To PeekL(lv + 8) - 1
+    rec = lv + 32 + 32 * nk + 36 * p
+    o = ob
+    If S00FSame(rec, 16, "halo_pivot")                       ; the halo's part: about its pivot (its centre, 1/256 m)
+      o = 1
+      *s\halo_x = PeekL(rec + 16) / 256.0 : *s\halo_y = PeekL(rec + 20) / 256.0 : *s\halo_z = PeekL(rec + 24) / 256.0
+    EndIf
+    For k = 0 To nk - 1
+      t = S00FKind(lv + 32 + 32 * k)
+      If t = 3                                               ; the molten light: two copies, uncached, the glow frame
+        m = S00FMesh(lv, p, k, 1)
+        If m
+          *s\molten = m : *s\molten1 = S00FMesh(lv, p, k, 1) : *s\mlanes = PeekL(m + 20)
+          If *s\molten1 = 0 Or *s\mlanes > 256 : ProcedureReturn 0 : EndIf
+          *s\ftris = *s\ftris + PeekL(m + 24)
+        EndIf
+      Else
+        m = S00FMesh(lv, p, k, 0)
+        If m
+          S00FSlot(m, t, o, #S00_F_LIT)
+        EndIf
+      EndIf
+    Next
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; atan2(y, x) in radians (-pi .. pi): a polynomial for atan on [0, 1] (within 1e-5), the octant folded in
+Procedure.d S00FAtan2(y.d, x.d)
+  Protected ax.d = x, ay.d = y, z.d, z2.d, r.d
+  If ax < 0.0 : ax = -ax : EndIf
+  If ay < 0.0 : ay = -ay : EndIf
+  If ax = 0.0 And ay = 0.0 : ProcedureReturn 0.0 : EndIf
+  If ay > ax : z = ax / ay : Else : z = ay / ax : EndIf
+  z2 = z * z
+  r = z * (0.9998660 + z2 * (-0.3302995 + z2 * (0.1801410 + z2 * (-0.0851330 + z2 * 0.0208351))))
+  If ay > ax : r = 1.5707963267948966 - r : EndIf
+  If x < 0.0 : r = 3.141592653589793 - r : EndIf
+  If y < 0.0 : r = -r : EndIf
+  ProcedureReturn r
+EndProcedure
+
+; The molten lanes' parameter: 255 an eye's lane; else the crown trace's, 0 at the brow .. 254 at the back of the
+; crown (the angle round the head's centre in the model's front-up plane: N64 x is the model's front-back, -x
+; the face; y up). The eyes are off the head's middle (|z| > 4 cm), the trace on it.
+Procedure S00FLanes()
+  Protected *s.S00Forge = #S00_FS
+  Protected m.i = *s\molten, v.i, a.i, x.d, y.d, z.d, t.d, n0.i, n1.i
+  Protected *p.S00Piece
+  For v = 0 To *s\mlanes - 1
+    a = m + 80 + (v >> 3) * 192 + (v & 7) * 2
+    x = PeekW(a) / 256.0 : y = PeekW(a + 16) / 256.0 : z = PeekW(a + 32) / 256.0
+    If z > 0.04 Or z < -0.04
+      PokeB(#S00_FL + v, 255)
+      If z > 0.0
+        *s\eye0x = *s\eye0x + x : *s\eye0y = *s\eye0y + y : *s\eye0z = *s\eye0z + z : n0 = n0 + 1
+      Else
+        *s\eye1x = *s\eye1x + x : *s\eye1y = *s\eye1y + y : *s\eye1z = *s\eye1z + z : n1 = n1 + 1
+      EndIf
+    Else
+      ; from the brow (in front, -x, a little above the centre) up over the crown to the back (+x): the angle
+      ; of (x, y) about the head's centre, 0 at the brow's direction, ~pi at the back
+      t = S00FAtan2(y - 0.1, -x)              ; 0 straight in front, pi / 2 straight up
+      t = (t - 0.35) / 2.6 : If t < 0.0 : t = 0.0 : EndIf : If t > 0.996 : t = 0.996 : EndIf
+      PokeB(#S00_FL + v, LpmT3dTrunc(t * 255.0))
+      *p = #S00_FTP + (LpmT3dTrunc(t * 8.0) & 7) * 32             ; its piece of the trace: the mean of its lanes
+      *p\x = *p\x + x : *p\y = *p\y + y : *p\z = *p\z + z : *p\n = *p\n + 1
+    EndIf
+  Next
+  If n0 : *s\eye0x = *s\eye0x / n0 : *s\eye0y = *s\eye0y / n0 : *s\eye0z = *s\eye0z / n0 : EndIf
+  If n1 : *s\eye1x = *s\eye1x / n1 : *s\eye1y = *s\eye1y / n1 : *s\eye1z = *s\eye1z / n1 : EndIf
+  For v = 0 To 7
+    *p = #S00_FTP + v * 32
+    If *p\n : t = 1.0 / *p\n : *p\x = *p\x * t : *p\y = *p\y * t : *p\z = *p\z * t : EndIf
+  Next
+EndProcedure
+
+; THE GLOW SPRITE: 32 x 32 I8, (1 - r^2)^3 from its centre to 0 at its edge - made here (a few lines; 1 KB of
+; cartridge saved), in the asset bank, written uncached (the RDP reads it)
+Procedure.i S00FGlowSprite()
+  Protected a.i = ScSceneAlloc(1024), x.i, y.i, u.d, v.d, r.d
+  If a = 0 : ProcedureReturn 0 : EndIf
+  a = a | $A0000000
+  For y = 0 To 31
+    For x = 0 To 31
+      u = (x - 15.5) / 16.0 : v = (y - 15.5) / 16.0 : r = 1.0 - (u * u + v * v)
+      If r < 0.0 : r = 0.0 : EndIf
+      PokeB(a + y * 32 + x, LpmT3dTrunc(255.0 * r * r * r))
+    Next
+  Next
+  ProcedureReturn a
+EndProcedure
+
+Procedure S00FSetup()
+  Protected *s.S00Forge = #S00_FS
+  Protected i.i, hv.i, av.i, t0.i = LpmTicks()
+  For i = 0 To $600 / 8 - 1 : PokeI(#S00_FS + i * 8, 0) : Next
+  For i = 0 To 2 * 1536 / 4 - 1 : PokeL(#S00_HIST + i * 4, 0) : Next
+  *s\lx = -1.0 : *s\busy0 = sc_busy_all : *s\smp0 = sc_samples_all : *s\rsp0 = sc_rsp_all : *s\rdp0 = sc_rdp_all
+  For i = 0 To 7
+    PokeI(#S00_FTX + i * 8, S00FTexLoad(i))
+    If PeekI(#S00_FTX + i * 8) = 0 : ProcedureReturn : EndIf
+  Next
+  hv = ScSceneAlloc(48 * 1024) : av = ScSceneAlloc(12 * 1024)
+  If hv = 0 Or av = 0 : ProcedureReturn : EndIf
+  If LpmFsLoad("models/pm_head.lpmv", hv, 48 * 1024) < 64 Or LpmFsLoad("models/anvil.lpmv", av, 12 * 1024) < 64 : ProcedureReturn : EndIf
+  If S00FModel(av, 2) = 0 Or S00FModel(hv, 0) = 0 : ProcedureReturn : EndIf
+  If *s\molten = 0 Or *s\nd <> 8 Or *s\bad : ProcedureReturn : EndIf      ; draws: the anvil 4, the head 3, the halo 1
+  S00FLanes()
+  *s\glow = S00FGlowSprite()
+  If *s\glow = 0 : ProcedureReturn : EndIf
+  *s\setup_us = LpmMicrosFromTicks(LpmTicks() - t0)
+  *s\ok = 1
+EndProcedure
+
+; ---- THE BUDGET, a picture at a time ----
+; Called at the start of each picture's loop, for the loop since the last call (one picture's work at 30 fps):
+; the CPU's busy time (the runtime's busy ticks, its waits excluded) as % of a picture's 33,333 us, and the RSP's
+; and the RDP's busy share of that window's own 2 kHz samples (the show's sampler: RSP running, RDP command
+; buffer busy) - each into act's histogram (0 - 255). The first 4 loops of the scene are left out (the set-up's).
+Procedure S00FLog(act.i)
+  Protected *s.S00Forge = #S00_FS
+  Protected busy.i, c.i, smp.i, h.i
+  busy = LpmMicrosFromTicks(sc_busy_all - *s\busy0) : *s\busy0 = sc_busy_all
+  smp = sc_samples_all - *s\smp0 : *s\smp0 = sc_samples_all
+  *s\loops = *s\loops + 1
+  h = #S00_HIST + act * 1536
+  If (*s\loops & 31) = 0 : S00FReport() : EndIf
+  If *s\loops <= 4 Or smp <= 0
+    *s\rsp0 = sc_rsp_all : *s\rdp0 = sc_rdp_all
+    ProcedureReturn
+  EndIf
+  c = ((sc_rsp_all - *s\rsp0) * 100 + (smp >> 1)) / smp : If c > 255 : c = 255 : EndIf
+  PokeW(h + 512 + c * 2, PeekW(h + 512 + c * 2) + 1)
+  c = ((sc_rdp_all - *s\rdp0) * 100 + (smp >> 1)) / smp : If c > 255 : c = 255 : EndIf
+  PokeW(h + 1024 + c * 2, PeekW(h + 1024 + c * 2) + 1)
+  *s\rsp0 = sc_rsp_all : *s\rdp0 = sc_rdp_all
+  c = (busy * 3 + 500) / 1000 : If c > 255 : c = 255 : EndIf
+  PokeW(h + c * 2, PeekW(h + c * 2) + 1)
+  If act : *s\n1 = *s\n1 + 1 : Else : *s\n0 = *s\n0 + 1 : EndIf
+EndProcedure
+
+; The histograms written out: mean, 99th percentile and maximum, per act and unit (CPU, RSP, RDP), with the
+; pictures logged a act and the forge's state, triangles and set-up time.
+; A LATER VISIT (the show going round) replaces the figures only once it has logged at least as many pictures as
+; the visit already reported - a run that ends inside the intro's second visit keeps the whole first visit's.
+Procedure S00FReport()
+  Protected *s.S00Forge = #S00_FS
+  Protected act.i, m.i, c.i, n.i, sum.i, x.i, cum.i, p99.i, mx.i, h.i
+  If *s\n0 + *s\n1 < PeekL(#SC_REPORT + $10E8) + PeekL(#SC_REPORT + $10EC) : ProcedureReturn : EndIf
+  For act = 0 To 1
+    For m = 0 To 2
+      h = #S00_HIST + act * 1536 + m * 512
+      n = 0 : sum = 0 : mx = 0
+      For c = 0 To 255
+        x = PeekW(h + c * 2) & $FFFF
+        If x : n = n + x : sum = sum + x * c : mx = c : EndIf
+      Next
+      p99 = 0 : cum = 0
+      For c = 0 To 255
+        cum = cum + (PeekW(h + c * 2) & $FFFF)
+        If cum * 100 >= n * 99 : p99 = c : Break : EndIf
+      Next
+      If n : sum = sum * 100 / n : EndIf
+      If sum > $FFFF : sum = $FFFF : EndIf
+      PokeL(#SC_REPORT + $10D0 + act * 12 + m * 4, sum | (p99 << 16) | (mx << 24))
+    Next
+  Next
+  PokeL(#SC_REPORT + $10E8, *s\n0) : PokeL(#SC_REPORT + $10EC, *s\n1)
+  PokeL(#SC_REPORT + $10F0, *s\ok | (*s\bad << 1))
+  PokeL(#SC_REPORT + $10F4, *s\ftris) : PokeL(#SC_REPORT + $10F8, *s\setup_us)
+EndProcedure
+
+; 1 when the forge act was made and nothing it drew or loaded was refused
+Procedure.i S00FHealthy()
+  Protected *s.S00Forge = #S00_FS
+  ProcedureReturn Bool(*s\ok = 1 And *s\bad = 0)
+EndProcedure
+
+; ---- THE LOOK ----
+; (x, y, z) in the world through slot PV (P x V): the screen's pixel (s00_px, s00_py, the intro's), 0 when behind
+; the camera
+Procedure.i S00FProjK(k.i, x.d, y.d, z.d)
+  Protected *s.S00Forge = #S00_FS
+  Protected cx.d, cy.d, cw.d
+  cx = LpmT3dM(k, 0, 0) * x + LpmT3dM(k, 0, 1) * y + LpmT3dM(k, 0, 2) * z + LpmT3dM(k, 0, 3)
+  cy = LpmT3dM(k, 1, 0) * x + LpmT3dM(k, 1, 1) * y + LpmT3dM(k, 1, 2) * z + LpmT3dM(k, 1, 3)
+  cw = LpmT3dM(k, 3, 0) * x + LpmT3dM(k, 3, 1) * y + LpmT3dM(k, 3, 2) * z + LpmT3dM(k, 3, 3)
+  If cw < 0.5 : ProcedureReturn 0 : EndIf
+  *s\pw = cw
+  s00_px = (cx / cw * 0.5 + 0.5) * LpmDisplayWidth()
+  s00_py = (0.5 - cy / cw * 0.5) * LpmDisplayHeight()
+  ProcedureReturn 1
+EndProcedure
+Procedure.i S00FProj(x.d, y.d, z.d)
+  ProcedureReturn S00FProjK(#S00_PV, x, y, z)
+EndProcedure
+
+; A streak from (x0, y0) to (x1, y1) on the screen, w pixels wide, colour c1 at its head fading to c0 at its tail
+Procedure S00FStreak(x0.d, y0.d, x1.d, y1.d, w.d, c0.i, c1.i)
+  Protected dx.d = x1 - x0, dy.d = y1 - y0, l.d, nx.d, ny.d
+  Protected ax.i, ay.i, bx.i, by.i, cx.i, cy.i, ex.i, ey.i
+  l = LpmT3dSqrt(dx * dx + dy * dy)
+  If l < 0.5 : dx = 0.5 : dy = 0.0 : l = 0.5 : EndIf
+  nx = -dy / l * w * 0.5 : ny = dx / l * w * 0.5
+  If x1 < -8.0 Or y1 < -8.0 Or x1 > LpmDisplayWidth() + 8.0 Or y1 > LpmDisplayHeight() + 8.0 : ProcedureReturn : EndIf
+  If x0 < -40.0 Or y0 < -40.0 Or x0 > LpmDisplayWidth() + 40.0 Or y0 > LpmDisplayHeight() + 40.0 : ProcedureReturn : EndIf
+  ax = LpmT3dTrunc(x0 + nx) : ay = LpmT3dTrunc(y0 + ny) : bx = LpmT3dTrunc(x0 - nx) : by = LpmT3dTrunc(y0 - ny)
+  cx = LpmT3dTrunc(x1 + nx + dx / l) : cy = LpmT3dTrunc(y1 + ny + dy / l)
+  ex = LpmT3dTrunc(x1 - nx + dx / l) : ey = LpmT3dTrunc(y1 - ny + dy / l)
+  LpmRdpShadeTriangle(ax, ay, c0, cx, cy, c1, bx, by, c0)
+  LpmRdpShadeTriangle(bx, by, c0, cx, cy, c1, ex, ey, c1)
+EndProcedure
+
+; A spark's colour by its age 0 .. 1 (cooling: white-yellow, orange, red, dark), times a fade
+Procedure.i S00FHeat(a.d, fade.d)
+  Protected c.i
+  If a < 0.25
+    c = ScMix($FFF4C8, $FFA032, a / 0.25)
+  ElseIf a < 0.65
+    c = ScMix($FFA032, $C83008, (a - 0.25) / 0.4)
+  Else
+    c = ScMix($C83008, $200400, (a - 0.65) / 0.35)
+  EndIf
+  ProcedureReturn ScMix(0, c, fade)
+EndProcedure
+
+; THE SPARKS: hammer-strike bursts from the anvil's face (fields 70, 150, 230, 310: 24 sparks each, thrown up and
+; out, under gravity, cooling as they fly, drawn as streaks from where they were 1/40 s before), and embers
+; rising slowly in the forge's heat. All a function of the field f and a seed: no state.
+Procedure S00FSparks(f.i, fade.d)
+  Protected *s.S00Forge = #S00_FS
+  Protected b.i, i.i, tb.i, t.d, life.d, vx.d, vy.d, vz.d, x.d, y.d, z.d, t0.d, hx.d, hy.d, a.d, ph.d
+  *s\sparks = 0
+  LpmRdpModeShade()
+  For b = 0 To 3
+    tb = 70 + 80 * b
+    If f >= tb And f < tb + 75
+      For i = 0 To 23
+        life = 0.55 + 0.6 * S00FHash(i, b * 7 + 1)
+        t = (f - tb) / 60.0
+        If t < life
+          vx = (S00FHash(i, b * 7 + 2) - 0.5) * 6.0 : vy = 2.2 + 3.4 * S00FHash(i, b * 7 + 3) : vz = (S00FHash(i, b * 7 + 4) - 0.3) * 4.0
+          t0 = t - 0.025 : If t0 < 0.0 : t0 = 0.0 : EndIf
+          x = 0.15 + vx * t0 : y = #S00_ANVIL_TOP + 0.02 + vy * t0 - 4.9 * t0 * t0 : z = vz * t0
+          If S00FProj(x, y, z)
+            hx = s00_px : hy = s00_py
+            x = 0.15 + vx * t : y = #S00_ANVIL_TOP + 0.02 + vy * t - 4.9 * t * t : z = vz * t
+            If S00FProj(x, y, z)
+              a = t / life
+              S00FStreak(hx, hy, s00_px, s00_py, 1.6, S00FHeat(a + 0.2, fade * 0.6), S00FHeat(a, fade))
+              *s\sparks = *s\sparks + 1
+            EndIf
+          EndIf
+        EndIf
+      Next
+    EndIf
+  Next
+  ; the embers: 20, each rising 6 s from below the anvil's face, swaying, glowing and dimming
+  For i = 0 To 19
+    ph = S00FHash(i, 91) * 360.0
+    t = (f + ph) / 360.0 : t = t - LpmT3dTrunc(t)                  ; 0 .. 1 of its rise
+    x = (S00FHash(i, 92) - 0.5) * 3.2 + 0.25 * LpmT3dSin(f * 0.02 + i)
+    y = 0.6 + 4.8 * t
+    z = (S00FHash(i, 93) - 0.5) * 2.0 + 0.6
+    a = LpmT3dSin(t * 3.14159) * (0.5 + 0.5 * LpmT3dSin(f * 0.15 + i * 1.7))
+    If S00FProj(x, y, z)
+      hx = s00_px : hy = s00_py
+      If S00FProj(x - 0.02, y - 0.06, z)
+        S00FStreak(s00_px, s00_py, hx, hy, 1.4, ScMix(0, $A02804, a * fade), ScMix(0, $FF8C28, a * fade))
+        *s\sparks = *s\sparks + 1
+      EndIf
+    EndIf
+  Next
+EndProcedure
+
+; The molten lanes' colours for this picture into copy m: the eyes at level eye, the trace lit from the brow to
+; sweep (0 .. 1.15) with a soft front; each the molten tint times its level (lane rows 6-8: R G B)
+Procedure S00FGlow(m.i, eye.d, sweep.d, fade.d)
+  Protected *s.S00Forge = #S00_FS
+  Protected v.i, a.i, p.i, l.d, r.i, g.i, b.i
+  For v = 0 To *s\mlanes - 1
+    p = PeekA(#S00_FL + v) & 255
+    If p = 255
+      l = eye
+    Else
+      l = ScEase((sweep - p / 255.0) / 0.12)
+      l = l * (0.85 + 0.15 * LpmT3dSin(sweep * 40.0 - p * 0.2))
+    EndIf
+    l = l * fade : If l > 1.0 : l = 1.0 : EndIf : If l < 0.0 : l = 0.0 : EndIf
+    r = LpmT3dTrunc(255.0 * l) : g = LpmT3dTrunc(229.0 * l) : b = LpmT3dTrunc(166.0 * l)
+    a = m + 80 + (v >> 3) * 192 + 6 * 16 + (v & 7) * 2
+    PokeW(a, r) : PokeW(a + 16, g) : PokeW(a + 32, b)
+  Next
+EndProcedure
+
+; THE MOLTEN LIGHT'S GLOW: a soft sprite blended over the picture at each eye and along the lit crown trace, sized
+; by its distance - the light spilling past the thin slits and the trace's line, as a lens shows a bright source.
+; Its colour is the light's (the primitive colour), its alpha the sprite's falloff times the light's level; "over"
+; blending (an added glow would overflow the blender on the bright chrome). Through slot 0: P x V x the head.
+Procedure S00FGlowAt(x.d, y.d, z.d, rm.d, rgb.i, l.d)
+  Protected *s.S00Forge = #S00_FS
+  Protected r.i, d.i
+  If l < 0.02 Or S00FProjK(0, x, y, z) = 0 : ProcedureReturn : EndIf
+  r = LpmT3dTrunc(rm * LpmT3dM(#S00_P, 1, 1) * LpmDisplayHeight() * 0.5 / *s\pw) + 2
+  If r > 90 : r = 90 : EndIf
+  d = 16384 / r                                       ; 32 texels over 2r pixels, in 5.10
+  If l > 1.0 : l = 1.0 : EndIf
+  LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, LpmT3dTrunc(235.0 * l))
+  LpmRdpTextureRect(LpmT3dTrunc(s00_px) - r, LpmT3dTrunc(s00_py) - r, LpmT3dTrunc(s00_px) + r, LpmT3dTrunc(s00_py) + r, 0, 0, d, d)
+EndProcedure
+
+Procedure S00FGlows(eye.d, sweep.d, out.d)
+  Protected *s.S00Forge = #S00_FS
+  Protected i.i, l.d
+  Protected *p.S00Piece
+  If (eye < 0.02 And sweep < 0.02) Or out < 0.02 : ProcedureReturn : EndIf
+  If LpmRdpLoadTexture(*s\glow, 32, 32, #LPM_TEX_I8) = 0 : *s\bad = *s\bad + 1 : ProcedureReturn : EndIf
+  LpmRdpOtherModes(#LPM_RDP_1CYCLE | #LPM_RDP_BILERP, #LPM_RDP_BLEND_ALPHA)
+  LpmRdpSetCombine1(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmT3dMul(0, #S00_PV, #S00_MH)
+  S00FGlowAt(*s\eye0x, *s\eye0y, *s\eye0z, 0.34, $FFB050, eye * out * 0.8)
+  S00FGlowAt(*s\eye1x, *s\eye1y, *s\eye1z, 0.34, $FFB050, eye * out * 0.8)
+  For i = 0 To 7
+    *p = #S00_FTP + i * 32
+    If *p\n
+      l = ScEase((sweep - (i + 0.5) / 8.0) / 0.12) * 0.5 * out
+      S00FGlowAt(*p\x, *p\y, *p\z, 0.18, $FFC070, l)
+    EndIf
+  Next
+EndProcedure
+
+; One draw slot's draw: its texture loaded (the molten's palette with it), the mode, then the mesh
+Procedure S00FDraw1(set.i, m.i, k.i, ob.i, fr.i)
+  Protected *s.S00Forge = #S00_FS
+  Protected t.i = PeekI(#S00_FTX + k * 8), h.i, fmt.i = PeekL(t + 4) | #LPM_TEX_WRAP
+  If PeekL(t + 24) : LpmRdpLoadPalette(t + PeekL(t + 24), 0, 16) : EndIf
+  h = LpmRdpLoadTexture(t + PeekL(t + 16), 64, 64, fmt)
+  If h = 0 : *s\bad = *s\bad + 1 : ProcedureReturn : EndIf
+  LpmRdpMode3D(1, 1, 0)
+  LpmRspqRdpFlush(s00_rq)
+  If LpmT3dTexture(h) = 0 : *s\bad = *s\bad + 1 : EndIf
+  If LpmT3dDrawObject(s00_rq, set + fr, set + ob, m) = 0 : *s\bad = *s\bad + 1 : EndIf
+EndProcedure
+
+; THE FORGE ACT's picture at field f (0 .. #S00_A - 1). k: the block set (the intro's alternation).
+Procedure S00FDraw(f.i, k.i)
+  Protected *s.S00Forge = #S00_FS
+  Protected w.i = LpmDisplayWidth(), h.i = LpmDisplayHeight(), set.i = #S00_FB + k * #S00_FBK, i.i, d.i, ob.i
+  Protected e.d, fg.d, fl.d, kh.d, out.d, eye.d, sweep.d, ex.d, ey.d, ez.d, tx.d, ty.d, tz.d, halo.d, g.d, dx.d, dy.d, st.d
+  If *s\ok = 0
+    LpmRdpModeFill(LpmRgb16(6, 4, 4)) : LpmRdpFillRect(0, 0, w, h)
+    ScTextMode()
+    ScText(sz_body, ScAreaLeft(), ScTextY(sz_body, 60), "the forge could not start (its models or textures)", $FF8080)
+    ProcedureReturn
+  EndIf
+  ; THE TIMELINE: the forge's glow up; the camera's crane; the head's light; the eyes; the trace; the fade out
+  out = 1.0 - ScEase((f - 372) / 44.0)
+  fg = ScEase(f / 70.0) * out
+  fl = 0.80 + 0.10 * LpmT3dSin(f * 0.21) + 0.06 * LpmT3dSin(f * 0.537 + 1.3) + 0.04 * LpmT3dSin(f * 1.31 + 0.4) + 0.06 * (S00FHash(f >> 1, 77) - 0.5)
+  For i = 0 To 3                                      ; each strike flashes the forge's light
+    d = f - (70 + 80 * i)
+    If d >= 0 And d < 20 : fl = fl + 0.6 * S00FExp(-d / 4.0) : EndIf
+  Next
+  kh = ScEase((f - 110) / 150.0) * out
+  eye = 0.0
+  If f >= 228
+    eye = ScEase((f - 252) / 24.0)
+    If f < 252 And (S00FHash(f >> 1, 55) > 0.55 Or f > 246) : eye = 0.35 + 0.4 * S00FHash(f, 56) : EndIf   ; the ignition's flicker
+    eye = eye * (0.92 + 0.08 * LpmT3dSin(f * 0.09))
+  EndIf
+  sweep = 1.15 * ScEase((f - 276) / 60.0)
+  halo = f * 0.1                                      ; degrees: 6 a second
+  ; THE CAMERA: one eased crane (a cubic curve for the eye and one for its target) from the anvil's face, up and
+  ; back until the head is over the anvil, then in to the face as the eyes ignite; then a slow push. The target
+  ; sits a little below what it frames, so the subject is above the caption band.
+  e = ScEase((f - 16) / 330.0)
+  ex = S00Bezier(1.1, 0.6, 0.2, 0.0, e) : ey = S00Bezier(2.9, 3.4, 4.8, 5.2, e) : ez = S00Bezier(3.4, 9.5, 7.2, 3.5, e)
+  tx = S00Bezier(0.1, 0.0, 0.0, 0.0, e) : ty = S00Bezier(2.5, 3.6, 4.9, 4.95, e) : tz = S00Bezier(0.0, -0.5, -2.0, -2.2, e)
+  ez = ez - 0.25 * ScEase((f - 340) / 80.0)
+  ex = ex + 0.025 * LpmT3dSin(f * 0.0310 + 1.3) + 0.010 * LpmT3dSin(f * 0.0730)
+  ey = ey + 0.018 * LpmT3dSin(f * 0.0270 + 0.4) + 0.008 * LpmT3dSin(f * 0.0890 + 2.2)
+  ; THE BACKGROUND: dark, warmed from below by the forge
+  g = fg * fl
+  ScSky(w, h, LpmT3dTrunc(h * 0.62), ScMix($020206, $05060E, kh), ScMix($040306, $1E0C04, g * 0.8), ScMix($060304, $3A1606, g * 0.9))
+  If s00_fence(k) : LpmRspqWait(s00_fence(k)) : EndIf
+  ; THE MATRICES
+  LpmT3dViewport(0, 0, w, h)
+  LpmT3dPerspective(#S00_P, 50.0, w / (h * 1.0), 1.0, 60.0)
+  LpmT3dLookAt(#S00_V, ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+  LpmT3dMul(#S00_PV, #S00_P, #S00_V)
+  LpmT3dIdentity(#S00_MA)                             ; the anvil: its stump on the ground, its horn to the right
+  LpmT3dTranslate(#S00_MA, 0.0, 1.85, 0.0)
+  LpmT3dRotate(#S00_MA, 90.0, 0.0, 1.0, 0.0)
+  LpmT3dTranslate(#S00_MA, 0.0, 0.0, -2.61)
+  LpmT3dIdentity(#S00_MH)                             ; the head: above and behind it, facing the camera, rising a little
+  LpmT3dTranslate(#S00_MH, 0.0, #S00_HEAD_Y - 0.35 * (1.0 - kh) + 0.04 * LpmT3dSin(f * 0.018), #S00_HEAD_Z)
+  LpmT3dScale(#S00_MH, #S00_HEAD_S, #S00_HEAD_S, #S00_HEAD_S)
+  LpmT3dRotate(#S00_MH, 90.0 + 3.0 * LpmT3dSin(f * 0.011), 0.0, 1.0, 0.0)
+  LpmT3dCopy(#S00_MHALO, #S00_MH)                     ; the halo: about its own pivot, turning in its plane
+  LpmT3dTranslate(#S00_MHALO, *s\halo_x, *s\halo_y, *s\halo_z)
+  LpmT3dRotate(#S00_MHALO, 180.0, 0.0, 1.0, 0.0)     ; (its arcs' faces toward the camera: lit from the front, culled behind)
+  LpmT3dRotate(#S00_MHALO, halo, 1.0, 0.0, 0.0)
+  ; the motion step: the head's centre on the screen against the last picture
+  If S00FProj(0.0, #S00_HEAD_Y, #S00_HEAD_Z)
+    If *s\lx >= 0.0
+      dx = s00_px - *s\lx : dy = s00_py - *s\ly : st = dx * dx + dy * dy
+      sc_step = 0 : While sc_step * sc_step < st And sc_step < 4000 : sc_step = sc_step + 1 : Wend
+    EndIf
+    *s\lx = s00_px : *s\ly = s00_py
+  EndIf
+  ; THE LIGHTS (world space): the key (cool, upper left, in front), the rim (cyan, behind and right), the forge
+  ; (a warm point light low in front of the anvil, flickering), a whisper of ambient
+  LpmT3dAmbient(0.04 + 0.06 * kh, 0.04 + 0.06 * kh, 0.05 + 0.08 * kh)
+  LpmT3dShininess(48)
+  LpmT3dLightDir(0, -0.6, 0.55, 0.6, 0.62 * kh, 0.66 * kh, 0.74 * kh, 0.95 * kh, 0.97 * kh, 1.0 * kh)
+  LpmT3dLightDir(1, 0.6, 0.35, -0.75, 0.10 * kh, 0.30 * kh, 0.42 * kh, 0.30 * kh, 0.75 * kh, 0.95 * kh)
+  LpmT3dLightPoint(2, 0.3, 1.1, 1.8, 1.5 * g, 0.68 * g, 0.20 * g, 1.0 * g, 0.6 * g, 0.28 * g, 1.0, 0.25)
+  LpmT3dLights(3)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_LIGHT | #T3D_F_SPEC)
+  LpmT3dFrame(set + #S00_F_LIT, #S00_P, #S00_V)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(set + #S00_F_GLOW, #S00_P, #S00_V)
+  LpmT3dObject(set + #S00_O_HEAD, #S00_MH)
+  LpmT3dObject(set + #S00_O_HALO, #S00_MHALO)
+  LpmT3dObject(set + #S00_O_ANVIL, #S00_MA)
+  ; the molten light's colours, into the copy this picture draws (the other may still be in the RSP's hands)
+  d = *s\molten : If k : d = *s\molten1 : EndIf
+  S00FGlow(d, eye, sweep, out)
+  ; THE RDP: Z cleared, then the draws (each its texture), then the sparks over them
+  LpmRdpZBuffer(#S00_ZB)
+  LpmRdpZClear()
+  LpmRdpDepth(#LPM_Z_ON)
+  For i = 0 To *s\nd - 1
+    ob = PeekI(#S00_FD + i * 32 + 16)
+    If ob = 1 : ob = #S00_O_HALO : ElseIf ob = 2 : ob = #S00_O_ANVIL : Else : ob = #S00_O_HEAD : EndIf
+    S00FDraw1(set, PeekI(#S00_FD + i * 32), PeekI(#S00_FD + i * 32 + 8), ob, PeekI(#S00_FD + i * 32 + 24))
+  Next
+  S00FDraw1(set, d, 3, #S00_O_HEAD, #S00_F_GLOW)
+  LpmT3dTexture(0)
+  lpm_rdp_pipe = 1 : lpm_rdp_cycle = -1
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpSyncPipe()
+  If f < 400 : S00FSparks(f, out * ScEase(f / 40.0)) : EndIf
+  S00FGlows(eye, sweep, out)
+  s00_fence(k) = LpmRspqRdpFlush(s00_rq)
+  sc_metric = *s\ftris + *s\sparks * 2
+EndProcedure
