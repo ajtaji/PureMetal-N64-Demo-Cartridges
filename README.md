@@ -20,7 +20,8 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`TrueTypeDemo.z64`](cartridges/TrueTypeDemo.z64) | **TrueType on the Nintendo 64** - Lato Regular converted into glyph pages at build time, then drawn by the RDP as textures blended over the picture. The smallest example of text in a PureMetal cartridge. |
 | [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
-| [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. Done on VR4300 revision 1.0; **results from other CPU revisions wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridge-on-a-console).** |
+| [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
+| [`RspFuzz2.z64`](cartridges/RspFuzz2.z64) | **RSP Undefined Opcode Fuzz** - the second measurement: it runs the 221 RSP instruction forms outside the vector opcodes that no manual defines, 3116 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
 
 <p>
 <img src="screenshots/puremetal-demo-1.png" width="320" alt="PureMetal Demo">
@@ -48,63 +49,67 @@ RDRAM, the PI, SI, VI and AI, the RSP and the RDP, and the SummerCart64. Each is
 its evidence, and each is set against what public sources say: it confirms them, contradicts them, or covers
 what they do not document. It is signed like the cartridges (`.cat` beside it).
 
-## Help wanted: run the RSP fuzz cartridge on a console
+## Help wanted: run the RSP fuzz cartridges on a console
 
-<img src="screenshots/rsp-fuzz.png" width="320" alt="RSP Reserved Opcode Fuzz">
+<img src="screenshots/rsp-fuzz.png" width="480" alt="RspFuzz finished, photographed on a Nintendo 64">
 
-The RSP's vector unit has 64 function codes and 21 of them are undocumented
-(VSUT, VADDB, VSUBB, VACCB, VSUCB, VSAD, VSAC, VSUM, V30, V31, V46, V47, VNOP,
-VEXTT, VEXTQ, VEXTN, V59, VINST, VINSQ, VINSN, VNULL). No game uses them.
-`RspFuzz.z64` measures them: each opcode on four cases (edge values and random
-ones) in every element mode, once on its own and once straight after a
-multiply (the pipeline matters), recording vd, the whole accumulator before
-and after, and VCO/VCC/VCE.
+Two cartridges measure what a real Nintendo 64's RSP does with instructions that
+no manual defines. **If you have a console and a flash cartridge, please run both
+and send the results.** Every console helps, above all one whose finished screen
+names other chips than the photo above.
 
-**Done on real hardware for VR4300 revision 1.0** (PRId `$0B10`): all 2944
-cases ran on an NTSC console and gave `END EBAE6B50`. **Revision 1.0 results
-are no longer needed.**
+- [`RspFuzz.z64`](cartridges/RspFuzz.z64) - the vector unit's 21 undocumented
+  opcodes, 2944 cases.
+- [`RspFuzz2.z64`](cartridges/RspFuzz2.z64) - the 221 undefined forms of all the
+  other instructions, 3116 cases.
 
-**What is wanted now: a run on any other CPU revision.** The cartridge shows
-the revision at the bottom right of its screen, for example
-`VR4300 PRId $0B10` over `revision 1.0`, and prints the same line first in
-its log. If yours says anything other than revision 1.0, please run it.
+### How to run them (SummerCart64)
 
-**What it needs:** a console and a flash cartridge. It runs for about five
-seconds and then shows each opcode's CRC-32, the total (`ALL`), and
-**RESULTS SAVED** at the top right.
+No controller is needed. Do this once for each cartridge:
 
-### Getting the results file from a SummerCart64
+1. Copy the `.z64` file to the SD card, for example to its root folder.
+2. Start the console, pick the file in the SummerCart64 menu and run it.
+3. Wait some seconds for the finished screen: `CASES 2944 OF 2944` (RspFuzz) or
+   `CASES 3116 OF 3116` (RspFuzz2), and **RESULTS SAVED** at the top right.
+4. Take a photo of the screen.
+5. Leave it a few more seconds - the SummerCart64 writes the save to the SD card
+   about a second after the cartridge's last write - then switch off.
 
-The cartridge writes its results to the cartridge's save memory (SRAM), and
-the SummerCart64 stores that on the SD card as the cartridge's save file.
+Should RspFuzz2 ask you to switch off and on again, please do: it goes on where it
+stopped.
 
-1. Copy `RspFuzz.z64` to the SD card, for example to its root folder.
-2. Start the console, pick `RspFuzz.z64` in the SummerCart64 menu and run it.
-3. Wait for the finished screen: `CASES 2944 OF 2944`, the `ALL` line and
-   **RESULTS SAVED**.
-4. Leave it a few more seconds - the SummerCart64 writes the save to the SD
-   card about a second after the cartridge's last write - then switch off
-   (or press Reset to go back to the menu).
-5. On the SD card the file is `RspFuzz.sav`, in a folder named `saves` beside
-   the ROM: with the ROM in the root folder, `/saves/RspFuzz.sav`. If the
-   menu's saves-folder setting (`use_saves_folder` in its `config.ini`) has
-   been turned off, it is `RspFuzz.sav` beside the ROM instead.
+**The results file** is on the SD card, in a folder named `saves` beside the ROM:
+with the ROM in the root folder, `/saves/RspFuzz.sav` and `/saves/RspFuzz2.sav`. If
+the menu's saves-folder setting (`use_saves_folder` in its `config.ini`) has been
+turned off, the file is beside the ROM instead.
 
-**With `sc64deployer`** (the SummerCart64's USB tool):
+**Over USB instead,** with `sc64deployer`, the SummerCart64's tool:
 
     sc64deployer upload RspFuzz.z64
-    sc64deployer debug --isv 0x03FF0000 > rspfuzz-log.txt
     sc64deployer download save RspFuzz.sav
 
-`upload` reads the save type (SRAM) from the ROM header. `debug` with the
-IS-Viewer at ROM offset `0x3FF0000` captures the full log. Stop it once the
-screen says RESULTS SAVED, then `download save` writes the results file.
+Run the second line once the screen says RESULTS SAVED. For RspFuzz2, the same with
+its name.
 
-**What to send back** (an [Issue](../../issues) is perfect):
+### How to send the results
 
-- **`RspFuzz.sav`** - the results file.
-- **A photo of the finished screen.**
-- **The log**, if you captured one.
+Open an [Issue](../../issues) here and attach:
+
+- **`RspFuzz.sav`** and **`RspFuzz2.sav`**, as they are (GitHub takes them in a
+  `.zip`);
+- **the photo of each finished screen.**
+
+Welcome, but not needed: your console's region and colour, and - only if it happens to
+be open already - the board number printed on the motherboard (`NUS-CPU-...`). Please
+do not open one for this.
+
+**What is in the files:** the results of the cases, and facts about the machine - the
+versions of the CPU and the RCP, a few multiply tests, the memory chips' type, maker and
+timing registers, the TV type, the CPU's clock against the video's, and the flash
+cartridge's kind and version. No serial number, no date, no time, nothing about you.
+
+If you have run an older version of RspFuzz already: its results stay valid. Version
+1.0.41 runs the same cases and adds the facts about the machine.
 
 ## Building them yourself
 
