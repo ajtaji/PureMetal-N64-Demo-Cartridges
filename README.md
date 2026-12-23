@@ -43,7 +43,7 @@ by PureMetal Forge.
 ## Nintendo 64 hardware findings
 
 **[`docs/N64 Hardware Findings.pdf`](docs/N64%20Hardware%20Findings.pdf)** is the record of what a real
-Nintendo 64 did when PureMetal Forge was brought up on it. It has 221 findings on boot, the CPU, caches and
+Nintendo 64 did when PureMetal Forge was brought up on it. It has 232 findings on boot, the CPU, caches and
 RDRAM, the PI, SI, VI and AI, the RSP and the RDP, and the SummerCart64. Each is measured on the console with
 its evidence, and each is set against what public sources say: it confirms them, contradicts them, or covers
 what they do not document. It is signed like the cartridges (`.cat` beside it).
