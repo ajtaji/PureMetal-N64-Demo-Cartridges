@@ -130,6 +130,20 @@ ones. The rule is in the hardware findings above, F-CPU-50 and F-CPU-55.
 | 2.0, 2.1 | there, says a note of Nintendo's to its developers; **no measurement known to us** |
 | 2.2 | one pair tried by [N64-Revision-Test](https://github.com/meauxdal/N64-Revision-Test), and right; **all the others not measured yet** |
 
+It also measures how long the multiplications take, in CPU cycles, when the next
+instruction does not need the result:
+
+| | CPU 1.0 | CPU 2.2 |
+|---|---|---|
+| `mul.s`, plain numbers | 5 | *open* |
+| `mul.d`, plain numbers | 8 | *open* |
+| `mul.s`, `mul.d` with a zero, an infinity, a signalling NaN or 1.0 | 2 | *open* |
+| `mult`, `multu` | 5 | *open* |
+| `dmult`, `dmultu` | 8 | *open* |
+
+Being short is not what sets the bug off: a `mul.s` with 1.0 in it takes 2 cycles as
+well, and the multiplication behind it is always right.
+
 **If you have a console and a flash cartridge, please run
 [`MulBug.z64`](cartridges/MulBug.z64) and send the result.** Every console helps: a
 2.2, another 1.0, and above all a 2.0 or 2.1. The screen names your CPU's revision.
