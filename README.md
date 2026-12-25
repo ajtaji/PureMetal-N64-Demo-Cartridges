@@ -22,6 +22,7 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
 | [`RspFuzz2.z64`](cartridges/RspFuzz2.z64) | **RSP Undefined Opcode Fuzz** - the second measurement: it runs the 221 RSP instruction forms outside the vector opcodes that no manual defines, 3116 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
+| [`MulBug.z64`](cartridges/MulBug.z64) | **Multiplication Bug Test** - the third measurement: the CPU of the first Nintendo 64 consoles can multiply wrong. It runs 18,290 pairs of multiplications, says on the screen whether your console has the bug, and measures how long the multiplications take. **Results from your console wanted - see [below](#help-wanted-does-your-console-multiply-wrong).** |
 
 <p>
 <img src="screenshots/puremetal-demo-1.png" width="320" alt="PureMetal Demo">
@@ -110,6 +111,59 @@ cartridge's kind and version. No serial number, no date, no time, nothing about 
 
 If you have run an older version of RspFuzz already: its results stay valid. Version
 1.0.41 runs the same cases and adds the facts about the machine.
+
+## Help wanted: does your console multiply wrong?
+
+<img src="screenshots/mulbug.png" width="480" alt="MulBug finished, photographed on a Nintendo 64">
+
+The CPU of the first Nintendo 64 consoles has a bug: a multiplication can come out
+wrong when it stands right behind a `mul.s` or `mul.d` that has a zero, an infinity
+or a NaN in it. The compiler option `-mfix4300` is there because of it.
+
+On one console with **CPU revision 1.0** it is measured to the last bit: a rule gave
+all 8,496 products of a new set of pairs before they were run, 6,976 of them wrong
+ones. The rule is in the hardware findings above, F-CPU-50 and F-CPU-55.
+
+| CPU revision | The bug |
+|---|---|
+| 1.0 | there: 6,976 of 8,496 products wrong, all as the rule has them |
+| 2.0, 2.1 | there, says a note of Nintendo's to its developers; **no measurement known to us** |
+| 2.2 | one pair tried by [N64-Revision-Test](https://github.com/meauxdal/N64-Revision-Test), and right; **all the others not measured yet** |
+
+**If you have a console and a flash cartridge, please run
+[`MulBug.z64`](cartridges/MulBug.z64) and send the result.** Every console helps: a
+2.2, another 1.0, and above all a 2.0 or 2.1. The screen names your CPU's revision.
+
+### How to run it
+
+No controller and no Expansion Pak are needed; PAL, NTSC and MPAL are all fine.
+
+1. Copy `MulBug.z64` to the SD card and start it from the flash cartridge's menu.
+2. Leave it on until it says **DONE**: less than half a minute.
+3. **Take a photo of the whole screen.** The two lines of large letters and digits
+   hold all the counts, so the photo alone is already a result, with any flash
+   cartridge.
+4. If it says **RESULTS SAVED**, leave it on a few more seconds, then switch off. On a
+   SummerCart64 the file is `MulBug.sav`, in the folder `saves` beside the ROM.
+
+Over USB, with `sc64deployer`: `upload MulBug.z64`, switch the console on, wait for
+DONE, then `download save MulBug.sav`.
+
+**To send it,** open an [Issue](../../issues) here with the photo and, if you have it,
+`MulBug.sav` (GitHub takes it in a `.zip`). The file holds the same kind of facts about
+the machine as those of RspFuzz: no serial number, no date, no time, nothing about you.
+
+### What the screen says
+
+- **THE BUG IS HERE** - wrong products, every one as on CPU revision 1.0. **ANOTHER BUG
+  IS HERE** - wrong products, but not all as there: that would be news. **THE BUG IS NOT
+  HERE** - none was wrong.
+- **WRONG** - of 8,496 pairs. **AS ON CPU 1.0** - how many came out as they do there.
+- **SPECIAL / PLAIN** - the cycles of a `mul.s` of zero and a number, and of one of two
+  plain numbers. On CPU 1.0: 2 and 5. If a later CPU was mended by driving the same
+  multiplier in another way, it may show here.
+- **FIRST WRONG PAIR** or **UNEXPECTED**, in red - should not be there on a CPU 1.0;
+  please send it all the more.
 
 ## Building them yourself
 
