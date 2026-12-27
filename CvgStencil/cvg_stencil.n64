@@ -1,0 +1,935 @@
+; ======================================================================
+;  cvg_stencil.n64 - "Illegal" Hardware Coverage-Bit Stencil & Portal /
+;  Refraction Lens Demo for the Nintendo 64 (LibPureMetal64)
+; ======================================================================
+;  Exploits the N64 RDP's 3-bit coverage / hidden RDRAM bits as a true
+;  hardware stencil buffer (VI AA disabled via #LPM_VI_RESAMPLE):
+;    Pass 1: Clear with bit0=0 (mem_cvg=0) and render normal 3D world
+;            with CVG_DST_SAVE ($0340) so mem_cvg stays 0 everywhere.
+;    Pass 2: Render 3D Z-tested stencil geometry with CVG_DST_FULL +
+;            MEMORY_RGB identity blender ($50504240) -> sets mem_cvg=7
+;            STRICTLY on visible stencil pixels with ZERO RGB change!
+;    Pass 3: Render alternate 3D worlds, live framebuffer-as-texture
+;            crystal refraction, or volumetric spotlight with
+;            CLR_ON_CVG | CVG_X_ALPHA | CVG_DST_SAVE ($13C0, PRIM.A=128)
+;            -> RDP hardware rejects every pixel where mem_cvg == 0 and
+;            passes every pixel where mem_cvg == 7!
+;
+;  SHOWCASE SCENES (curve-synced auto-cycle or press Z/A):
+;    0 : DIMENSION PORTAL    (3D spinning Z-occluded portal into Neon Cyber world)
+;    1 : REFRACTION LENS     (3D crystal sphere refracting live FB-as-texture!)
+;    2 : STENCIL SPOTLIGHT   (3D Z-occluded hard-edged sunlit stencil beam!)
+;    3 : STENCIL INSPECTOR   (Live visualization of the raw mem_cvg==7 mask!)
+;
+;  CONTROLS:
+;    Stick        : Manual orbit camera
+;    Z / A        : Cycle showcase scene
+;    B            : Pause / resume animation
+;    D-Left/START : Reset camera & auto-cycle
+; ======================================================================
+EnableFloatingPoint
+
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_pad.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+
+ASM
+  .rspfile  "cvg_stencil_rsp.n64rsp"    ; LpmCartFile(0)
+  .cartfile "cvg_hud.pmft"              ; LpmCartFile(1)
+  .cartfile "cvg_fps.pmft"              ; LpmCartFile(2)
+  .cartfile "tex_temple_floor.bin"      ; LpmCartFile(3) -> 2 KB (32x32 RGBA16)
+  .cartfile "tex_temple_stone.bin"      ; LpmCartFile(4) -> 2 KB (32x32 RGBA16)
+  .cartfile "tex_cyber_grid.bin"        ; LpmCartFile(5) -> 2 KB (32x32 RGBA16)
+  .cartfile "tex_cyber_wall.bin"        ; LpmCartFile(6) -> 2 KB (32x32 RGBA16)
+EndASM
+
+; ======================================================================
+;  MEMORY MAP (all buffers below $A03C0000: works on stock 4 MB & 8 MB!)
+; ======================================================================
+#W = 320 : #H = 240
+#Y_TOP = 30 : #Y_BOT = 214
+
+#M_FLOOR_AT     = $80100000             ; 8 KB: 4x4 temple plaza
+#M_PILLARS_AT   = $80102000             ; 24 KB: 4 corner columns + stepped dais
+#M_HERO_AT      = $80108000             ; 12 KB: rotating golden/cyber artifact cube + medallions
+#M_PORTAL_AT    = $8010B000             ; 8 KB: 16-gon double-sided portal stencil disc
+#M_RIM_AT       = $8010D000             ; 12 KB: glowing 3D portal bezel ring
+#M_SPHERE_AT    = $80110000             ; 32 KB: smooth 3D crystal refraction sphere
+#M_SPOT_AT      = $80118000             ; 16 KB: 3D spotlight stencil cone/disc
+#M_ORB_AT       = $8011C000             ; 4 KB: glowing diamond orb
+
+#RSP_PROG_AT    = $A0120000             ; 32 KB: RSP program copy
+#FONT_HUD_AT    = $80128000             ; 48 KB: Lato 11 HUD font
+#FONT_HUD_ROOM  = $0000C000
+#FONT_FPS_AT    = $80134000             ; 32 KB: Lato 18 FPS font
+#FONT_FPS_ROOM  = $00008000
+
+#FR_BASE        = $A0140000             ; 3 x 4 x 1 KB = 12 KB: triple-buffered frame blocks
+#OBJ_STATIC_AT  = $A0144000             ; 128 B: identity static object
+#OBJ_POOL_BASE  = $A0144800             ; 3 x 16 x 128 B = 6 KB: triple-buffered dynamic objects
+#TEX_TFLOOR_AT  = $A0148000             ; 2 KB: temple floor
+#TEX_TSTONE_AT  = $A0148800             ; 2 KB: temple stone
+#TEX_CGRID_AT   = $A0149000             ; 2 KB: cyber grid
+#TEX_CWALL_AT   = $A0149800             ; 2 KB: cyber wall
+
+#T3D_WORK_AT    = $A0180000             ; 64 KB: lpm_t3d vertex work buffer
+#T3D_WORK_SZ    = $00010000
+#HUD_BLK_AT     = $80190000             ; 4 x 16 KB cached: per-scene static HUD blocks
+#HUD_BLK_SZ     = $00004000
+#HUD_DYN_AT     = $801D0000             ; 3 x 4 KB cached: triple-buffered 10 Hz dynamic HUD blocks
+#HUD_DYN_SZ     = $00001000
+; ($801E0000..$801FFFF0 reserved for VR4300 CPU stack!)
+
+#DSP_LO         = $A0200000             ; 896 KB low display pool (3 x 150 KB = 450 KB)
+#DSP_HI         = $A02E0000
+#FB_SNAP_AT     = $A02F0000             ; 150 KB: live FB snapshot for Scene 1 crystal refraction!
+#ZBUF_AT        = $A0320000             ; 150 KB: 16-bit Z-buffer ($A0320000..$A0345800)
+#RQ_BUFS_AT     = $A0380000             ; 128 KB: 2 x 64 KB lpm_t3d RDP buffers
+
+#M_PROJ = 0 : #M_VIEW = 1 : #M_MOD = 2
+
+; Exact N64 RDP Hardware Coverage-Bit Stencil Mode Words
+#OM_HI_3D       = #LPM_RDP_1CYCLE | #LPM_RDP_PERSP | $C00 | (#LPM_FILTER_BILINEAR << 12) | (#LPM_DITHER_BAYER << 4) | #LPM_DITHER_A_NONE
+#OM_HI_RECT     = #LPM_RDP_1CYCLE | $C00 | (#LPM_FILTER_BILINEAR << 12) | (#LPM_DITHER_BAYER << 4) | #LPM_DITHER_A_NONE
+#OM_HI_FLAT     = #LPM_RDP_1CYCLE | #LPM_RDP_PERSP | $C00 | (#LPM_DITHER_NONE << 4) | #LPM_DITHER_A_NONE
+#OM_LO_SAVE_CVG = $0340                 ; CVG_DST_SAVE ($300) | IM_RD ($040), FORCE_BL=0 -> write RGB, keep mem_cvg=0
+#OM_LO_MARK_CVG = $50504240             ; P=MEM, A=IN_A, M=MEM, B=INV_A | FORCE_BL | CVG_DST_FULL | IM_RD -> mem_cvg=7, RGB unchanged!
+#OM_LO_GATE_CVG = $005013C0             ; P=IN_RGB, M=MEMORY_RGB | CVG_X_ALPHA | CVG_DST_SAVE | CLR_ON_CVG | IM_RD -> IN if cvg wrap, MEM if not!
+
+; ======================================================================
+;  GLOBALS
+; ======================================================================
+Global rq.i, hudFont.i, fpsFont.i, hudBlkReady.i
+Global Dim hudBlk.i[4]
+Global Dim hudDynBlk.i[3]
+Global hudDynSlot.i = 0, hudDynAge.i = 99, hudDynScene.i = -1
+Global meshFloor.i, meshPillars.i, meshHero.i, meshPortal.i, meshRim.i, meshSphere.i, meshSpot.i, meshOrb.i
+Global Dim srtBuf.f[9]
+Global meshErrs.i, drawErrs.i, frame.i, stateSlot.i = 0
+
+Global curScene.i = 0, sceneManual.i = 0, camManual.i = 0, simPaused.i = 0
+Global camYaw.d = 0.40, camPitch.d = 0.28, camDist.d = 6.80
+Global animSec.d = 0.0, lastDtSec.d = 0.0167
+
+; Procedural C1-smooth cubic Bezier fly-around
+Global camRng.i = $41239876, bezInit.i = 0, bezLastKind.i = -1, bezLegCount.i = 0
+Global bezU.d = 0.0, bezDur.d = 3.6, bezAng.d = 0.0
+Global bezP0x.d, bezP0y.d, bezP0z.d, bezC1x.d, bezC1y.d, bezC1z.d
+Global bezC2x.d, bezC2y.d, bezC2z.d, bezP3x.d, bezP3y.d, bezP3z.d
+Global bezV3x.d, bezV3y.d, bezV3z.d
+Global bezL0x.d, bezL0y.d, bezL0z.d, bezL3x.d, bezL3y.d, bezL3z.d
+
+; Frame timing
+Global tTotalUs.i, prevFrameTick.i = 0, smoothTotUs.i = 16667
+
+; ======================================================================
+;  FAST 64-BIT VR4300 VIEWPORT COPY (for Scene 1 FB-as-Texture Refraction)
+; ======================================================================
+ProcedureNaked CopyFbRows64(dst.i, src.i, nBytes.i)
+  ASM
+    ; a0 = dst (uncached), a1 = src (uncached), a2 = nBytes (multiple of 32)
+    sll   a0, a0, 0
+    sll   a1, a1, 0
+    beq   a2, zero, cf_done
+    nop
+cf_loop:
+    ld    t0, 0(a1)
+    ld    t1, 8(a1)
+    ld    t2, 16(a1)
+    ld    t3, 24(a1)
+    sd    t0, 0(a0)
+    sd    t1, 8(a0)
+    sd    t2, 16(a0)
+    sd    t3, 24(a0)
+    daddiu a1, a1, 32
+    daddiu a0, a0, 32
+    addiu a2, a2, -32
+    bgtz  a2, cf_loop
+    nop
+cf_done:
+    jr    ra
+    nop
+  EndASM
+EndProcedure
+
+; ======================================================================
+;  PROCEDURAL 3D MESHES (Sanctuary + Portal + Crystal Sphere + Spotlight)
+; ======================================================================
+Procedure AddTexBox(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, uvMax.i, hasTop.i, col.i)
+  Protected a.i, b.i, c.i, d.i
+  Protected ix0.i = LpmT3dTrunc(x0 * 256.0), ix1.i = LpmT3dTrunc(x1 * 256.0)
+  Protected iy0.i = LpmT3dTrunc(y0 * 256.0), iy1.i = LpmT3dTrunc(y1 * 256.0)
+  Protected iz0.i = LpmT3dTrunc(z0 * 256.0), iz1.i = LpmT3dTrunc(z1 * 256.0)
+  a = LpmMeshVertex(ix0, iy0, iz1, 0, 0, 32767, col, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz1, 0, 0, 32767, col, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz1, 0, 0, 32767, col, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz1, 0, 0, 32767, col, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz0, 0, 0, -32767, col, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz0, 0, 0, -32767, col, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz0, 0, 0, -32767, col, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz0, 0, 0, -32767, col, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz1, 32767, 0, 0, col, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz0, 32767, 0, 0, col, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz0, 32767, 0, 0, col, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz1, 32767, 0, 0, col, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix0, iy0, iz0, -32767, 0, 0, col, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz1, -32767, 0, 0, col, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz1, -32767, 0, 0, col, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, -32767, 0, 0, col, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  If hasTop
+    a = LpmMeshVertex(ix0, iy1, iz1, 0, 32767, 0, col, 0, uvMax)
+    b = LpmMeshVertex(ix1, iy1, iz1, 0, 32767, 0, col, uvMax, uvMax)
+    c = LpmMeshVertex(ix1, iy1, iz0, 0, 32767, 0, col, uvMax, 0)
+    d = LpmMeshVertex(ix0, iy1, iz0, 0, 32767, 0, col, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+EndProcedure
+
+Procedure.i BuildFloorMesh(memAt.i)
+  Protected gx.i, gz.i, a.i, b.i, c.i, d.i, x0.i, x1.i, z0.i, z1.i, stepU.i = 768
+  If LpmMeshBegin(memAt, $2000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For gz = 0 To 3
+    z0 = (gz - 2) * stepU : z1 = z0 + stepU
+    For gx = 0 To 3
+      x0 = (gx - 2) * stepU : x1 = x0 + stepU
+      a = LpmMeshVertex(x0, 0, z1, 0, 32767, 0, $FFFFFF, 0, 992)
+      b = LpmMeshVertex(x1, 0, z1, 0, 32767, 0, $FFFFFF, 992, 992)
+      c = LpmMeshVertex(x1, 0, z0, 0, 32767, 0, $FFFFFF, 992, 0)
+      d = LpmMeshVertex(x0, 0, z0, 0, 32767, 0, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildPillarsMesh(memAt.i)
+  Protected i.i, px.d, pz.d
+  If LpmMeshBegin(memAt, $6000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; 2-tier central stepped altar dais
+  AddTexBox(-1.90, 0.0, -1.90, 1.90, 0.34, 1.90, 992, 1, $FFFFFF)
+  AddTexBox(-1.25, 0.34, -1.25, 1.25, 0.66, 1.25, 992, 1, $FFFFFF)
+  ; 4 tall temple columns (portal & spotlight pass right in front AND behind these for true 3D Z-occluded stencil!)
+  For i = 0 To 3
+    If i & 1 : px = 3.10 : Else : px = -3.10 : EndIf
+    If i & 2 : pz = 3.10 : Else : pz = -3.10 : EndIf
+    AddTexBox(px - 0.52, 0.0, pz - 0.52, px + 0.52, 0.42, pz + 0.52, 992, 1, $FFFFFF)
+    AddTexBox(px - 0.36, 0.42, pz - 0.36, px + 0.36, 3.85, pz + 0.36, 992, 1, $FFFFFF)
+    AddTexBox(px - 0.50, 3.85, pz - 0.50, px + 0.50, 4.18, pz + 0.50, 992, 1, $FFFFFF)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildHeroMesh(memAt.i)
+  If LpmMeshBegin(memAt, $3000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; Detailed stepped relic cube + 6 protruding face medallions
+  AddTexBox(-0.78, -0.78, -0.78, 0.78, 0.78, 0.78, 992, 1, $FFFFFF)
+  AddTexBox(-0.42, -0.42,  0.78, 0.42, 0.42, 0.94, 992, 1, $FFFFFF)
+  AddTexBox(-0.42, -0.42, -0.94, 0.42, 0.42, -0.78, 992, 1, $FFFFFF)
+  AddTexBox( 0.78, -0.42, -0.42, 0.94, 0.42, 0.42, 992, 1, $FFFFFF)
+  AddTexBox(-0.94, -0.42, -0.42, -0.78, 0.42, 0.42, 992, 1, $FFFFFF)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildPortalDiscMesh(memAt.i)
+  ; Double-sided 12-sided stencil portal disc (max vertex span = 12 < 32!)
+  Protected i.i, cF.i, cB.i, ang.d, x.i, y.i
+  Protected Dim rf.i[12]
+  Protected Dim rb.i[12]
+  If LpmMeshBegin(memAt, $2000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  cF = LpmMeshVertex(0, 0, 8, 0, 0, 32767, $FFFFFF, 0, 0)
+  For i = 0 To 11
+    ang = i * 0.52359878
+    x = LpmT3dTrunc(LpmT3dCos(ang) * 560.0) : y = LpmT3dTrunc(LpmT3dSin(ang) * 560.0)
+    rf(i) = LpmMeshVertex(x, y, 8, 0, 0, 32767, $FFFFFF, 0, 0)
+  Next
+  For i = 0 To 11
+    LpmMeshTriangle(cF, rf(i), rf((i + 1) % 12))
+  Next
+  cB = LpmMeshVertex(0, 0, -8, 0, 0, -32767, $FFFFFF, 0, 0)
+  For i = 0 To 11
+    ang = i * 0.52359878
+    x = LpmT3dTrunc(LpmT3dCos(ang) * 560.0) : y = LpmT3dTrunc(LpmT3dSin(ang) * 560.0)
+    rb(i) = LpmMeshVertex(x, y, -8, 0, 0, -32767, $FFFFFF, 0, 0)
+  Next
+  For i = 0 To 11
+    LpmMeshTriangle(cB, rb((i + 1) % 12), rb(i))
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildPortalRimMesh(memAt.i)
+  ; Thick glowing 3D chamfered ring bezel (per-segment vertices -> max span = 7 < 32!)
+  Protected i.i, a0.d, a1.d, c0.d, s0.d, c1.d, s1.d, rIn.d = 548.0, rOut.d = 625.0, z.i = 28
+  Protected fi0.i, fo0.i, fi1.i, fo1.i, bi0.i, bo0.i, bi1.i, bo1.i
+  Protected colA.i = $48F4FF, colB.i = $FF62E8
+  If LpmMeshBegin(memAt, $4000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 11
+    a0 = i * 0.52359878 : a1 = (i + 1) * 0.52359878
+    c0 = LpmT3dCos(a0) : s0 = LpmT3dSin(a0) : c1 = LpmT3dCos(a1) : s1 = LpmT3dSin(a1)
+    fi0 = LpmMeshVertex(LpmT3dTrunc(c0 * rIn),  LpmT3dTrunc(s0 * rIn),   z, 0, 0, 32767, colA, 0, 0)
+    fo0 = LpmMeshVertex(LpmT3dTrunc(c0 * rOut), LpmT3dTrunc(s0 * rOut),  z, 0, 0, 32767, colB, 0, 0)
+    fi1 = LpmMeshVertex(LpmT3dTrunc(c1 * rIn),  LpmT3dTrunc(s1 * rIn),   z, 0, 0, 32767, colA, 0, 0)
+    fo1 = LpmMeshVertex(LpmT3dTrunc(c1 * rOut), LpmT3dTrunc(s1 * rOut),  z, 0, 0, 32767, colB, 0, 0)
+    bi0 = LpmMeshVertex(LpmT3dTrunc(c0 * rIn),  LpmT3dTrunc(s0 * rIn),  -z, 0, 0, -32767, colA, 0, 0)
+    bo0 = LpmMeshVertex(LpmT3dTrunc(c0 * rOut), LpmT3dTrunc(s0 * rOut), -z, 0, 0, -32767, colB, 0, 0)
+    bi1 = LpmMeshVertex(LpmT3dTrunc(c1 * rIn),  LpmT3dTrunc(s1 * rIn),  -z, 0, 0, -32767, colA, 0, 0)
+    bo1 = LpmMeshVertex(LpmT3dTrunc(c1 * rOut), LpmT3dTrunc(s1 * rOut), -z, 0, 0, -32767, colB, 0, 0)
+    LpmMeshQuad(fi0, fo0, fo1, fi1)
+    LpmMeshQuad(bo0, bi0, bi1, bo1)
+    LpmMeshQuad(fo0, bo0, bo1, fo1)
+    LpmMeshQuad(bi0, fi0, fi1, bi1)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildCrystalSphereMesh(memAt.i)
+  ; Smooth UV sphere (12 lon x 8 lat -> row span = 12, max span = 23 < 32!)
+  Protected lat.i, lon.i, nLon.i = 12, nLat.i = 8
+  Protected phi.d, th.d, sp.d, cp.d, x.d, y.d, z.d
+  Protected Dim idx.i[120]
+  If LpmMeshBegin(memAt, $8000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For lat = 0 To nLat
+    phi = -1.5707963 + (lat * 3.14159265) / nLat
+    sp = LpmT3dSin(phi) : cp = LpmT3dCos(phi)
+    For lon = 0 To nLon - 1
+      th = (lon * 6.2831853) / nLon
+      x = cp * LpmT3dCos(th) : y = sp : z = cp * LpmT3dSin(th)
+      idx(lat * nLon + lon) = LpmMeshVertex(LpmT3dTrunc(x * 480.0), LpmT3dTrunc(y * 480.0), LpmT3dTrunc(z * 480.0), LpmT3dTrunc(x * 32000.0), LpmT3dTrunc(y * 32000.0), LpmT3dTrunc(z * 32000.0), $98F2FF, 0, 0)
+    Next
+  Next
+  For lat = 0 To nLat - 1
+    For lon = 0 To nLon - 1
+      Protected lon2.i = (lon + 1) % nLon
+      Protected a.i = idx(lat * nLon + lon)
+      Protected b.i = idx(lat * nLon + lon2)
+      Protected c.i = idx((lat + 1) * nLon + lon2)
+      Protected d.i = idx((lat + 1) * nLon + lon)
+      If lat > 0 : LpmMeshTriangle(a, b, c) : EndIf
+      If lat < nLat - 1 : LpmMeshTriangle(a, c, d) : EndIf
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildSpotMesh(memAt.i)
+  ; Sweeping 3D spotlight cone (outward-facing clean shell from y=-0.4 to y=5.0 -> ZERO floor Z-fighting!)
+  Protected i.i, ang.d, c.d, s.d, cTop.i
+  Protected Dim bRing.i[12]
+  Protected Dim tRing.i[12]
+  If LpmMeshBegin(memAt, $4000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 11
+    ang = i * 0.52359878
+    c = LpmT3dCos(ang) : s = LpmT3dSin(ang)
+    bRing(i) = LpmMeshVertex(LpmT3dTrunc(c * 860.0), -100, LpmT3dTrunc(s * 860.0), LpmT3dTrunc(c * 32000.0), 0, LpmT3dTrunc(s * 32000.0), $FFE898, 0, 0)
+    tRing(i) = LpmMeshVertex(LpmT3dTrunc(c * 240.0), 1280, LpmT3dTrunc(s * 240.0), LpmT3dTrunc(c * 32000.0), 0, LpmT3dTrunc(s * 32000.0), $FFE898, 0, 0)
+  Next
+  cTop = LpmMeshVertex(0, 1280, 0, 0, 32767, 0, $FFE898, 0, 0)
+  For i = 0 To 11
+    Protected j.i = (i + 1) % 12
+    LpmMeshQuad(bRing(j), bRing(i), tRing(i), tRing(j))
+    LpmMeshTriangle(cTop, tRing(j), tRing(i))
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildOrbMesh(memAt.i)
+  Protected top.i, bot.i, i.i, ang.d, nx.i, nz.i
+  Protected Dim ring.i[8]
+  If LpmMeshBegin(memAt, $1000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(0, 256, 0, 0, 32767, 0, $FFFFFF, 0, 0)
+  bot = LpmMeshVertex(0, -256, 0, 0, -32767, 0, $FFFFFF, 0, 0)
+  For i = 0 To 7
+    ang = i * 0.78539816
+    nx = LpmT3dTrunc(LpmT3dCos(ang) * 256.0) : nz = LpmT3dTrunc(LpmT3dSin(ang) * 256.0)
+    ring(i) = LpmMeshVertex(nx, 0, nz, nx * 127, 0, nz * 127, $FFFFFF, 0, 0)
+  Next
+  For i = 0 To 7
+    LpmMeshTriangle(top, ring((i + 1) & 7), ring(i))
+    LpmMeshTriangle(bot, ring(i), ring((i + 1) & 7))
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; ======================================================================
+;  PROCEDURAL OUTER-SCENE C1 CUBIC BEZIER CAMERA FLY-AROUND
+; ======================================================================
+Procedure.d CamRand01()
+  camRng = (camRng * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((camRng >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+Procedure.d EvalBezier3(p0.d, c1.d, c2.d, p3.d, u.d)
+  Protected m.d = 1.0 - u
+  Protected m2.d = m * m, u2.d = u * u
+  ProcedureReturn (m2 * m) * p0 + (3.0 * m2 * u) * c1 + (3.0 * m * u2) * c2 + (u2 * u) * p3
+EndProcedure
+
+Procedure BezierNextSegment()
+  Protected kind.i, dAng.d, r.d, ny.d, dist.d, tScale.d
+  If bezInit = 0
+    bezInit = 1
+    bezAng = 0.45
+    bezP3x = 7.40 * LpmT3dSin(bezAng) : bezP3y = 2.90 : bezP3z = 7.40 * LpmT3dCos(bezAng)
+    bezV3x = 2.60 * LpmT3dCos(bezAng) : bezV3y = 0.25 : bezV3z = -2.60 * LpmT3dSin(bezAng)
+    bezL3x = 0.0 : bezL3y = 1.75 : bezL3z = 0.0
+    bezLastKind = 2
+  EndIf
+  bezP0x = bezP3x : bezP0y = bezP3y : bezP0z = bezP3z
+  bezC1x = bezP0x + bezV3x : bezC1y = bezP0y + bezV3y : bezC1z = bezP0z + bezV3z
+  bezL0x = bezL3x : bezL0y = bezL3y : bezL0z = bezL3z
+
+  Repeat
+    kind = LpmT3dTrunc(CamRand01() * 4.0) & 3
+  Until kind <> bezLastKind
+  bezLastKind = kind
+
+  dAng = 1.15 + CamRand01() * 0.85
+  bezAng = bezAng + dAng
+  Select kind
+    Case 0 : r = 7.80 + CamRand01() * 1.40 : ny = 4.20 + CamRand01() * 1.20 : bezL3y = 1.50
+    Case 1 : r = 6.90 + CamRand01() * 1.10 : ny = 1.75 + CamRand01() * 0.70 : bezL3y = 1.85
+    Case 2 : r = 7.20 + CamRand01() * 1.30 : ny = 2.65 + CamRand01() * 1.10 : bezL3y = 1.70
+    Default : r = 5.60 + CamRand01() * 0.90 : ny = 2.15 + CamRand01() * 0.85 : bezL3y = 1.85
+  EndSelect
+
+  bezP3x = r * LpmT3dSin(bezAng) : bezP3y = ny : bezP3z = r * LpmT3dCos(bezAng)
+  bezL3x = (CamRand01() - 0.5) * 0.55 : bezL3z = (CamRand01() - 0.5) * 0.55
+  dist = LpmT3dSqrt((bezP3x - bezP0x) * (bezP3x - bezP0x) + (bezP3y - bezP0y) * (bezP3y - bezP0y) + (bezP3z - bezP0z) * (bezP3z - bezP0z))
+  tScale = dist * 0.36
+  If tScale < 2.10 : tScale = 2.10 : EndIf
+  If tScale > 4.40 : tScale = 4.40 : EndIf
+  bezV3x = tScale * LpmT3dCos(bezAng) : bezV3y = (CamRand01() - 0.5) * 0.80 : bezV3z = -tScale * LpmT3dSin(bezAng)
+  bezC2x = bezP3x - bezV3x : bezC2y = bezP3y - bezV3y : bezC2z = bezP3z - bezV3z
+  If bezC1y < 1.35 : bezC1y = 1.35 : EndIf
+  If bezC2y < 1.35 : bezC2y = 1.35 : EndIf
+  bezDur = 2.90 + dist * 0.09
+  If bezDur < 3.20 : bezDur = 3.20 : EndIf
+  If bezDur > 4.20 : bezDur = 4.20 : EndIf
+  bezU = 0.0
+EndProcedure
+
+; ======================================================================
+;  OBJECT, HUD, INPUT & MAILBOX HELPERS
+; ======================================================================
+Procedure.i FrAt(idx.i)
+  ProcedureReturn #FR_BASE + (stateSlot * 4 + idx) * $400
+EndProcedure
+
+Procedure.i ObjAt(idx.i)
+  ProcedureReturn #OBJ_POOL_BASE + (stateSlot * 16 + idx) * 128
+EndProcedure
+
+Procedure SetObjSRT(idx.i, sx.f, sy.f, sz.f, rx.f, ry.f, rz.f, tx.f, ty.f, tz.f)
+  srtBuf(0) = sx : srtBuf(1) = sy : srtBuf(2) = sz
+  srtBuf(3) = rx : srtBuf(4) = ry : srtBuf(5) = rz
+  srtBuf(6) = tx : srtBuf(7) = ty : srtBuf(8) = tz
+  LpmT3dObjectSRT(ObjAt(idx), @srtBuf(0))
+EndProcedure
+
+Procedure.s FmtTenths(v10.i)
+  Protected whole.i = v10 / 10, frac.i = v10 % 10
+  If frac < 0 : frac = -frac : EndIf
+  ProcedureReturn Str(whole) + "." + Str(frac)
+EndProcedure
+
+Procedure DrawHudPanel(x0.i, y0.i, x1.i, y1.i, r.i, g.i, b.i, br.i, bg.i, bb.i)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(r, g, b, 255)
+  LpmRdpFillRect(x0, y0, x1, y1)
+  LpmRdpFillColour(br, bg, bb, 255)
+  LpmRdpFillRect(x0, y0, x1, y0 + 1)
+  LpmRdpFillRect(x0, y1 - 1, x1, y1)
+EndProcedure
+
+Procedure EnsureHudBlocks()
+  Protected v.i, title.s
+  If hudBlkReady Or hudFont = 0 : ProcedureReturn : EndIf
+  hudBlkReady = 1
+  For v = 0 To 3
+    If LpmRdpBlockBegin(#HUD_BLK_AT + v * #HUD_BLK_SZ, #HUD_BLK_SZ)
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(0, 0, 218, #Y_TOP, 8, 12, 24, 70, 175, 235)
+      DrawHudPanel(218, 0, #W, #Y_TOP, 8, 14, 22, 80, 235, 165)
+      DrawHudPanel(0, #Y_BOT, #W, #H, 8, 12, 24, 70, 150, 215)
+      LpmTextMode()
+      Select v
+        Case 0 : title = "LibPureMetal64  CVG PORTAL"
+        Case 1 : title = "LibPureMetal64  CVG REFRACTION"
+        Case 2 : title = "LibPureMetal64  CVG SPOTLIGHT"
+        Default : title = "LibPureMetal64  CVG STENCIL BIT"
+      EndSelect
+      LpmFontStyle(hudFont, 0, $E8F8FFFF, 0, 0, 0)
+      LpmTextPrint(hudFont, 8, 3, title)
+      LpmFontStyle(hudFont, 0, $9ABAE0FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 14, #Y_BOT + 7, "Stick:Cam  Z:Scene  B:Pause  START:Reset")
+      hudBlk(v) = LpmRdpBlockEnd()
+    EndIf
+  Next
+EndProcedure
+
+Procedure ResetDefaults()
+  curScene = 0 : sceneManual = 0 : camManual = 0 : simPaused = 0
+  camYaw = 0.40 : camPitch = 0.28 : camDist = 6.80 : bezInit = 0 : bezLegCount = 0
+EndProcedure
+
+Procedure HandleInput()
+  Protected pr.i, sx.i, sy.i
+  LpmPadRead()
+  pr = LpmPadPressed(0)
+  sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+  If sx > 12 Or sx < -12 Or sy > 12 Or sy < -12
+    camManual = 1
+    camYaw = camYaw + sx * 0.025 * lastDtSec
+    camPitch = camPitch + sy * 0.017 * lastDtSec
+    If camPitch < 0.08 : camPitch = 0.08 : EndIf
+    If camPitch > 1.15 : camPitch = 1.15 : EndIf
+  EndIf
+  If (pr & #LPM_PAD_Z) Or (pr & #LPM_PAD_A)
+    curScene = (curScene + 1) & 3 : sceneManual = 1
+  EndIf
+  If pr & #LPM_PAD_B : simPaused = simPaused ! 1 : EndIf
+  If (pr & #LPM_PAD_LEFT) Or (pr & #LPM_PAD_START) : ResetDefaults() : EndIf
+EndProcedure
+
+; ======================================================================
+;  DRAW WORLD HELPERS
+; ======================================================================
+Procedure DrawWorldMeshes(fr.i, texFloor.i, texWall.i)
+  Protected hF.i, hW.i
+  hW = LpmRdpLoadTexture(texWall, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(hW) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshPillars) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr, ObjAt(0), meshHero) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  hF = LpmRdpLoadTexture(texFloor, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(hF) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dTexture(0)
+EndProcedure
+
+; ======================================================================
+;  RENDER ONE COMPLETE COVERAGE-BIT STENCIL FRAME
+; ======================================================================
+Procedure.i RenderFrame(f.i, showHud.i)
+  Protected fb.i, t0.i, t1.i, t2.i, dtUs.i
+  Protected dtSec.d, ex.d, ey.d, ez.d, lx.d, ly.d, lz.d, u.d, s.d
+  Protected frBase.i, frAlt.i, frMask.i, fps10.i, line2.s, fpsStr.s, subTag.s
+  Protected px.d, py.d, pz.d, pAng.d, tx.i, ty.i, sx0.i, sy0.i, dx.i, dy.i
+
+  fb = LpmDisplayGet()
+  t0 = LpmCpuCount()
+  If prevFrameTick <> 0
+    tTotalUs = (((t0 - prevFrameTick) & $FFFFFFFF) * 64) / 3000
+    If tTotalUs > 3000 And tTotalUs < 500000 : smoothTotUs = (smoothTotUs * 7 + tTotalUs) / 8 : EndIf
+    dtUs = tTotalUs
+    If dtUs < 4000 : dtUs = 4000 : EndIf
+    If dtUs > 100000 : dtUs = 100000 : EndIf
+  Else
+    dtUs = 16667
+  EndIf
+  prevFrameTick = t0
+
+  dtSec = dtUs / 1000000.0
+  lastDtSec = dtSec
+  If simPaused = 0 : animSec = animSec + dtSec : EndIf
+
+  If camManual = 0
+    If bezInit = 0 : BezierNextSegment() : EndIf
+    If simPaused = 0
+      bezU = bezU + dtSec / bezDur
+      While bezU >= 1.0
+        bezU = bezU - 1.0
+        bezLegCount = bezLegCount + 1
+        BezierNextSegment()
+      Wend
+    EndIf
+    u = bezU
+    ex = EvalBezier3(bezP0x, bezC1x, bezC2x, bezP3x, u)
+    ey = EvalBezier3(bezP0y, bezC1y, bezC2y, bezP3y, u)
+    ez = EvalBezier3(bezP0z, bezC1z, bezC2z, bezP3z, u)
+    s = u * u * (3.0 - 2.0 * u)
+    lx = bezL0x + (bezL3x - bezL0x) * s
+    ly = bezL0y + (bezL3y - bezL0y) * s
+    lz = bezL0z + (bezL3z - bezL0z) * s
+  Else
+    ex = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camYaw)
+    ey = 1.85 + camDist * LpmT3dSin(camPitch)
+    ez = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camYaw)
+    lx = 0.0 : ly = 1.75 : lz = 0.0
+  EndIf
+
+  stateSlot = (stateSlot + 1) % 3
+  frBase = FrAt(0) : frAlt = FrAt(1) : frMask = FrAt(2)
+
+  LpmT3dViewport(0, 0, #W, #H)
+  LpmT3dPerspective(#M_PROJ, 52.0, 320.0 / 240.0, 0.5, 44.0)
+  LpmT3dLookAt(#M_VIEW, ex, ey, ez, lx, ly, lz, 0.0, 1.0, 0.0)
+
+  ; Frame block 0: Base world lighting (warm sunlit temple; moody dark twilight in Scene 2 & 3!)
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dEmissive(0, 0, 0)
+  If curScene = 2
+    LpmT3dAmbient(0.11, 0.14, 0.24)
+    LpmT3dLightDir(0, 0.35, 0.85, 0.45, 0.18, 0.22, 0.34, 0.0, 0.0, 0.0)
+  ElseIf curScene = 3
+    LpmT3dAmbient(0.18, 0.22, 0.32)
+    LpmT3dLightDir(0, 0.40, 0.90, 0.50, 0.28, 0.30, 0.38, 0.0, 0.0, 0.0)
+  Else
+    LpmT3dAmbient(0.36, 0.32, 0.28)
+    LpmT3dLightDir(0, 0.45, 0.90, 0.55, 0.88, 0.78, 0.62, 0.0, 0.0, 0.0)
+  EndIf
+  LpmT3dLights(1)
+  LpmT3dFrame(frBase, #M_PROJ, #M_VIEW)
+
+  ; Frame block 1: Alternate/Stenciled world lighting (blazing neon cyber or bright sunlit spotlight!)
+  If curScene = 2
+    LpmT3dAmbient(0.42, 0.36, 0.22)
+    LpmT3dLightDir(0, 0.20, 0.98, 0.25, 1.15, 0.98, 0.68, 0.0, 0.0, 0.0)
+  Else
+    LpmT3dAmbient(0.34, 0.42, 0.55)
+    LpmT3dLightDir(0, -0.45, 0.85, -0.50, 0.65, 0.95, 1.10, 0.0, 0.0, 0.0)
+  EndIf
+  LpmT3dLights(1)
+  LpmT3dFrame(frAlt, #M_PROJ, #M_VIEW)
+
+  ; Frame block 2: Unlit fast Z-tested stencil mask pass
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dLights(0)
+  LpmT3dFrame(frMask, #M_PROJ, #M_VIEW)
+
+  ; Dynamic transforms (keep hero cube & portal cleanly separated -> ZERO geometry intersection flicker!)
+  SetObjSRT(0, 0.92, 0.92, 0.92, 0.28 * LpmT3dSin(animSec * 0.9), animSec * 1.10, 0.18 * LpmT3dCos(animSec * 0.8), 0.0, 1.95 + 0.16 * LpmT3dSin(animSec * 1.5), 0.0)
+
+  ; Portal / refraction lens orbits smoothly on r=2.65 (clear of hero cube!) and passes cleanly behind corner pillars!
+  pAng = animSec * 0.72 + 0.5
+  px = 2.65 * LpmT3dCos(pAng)
+  py = 2.38 + 0.24 * LpmT3dSin(animSec * 1.2)
+  pz = 2.65 * LpmT3dSin(pAng)
+  SetObjSRT(1, 0.92, 0.92, 0.92, 0.10 * LpmT3dSin(animSec * 1.1), animSec * 0.65, 0.06 * LpmT3dCos(animSec * 0.9), px, py, pz)
+  SetObjSRT(2, 1.0, 1.0, 1.0, 0.0, animSec * 0.6, 0.0, 1.85 * LpmT3dCos(pAng), 0.0, 1.85 * LpmT3dSin(pAng))
+  ; Alternate-dimension floating neon core & orbiting diamond inside the portal
+  SetObjSRT(3, 0.56, 0.56, 0.56, animSec * 1.7, -animSec * 2.1, 0.4, 0.0, 1.95 + 0.22 * LpmT3dCos(animSec * 2.2), 0.0)
+  SetObjSRT(4, 0.30, 0.44, 0.30, 0.0, animSec * 2.5, 0.0, 1.60 * LpmT3dCos(animSec * 1.9), 2.10 + 0.36 * LpmT3dSin(animSec * 2.1), 1.60 * LpmT3dSin(animSec * 1.9))
+
+  t1 = LpmCpuCount()
+
+  ; ====================================================================
+  ;  PASS 1: CLEAR (bit0=0 -> mem_cvg=0) + NORMAL 3D WORLD (CVG_DST_SAVE)
+  ; ====================================================================
+  If curScene = 1
+    ; Clean render-target fence so Scene 1's FB snapshot NEVER races Pass 1 RDP writes!
+    LpmRdpAttachTarget(fb, #W, #H, 16, #W)
+  Else
+    LpmRdpAttach(fb)
+  EndIf
+  LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+  LpmRdpZBuffer(#ZBUF_AT)
+  LpmRdpZClear()
+  LpmRdpModeFill(0)
+  If curScene = 2
+    LpmRdpFillColour(6, 10, 22, 0)      ; alpha=0 -> bit0=0, hidden=00 -> mem_cvg=0!
+  Else
+    LpmRdpFillColour(18, 28, 52, 0)     ; alpha=0 -> bit0=0, hidden=00 -> mem_cvg=0!
+  EndIf
+  LpmRdpFillRect(0, #Y_TOP, #W, #Y_BOT)
+
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpOtherModes(#OM_HI_3D, #OM_LO_SAVE_CVG)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  DrawWorldMeshes(frBase, #TEX_TFLOOR_AT, #TEX_TSTONE_AT)
+
+  ; Compute tight 3D-projected screen scissor box around active stencil object (Portal / Lens / Spotlight)
+  ; Hardware CLR_ON_CVG still gates every single pixel inside; scissor eliminates wasted off-object IM_RD fillrate!
+  Protected bx0.i = 0, by0.i = #Y_TOP, bx1.i = #W, by1.i = #Y_BOT
+  Protected objWx.d, objWy.d, objWz.d, objRad.d
+  If curScene = 2
+    objWx = 1.85 * LpmT3dCos(pAng) : objWy = 2.0 : objWz = 1.85 * LpmT3dSin(pAng) : objRad = 4.2
+  Else
+    objWx = px : objWy = py : objWz = pz : objRad = 2.45
+  EndIf
+  Protected fvx.d = lx - ex, fvy.d = ly - ey, fvz.d = lz - ez
+  Protected flen.d = LpmT3dSqrt(fvx * fvx + fvy * fvy + fvz * fvz)
+  If flen > 0.001 : fvx = fvx / flen : fvy = fvy / flen : fvz = fvz / flen : EndIf
+  Protected rvx.d = -fvz, rvz.d = fvx
+  Protected rlen.d = LpmT3dSqrt(rvx * rvx + rvz * rvz)
+  If rlen > 0.001 : rvx = rvx / rlen : rvz = rvz / rlen : EndIf
+  Protected uvx.d = fvy * rvz, uvy.d = fvz * rvx - fvx * rvz, uvz.d = -fvy * rvx
+  Protected dpx.d = objWx - ex, dpy.d = objWy - ey, dpz.d = objWz - ez
+  Protected ezD.d = dpx * fvx + dpy * fvy + dpz * fvz
+  If ezD > objRad + 0.6
+    Protected exD.d = dpx * rvx + dpz * rvz
+    Protected eyD.d = dpx * uvx + dpy * uvy + dpz * uvz
+    Protected fSc.d = 248.0 / (ezD - objRad * 0.45)
+    Protected scx.i = 160 + LpmT3dTrunc(exD * (248.0 / ezD))
+    Protected scy.i = 120 - LpmT3dTrunc(eyD * (248.0 / ezD))
+    Protected sRad.i = LpmT3dTrunc(objRad * fSc) + 18
+    bx0 = (scx - sRad) & ~31
+    bx1 = (scx + sRad + 31) & ~31
+    by0 = #Y_TOP + (((scy - sRad - #Y_TOP) / 24) * 24)
+    by1 = #Y_TOP + ((((scy + sRad - #Y_TOP) + 23) / 24) * 24)
+    If bx0 < 0 : bx0 = 0 : EndIf
+    If bx1 > #W : bx1 = #W : EndIf
+    If by0 < #Y_TOP : by0 = #Y_TOP : EndIf
+    If by1 > #Y_BOT : by1 = #Y_BOT : EndIf
+    If bx1 <= bx0 Or by1 <= by0 : bx0 = 0 : bx1 = #W : by0 = #Y_TOP : by1 = #Y_BOT : EndIf
+  EndIf
+
+  ; For Scene 1 (Crystal Refraction Lens), wait on Pass 1 target fence, copy viewport rows, then re-attach fb cleanly!
+  If curScene = 1
+    Protected tP1.i = LpmRdpDetachTarget()
+    LpmRdpTargetDone(tP1)
+    Protected copyY0.i = by0 - 16, copyY1.i = by1 + 16
+    If copyY0 < #Y_TOP : copyY0 = #Y_TOP : EndIf
+    If copyY1 > #Y_BOT : copyY1 = #Y_BOT : EndIf
+    If copyY1 > copyY0
+      CopyFbRows64(#FB_SNAP_AT + copyY0 * #W * 2, fb + copyY0 * #W * 2, (copyY1 - copyY0) * #W * 2)
+    EndIf
+    LpmRdpAttach(fb)
+    LpmRdpZBuffer(#ZBUF_AT)
+    LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+  EndIf
+
+  ; ====================================================================
+  ;  PASS 2: STAMP 3D STENCIL INTO HARDWARE COVERAGE BITS ONLY (mem_cvg=7)
+  ;  Blender: MEM*a + MEM*(1-a) = MEM unchanged, CVG_DST_FULL writes cvg=7!
+  ; ====================================================================
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpOtherModes(#OM_HI_FLAT, #OM_LO_MARK_CVG)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dTexture(0)
+  LpmT3dRdpFlush(rq)
+  Select curScene
+    Case 0, 3
+      If LpmT3dDrawObject(rq, frMask, ObjAt(1), meshPortal) = 0 : drawErrs = drawErrs + 1 : EndIf
+    Case 1
+      If LpmT3dDrawObject(rq, frMask, ObjAt(1), meshSphere) = 0 : drawErrs = drawErrs + 1 : EndIf
+    Case 2
+      If LpmT3dDrawObject(rq, frMask, ObjAt(2), meshSpot) = 0 : drawErrs = drawErrs + 1 : EndIf
+  EndSelect
+
+  ; ====================================================================
+  ;  PASS 3: HARDWARE COVERAGE-STENCILED EFFECT (CLR_ON_CVG | CVG_X_ALPHA!)
+  ;  PRIM.A=128 -> pix_cvg=4 -> (0+4<8 REJECTED, 7+4>=8 PASSED!)
+  ; ====================================================================
+  Select curScene
+    Case 0
+      ; SCENE 0: Alternate Neon Cyberpunk 3D Dimension STRICTLY inside the spinning 3D portal!
+      ; Draw glowing 3D portal rim bezel FIRST with #LPM_Z_TEST against Pass 1 Z-buffer so rim ALSO hides behind pillars!
+      LpmRdpDepth(#LPM_Z_TEST)
+      LpmRdpOtherModes(#OM_HI_FLAT, #OM_LO_SAVE_CVG)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+      LpmT3dTexture(0) : LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, frMask, ObjAt(1), meshRim) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+      LpmRdpScissor(bx0, by0, bx1, by1)
+      LpmRdpZClear()
+      LpmRdpDepth(#LPM_Z_OFF)
+      LpmRdpOtherModes(#OM_HI_RECT, #OM_LO_GATE_CVG)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(8, 6, 26, 128)
+      LpmRdpFillRect(bx0, by0, bx1, by1)
+
+      LpmRdpDepth(#LPM_Z_ON)
+      LpmRdpOtherModes(#OM_HI_3D, #OM_LO_GATE_CVG)
+      LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(255, 255, 255, 128)
+      DrawWorldMeshes(frAlt, #TEX_CGRID_AT, #TEX_CWALL_AT)
+
+      ; Draw floating neon plasma diamond inside the alternate dimension
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(255, 95, 240, 128)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, frMask, ObjAt(4), meshOrb) = 0 : drawErrs = drawErrs + 1 : EndIf
+      LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+
+    Case 1
+      ; SCENE 1: Real-Time FB-as-Texture Crystal Glass Refraction strictly gated by CLR_ON_CVG!
+      ; Smooth continuous wave refraction inside tight projected bounding box (zero seams, zero flicker!)
+      LpmRdpDepth(#LPM_Z_OFF)
+      LpmRdpOtherModes(#OM_HI_RECT, #OM_LO_GATE_CVG)
+      LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(195, 245, 255, 128)        ; cool crystal tint + alpha=128 -> CLR_ON_CVG stencil gate!
+      For ty = by0 To by1 - 1 Step 24
+        For tx = bx0 To bx1 - 1 Step 32
+          dx = LpmT3dTrunc(10.0 * LpmT3dSin(animSec * 2.8 + ty * 0.04))
+          dy = LpmT3dTrunc(7.0 * LpmT3dCos(animSec * 2.4 + tx * 0.04))
+          sx0 = tx + dx : sy0 = ty + dy
+          If sx0 < 0 : sx0 = 0 : EndIf
+          If sx0 > #W - 32 : sx0 = #W - 32 : EndIf
+          If sy0 < #Y_TOP : sy0 = #Y_TOP : EndIf
+          If sy0 > #Y_BOT - 24 : sy0 = #Y_BOT - 24 : EndIf
+          LpmRdpLoadTextureSub(#FB_SNAP_AT, #W, sx0, sy0, 32, 24, #LPM_TEX_RGBA16)
+          LpmRdpTextureRectSub(tx, ty, tx + 32, ty + 24, sx0 << 5, sy0 << 5, 1024, 1024)
+        Next
+      Next
+      ; Crisp translucent glass specular rim over the refracting crystal sphere (Z-tested against Pass 1!)
+      LpmRdpDepth(#LPM_Z_TEST)
+      LpmRdpMode3D(0, 0, 1)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(255, 255, 255, 68)
+      LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, frAlt, ObjAt(1), meshSphere) = 0 : drawErrs = drawErrs + 1 : EndIf
+      LpmRdpBlender(0)
+
+    Case 2
+      ; SCENE 2: Hard-Edged 3D Hardware Coverage-Stenciled Sunlit Spotlight!
+      LpmRdpScissor(bx0, by0, bx1, by1)
+      LpmRdpZClear()
+      LpmRdpDepth(#LPM_Z_ON)
+      LpmRdpOtherModes(#OM_HI_3D, #OM_LO_GATE_CVG)
+      LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(255, 255, 255, 128)
+      DrawWorldMeshes(frAlt, #TEX_TFLOOR_AT, #TEX_TSTONE_AT)
+      LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+
+    Default
+      ; SCENE 3: Raw Hardware Coverage-Bit Stencil Mask Visualizer!
+      ; Paints glowing electric cyan strictly where hardware mem_cvg==7 (Z-occluded by real pillars!)
+      LpmRdpDepth(#LPM_Z_OFF)
+      LpmRdpOtherModes(#OM_HI_RECT, #OM_LO_GATE_CVG)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+      LpmRdpPrimColour(56, 255, 224, 128)
+      LpmRdpFillRect(0, #Y_TOP, #W, #Y_BOT)
+  EndSelect
+
+  ; Restore standard RDP state for HUD
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpScissor(0, 0, #W, #H)
+
+  If showHud And hudFont
+    EnsureHudBlocks()
+    If hudBlk(curScene & 3)
+      LpmRdpBlockRun(hudBlk(curScene & 3))
+    EndIf
+    hudDynAge = hudDynAge + 1
+    If hudDynAge >= 6 Or curScene <> hudDynScene Or hudDynBlk(hudDynSlot) = 0
+      hudDynAge = 0 : hudDynScene = curScene
+      hudDynSlot = (hudDynSlot + 1) % 3
+      If LpmRdpBlockBegin(#HUD_DYN_AT + hudDynSlot * #HUD_DYN_SZ, #HUD_DYN_SZ)
+        LpmRdpDepth(#LPM_Z_OFF)
+        LpmTextMode()
+        fps10 = 10000000 / (smoothTotUs + 1)
+        If fps10 > 600 : fps10 = 600 : EndIf
+        Select curScene
+          Case 0 : subTag = "CLR_ON_CVG 3D PORTAL  "
+          Case 1 : subTag = "CVG STENCIL FB LENS   "
+          Case 2 : subTag = "CVG 3D SPOTLIGHT      "
+          Default : subTag = "RAW MEM_CVG==7 MASK   "
+        EndSelect
+        LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+        line2 = subTag + FmtTenths(smoothTotUs / 100) + "ms"
+        LpmTextPrint(hudFont, 8, 16, line2)
+        If fpsFont
+          fpsStr = FmtTenths(fps10) + " FPS"
+          LpmTextPrint(fpsFont, 226, 5, fpsStr)
+        EndIf
+        hudDynBlk(hudDynSlot) = LpmRdpBlockEnd()
+      EndIf
+    EndIf
+    If hudDynBlk(hudDynSlot)
+      LpmRdpBlockRun(hudDynBlk(hudDynSlot))
+    EndIf
+  EndIf
+
+  LpmRdpDetachShow(fb)
+  t2 = LpmCpuCount()
+  If tTotalUs = 0 : tTotalUs = (((t2 - t0) & $FFFFFFFF) * 64) / 3000 : EndIf
+  ProcedureReturn fb
+EndProcedure
+
+; ======================================================================
+;  MAIN ENTRY
+; ======================================================================
+Procedure Main()
+  Protected fbytes.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmInterruptsOn()
+
+  LpmDisplayMemory(#DSP_LO, #DSP_HI, 0, 0)
+  LpmDisplaySpread(0)
+  ; VI AA disabled (#LPM_VI_RESAMPLE) so coverage/hidden bits work cleanly as hardware stencil!
+  If LpmDisplayInit(#W, #H, 16, 3, #LPM_VI_RESAMPLE, #LPM_TV_AUTO) = 0
+    Repeat : ForEver
+  EndIf
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmPadScan()
+
+  rq = LpmRspqProgram(LpmCartFile(0), #RSP_PROG_AT)
+  If rq = 0
+    Repeat : ForEver
+  EndIf
+  LpmT3dRdpBuffers(#RQ_BUFS_AT, $20000)
+  LpmT3dWork(#T3D_WORK_AT, #T3D_WORK_SZ)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+
+  fbytes = (LpmCartFileLen(1) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_HUD_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(1), #FONT_HUD_AT, fbytes))
+    hudFont = LpmFontLoad(#FONT_HUD_AT, fbytes)
+  EndIf
+  fbytes = (LpmCartFileLen(2) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_FPS_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(2), #FONT_FPS_AT, fbytes))
+    fpsFont = LpmFontLoad(#FONT_FPS_AT, fbytes)
+    If fpsFont
+      LpmFontStyle(fpsFont, 0, $7EFFB8FF, 0, 0, 0)
+    EndIf
+  EndIf
+
+  LpmPiWait(LpmPiRead(LpmCartFile(3), #TEX_TFLOOR_AT, 2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(4), #TEX_TSTONE_AT, 2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(5), #TEX_CGRID_AT,  2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(6), #TEX_CWALL_AT,  2048))
+
+  meshFloor   = BuildFloorMesh(#M_FLOOR_AT)
+  meshPillars = BuildPillarsMesh(#M_PILLARS_AT)
+  meshHero    = BuildHeroMesh(#M_HERO_AT)
+  meshPortal  = BuildPortalDiscMesh(#M_PORTAL_AT)
+  meshRim     = BuildPortalRimMesh(#M_RIM_AT)
+  meshSphere  = BuildCrystalSphereMesh(#M_SPHERE_AT)
+  meshSpot    = BuildSpotMesh(#M_SPOT_AT)
+  meshOrb     = BuildOrbMesh(#M_ORB_AT)
+
+  LpmT3dIdentity(#M_MOD)
+  LpmT3dObject(#OBJ_STATIC_AT, #M_MOD)
+
+  camRng = (LpmCpuCount() ! $5A3C96E1) & $FFFFFFFF
+  If camRng = 0 : camRng = $41239876 : EndIf
+  frame = 0
+  Repeat
+    HandleInput()
+    If sceneManual = 0 : curScene = (bezLegCount / 2) & 3 : EndIf
+    RenderFrame(frame, 1)
+    frame = frame + 1
+  ForEver
+EndProcedure
+
+Main()

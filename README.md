@@ -22,6 +22,8 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`HiResTex.z64`](cartridges/HiResTex.z64) | **High-Res Deferred Textures (256x256)** - breaks the N64's 4 KB TMEM limit by rendering perspective-correct UV coordinates and material IDs into an off-screen buffer, then resolving 256x256 RGBA16 textures (128 KB each, 32x TMEM) in parallel across the VR4300 CPU and RSP. Switches live between 320x240p, 480x360i and 640x480i with a side-by-side 32x32 TMEM comparison and procedural Bezier camera fly-around. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`TexParticles.z64`](cartridges/TexParticles.z64) | **3D Z-Buffered Textured Particles** - custom 128-bit RSP vector-unit particle microcode transforming 8 particles per vector and emitting Z-buffered, bilinear-filtered, animated sprite-sheet billboards directly to the RDP. Four scenes from 1,024 to 2,048 live particles (Inferno Vortex, Spiral Galaxy, Crystal Fountain with floor bounce, and 2,048-Particle Storm). **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`SphereUV.z64`](cartridges/SphereUV.z64) | **Spherical UV Reflections** - custom 128-bit RSP vector-unit spherical environment mapping fused with two dynamic 3D point lights and `(N·H)^16` Blinn-Phong specular, plus a real-time 3D planar mirror floor across five 64x32 environment maps (Chrome, 24K Gold, Pearl, Jade, Cyber). Four scenes featuring the Utah Teapot, Trefoil Knot, Torus, Fluted Vase and Spheres up to 7,344 triangles. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
+| [`CvgStencil.z64`](cartridges/CvgStencil.z64) | **Coverage-Bit Hardware Stencil** - disables VI anti-aliasing to repurpose the N64 RDP's 3-bit coverage and hidden RDRAM bits as a per-pixel hardware stencil buffer (`CVG_DST_SAVE`, `CVG_DST_FULL` with identity `MEMORY_RGB` blending, and `CLR_ON_CVG | CVG_X_ALPHA`). Four scenes: a 3D Z-occluded portal into a neon dimension, a framebuffer-as-texture crystal refraction lens, a sweeping 3D sunlit spotlight cone, and a live `mem_cvg == 7` stencil mask visualizer. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
+| [`RdpMipmap.z64`](cartridges/RdpMipmap.z64) | **Hardware Trilinear Mipmapping & 4 KB TMEM Mega-Tiling** - locked 60 FPS (59.8 FPS) showcase of both halves of N64 4 KB TMEM management: 6 RGBA16 mipmap levels (`32x32` down to `1x1`) packed into TMEM tiles 0–5 with 2-cycle hardware `LOD_FRAC` trilinear interpolation, plus a 128x128 (32 KB = 8x TMEM) tiled mural monument streamed across 16 seamless 32x32 TMEM tiles. Includes a live split-screen No Mipmaps vs. HW Trilinear comparison and color-coded MIP level bands. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
 | [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
@@ -38,6 +40,10 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 <img src="screenshots/tex-particles.png" width="320" alt="3D Z-Buffered Textured Particles">
 <img src="screenshots/sphere-uv-teapot.png" width="320" alt="Spherical UV Reflections: Utah Teapot">
 <img src="screenshots/sphere-uv-gallery.png" width="320" alt="Spherical UV Reflections: Curved Gallery">
+<img src="screenshots/cvg-stencil-portal.png" width="320" alt="Coverage-Bit Stencil: 3D Dimensional Portal">
+<img src="screenshots/cvg-stencil-spotlight.png" width="320" alt="Coverage-Bit Stencil: 3D Volumetric Spotlight">
+<img src="screenshots/rdp-mipmap-split.png" width="320" alt="Hardware 2-Cycle Trilinear Mipmapping Split Comparison">
+<img src="screenshots/rdp-mipmap-mega.png" width="320" alt="128x128 4 KB TMEM Mega-Texture Monument">
 <img src="screenshots/nes-emulator-logo.png" width="320" alt="NES Emulator for Nintendo 64: the start">
 </p>
 
@@ -272,6 +278,22 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `sphere_uv.n64` | the demo: four curved-object scenes, real-time 3D planar mirror floor, front-to-back sorting, Bezier fly-around and HUD |
 | `sphere_uv_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus fused 128-bit RSP vector-unit spherical UV, two-point-light diffuse and `(N·H)^16` specular |
 | `gen_assets.py` | generates the Utah Teapot, Sphere, Torus, Trefoil Knot and Fluted Vase meshes plus five 64x32 spherical environment maps at build time |
+| `build.ps1` | a headless build, not needed in the IDE |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `CvgStencil/` | |
+|---|---|
+| `cvg_stencil.n64` | the demo: 3-pass hardware coverage-bit stencil pipeline (3D portal, FB-as-texture refraction lens, 3D spotlight cone, raw mask), Bezier fly-around and HUD |
+| `cvg_stencil_rsp.n64rsp` | the RSP queue program (`lpm_t3d` 3D pipeline) |
+| `gen_textures.py` | generates the 32x32 RGBA16 sunlit temple and neon cyber textures at build time |
+| `build.ps1` | a headless build, not needed in the IDE |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `RdpMipmap/` | |
+|---|---|
+| `rdp_mipmap.n64` | the demo: 2-cycle hardware trilinear mipmapping (split comparison, full corridor, color-coded LOD bands), 128x128 16-tile TMEM mega-texture monument and HUD |
+| `rdp_mipmap_rsp.n64rsp` | the RSP queue program (`lpm_t3d` 3D pipeline) |
+| `gen_mipmaps.py` | generates the 6-level RGBA16 mipmap pyramids (32x32 down to 1x1) and 16x 32x32 mega-texture tiles at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
 | `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
 

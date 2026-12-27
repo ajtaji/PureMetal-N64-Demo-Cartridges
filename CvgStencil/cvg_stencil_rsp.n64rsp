@@ -1,0 +1,17 @@
+; ======================================================================
+;  cvg_stencil_rsp.n64rsp - RSP queue program for N64 Coverage-Bit
+;  Stencil & Refraction Lens Demo (LibPureMetal64)
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

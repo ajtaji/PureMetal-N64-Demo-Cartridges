@@ -43,11 +43,19 @@ CARTS = {
     "SphereUV": ("sphere_uv.n64", "SphereUV", (
         ("suv_hud", 11, ["FFFFFFFF"], {"outline": 1}),
         ("suv_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+    "CvgStencil": ("cvg_stencil.n64", "CvgStencil", (
+        ("cvg_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("cvg_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+    "RdpMipmap": ("rdp_mipmap.n64", "RdpMipmap", (
+        ("mip_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("mip_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
 }
 ASSET_SCRIPTS = {
     "HiResTex": "gen_textures.py",
     "TexParticles": "gen_sprites.py",
     "SphereUV": "gen_assets.py",
+    "CvgStencil": "gen_textures.py",
+    "RdpMipmap": "gen_mipmaps.py",
 }
 SAVE_TYPES = {"RspFuzz": 0x30}         # SRAM 256 Kbit
 

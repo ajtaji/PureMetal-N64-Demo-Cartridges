@@ -1,0 +1,629 @@
+; ======================================================================
+;  rdp_mipmap.n64 - Hardware RDP 2-Cycle Trilinear Mipmapping &
+;  4 KB TMEM Mega-Texture Tiling Demo for the Nintendo 64
+; ======================================================================
+;  Showcases BOTH halves of N64 4 KB TMEM texture management natively
+;  on real RDP silicon via LibPureMetal64:
+;    1. Real 2-Cycle Hardware Trilinear Mipmapping:
+;       Packs all 6 mipmap levels (32x32, 16x16, 8x8, 4x4, 2x2, 1x1)
+;       into 4 KB TMEM on tiles 0..5 via LpmRdpLoadTextures(), enables
+;       LpmRdpMipmap(#LPM_MIP_INTERPOLATE, 6) + LpmRdpCombinerMipmap()
+;       + LpmT3dTextureLevels(h, 6) so the RDP computes per-pixel LOD
+;       and smoothly trilinear-blends adjacent levels via LOD_FRAC!
+;    2. 4 KB TMEM Mega-Texture Tiling:
+;       Splits a 128x128 RGBA16 (32 KB = 8x TMEM!) mural monument into
+;       16 seamless 32x32 tiles streamed through 4 KB TMEM at 60 FPS.
+;
+;  SHOWCASE SCENES (curve-synced auto-cycle or press Z/A):
+;    0 : SPLIT NO MIPS | TRILINEAR  (Left: shimmering; Right: silky HW mips)
+;    1 : HARDWARE TRILINEAR MIPS    (Full-screen 6-level RDP trilinear hall)
+;    2 : LIVE MIP-LEVEL BANDS       (Cyan->Green->Gold->Orange->Magenta LOD!)
+;    3 : 4KB TMEM MEGA-TEXTURE      (128x128 = 16x 2KB TMEM tiled monument!)
+;
+;  CONTROLS:
+;    Stick        : Manual camera fly / look
+;    Z / A        : Cycle showcase scene
+;    B            : Pause / resume camera motion
+;    D-Left/START : Reset camera & auto-cycle
+; ======================================================================
+EnableFloatingPoint
+
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_pad.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+
+ASM
+  .rspfile  "rdp_mipmap_rsp.n64rsp"     ; LpmCartFile(0)
+  .cartfile "mip_hud.pmft"              ; LpmCartFile(1)
+  .cartfile "mip_fps.pmft"              ; LpmCartFile(2)
+  .cartfile "mip_floor.bin"             ; LpmCartFile(3) -> 2,736 B (6-level floor mip pyramid)
+  .cartfile "mip_wall.bin"              ; LpmCartFile(4) -> 2,736 B (6-level wall mip pyramid)
+  .cartfile "mip_debug.bin"             ; LpmCartFile(5) -> 2,736 B (6-level color-coded LOD pyramid)
+  .cartfile "mega_tiles.bin"            ; LpmCartFile(6) -> 32,768 B (16 x 2KB 32x32 TMEM mega-tiles)
+EndASM
+
+; ======================================================================
+;  MEMORY MAP (all buffers below $A03C0000: works on stock 4 MB & 8 MB!)
+; ======================================================================
+#W = 320 : #H = 240
+#Y_TOP = 30 : #Y_BOT = 214
+
+#M_FLOOR_AT     = $80100000             ; 16 KB: long perspective tiled corridor floor + ceiling
+#M_WALLS_AT     = $80104000             ; 16 KB: colonnade walls + 12 carved pillars down corridor
+#M_OBELISK_AT   = $80108000             ; 4 KB: spinning centerpiece cube
+#M_MEGA_BASE    = $80109000             ; 16 x 1 KB = 16 KB: 16 tile meshes for 128x128 Mega-Mural!
+
+#RSP_PROG_AT    = $A0120000             ; 32 KB: RSP program copy
+#FONT_HUD_AT    = $80128000             ; 48 KB: Lato 11 HUD font
+#FONT_HUD_ROOM  = $0000C000
+#FONT_FPS_AT    = $80134000             ; 32 KB: Lato 18 FPS font
+#FONT_FPS_ROOM  = $00008000
+
+#FR_BASE        = $A0140000             ; 3 x 2 x 1 KB = 6 KB: triple-buffered frame blocks
+#OBJ_STATIC_AT  = $A0142000             ; 128 B: static corridor object
+#OBJ_POOL_BASE  = $A0142400             ; 3 x 8 x 128 B = 3 KB: triple-buffered dynamic objects
+#TEX_REC_BASE   = $A0143400             ; 3 x 6 x 48 B = 864 B: LpmRdpLoadTextures descriptor tables
+#TEX_MFLOOR_AT  = $A0144000             ; 2,736 B (padded to 4 KB): 6-level floor mipmap pyramid
+#TEX_MWALL_AT   = $A0145000             ; 2,736 B (padded to 4 KB): 6-level wall mipmap pyramid
+#TEX_MDEBUG_AT  = $A0146000             ; 2,736 B (padded to 4 KB): 6-level color-coded LOD pyramid
+#TEX_MEGA_AT    = $A0148000             ; 32,768 B ($A0148000..$A014FFFF): 16 x 2KB 32x32 mega-tiles!
+
+#T3D_WORK_AT    = $A0180000             ; 64 KB: lpm_t3d vertex work buffer
+#T3D_WORK_SZ    = $00010000
+#HUD_BLK_AT     = $80190000             ; 4 x 16 KB cached: per-scene static HUD blocks
+#HUD_BLK_SZ     = $00004000
+#HUD_DYN_AT     = $801D0000             ; 3 x 4 KB cached: triple-buffered 10 Hz dynamic HUD blocks
+#HUD_DYN_SZ     = $00001000
+; ($801E0000..$801FFFF0 reserved for VR4300 CPU stack!)
+
+#DSP_LO         = $A0200000             ; 1.1 MB display pool (3 x 150 KB = 450 KB)
+#DSP_HI         = $A0320000
+#ZBUF_AT        = $A0320000             ; 150 KB: 16-bit Z-buffer ($A0320000..$A0345800)
+#RQ_BUFS_AT     = $A0380000             ; 128 KB: 2 x 64 KB lpm_t3d RDP buffers
+
+#M_PROJ = 0 : #M_VIEW = 1 : #M_MOD = 2
+
+; ======================================================================
+;  GLOBALS
+; ======================================================================
+Global rq.i, hudFont.i, fpsFont.i, hudBlkReady.i
+Global Dim hudBlk.i[4]
+Global Dim hudDynBlk.i[3]
+Global hudDynSlot.i = 0, hudDynAge.i = 99, hudDynScene.i = -1
+Global meshFloor.i, meshWalls.i, meshObelisk.i
+Global Dim megaMesh.i[16]
+Global Dim srtBuf.f[9]
+Global meshErrs.i, drawErrs.i, frame.i, stateSlot.i = 0
+
+Global curScene.i = 0, sceneManual.i = 0, camManual.i = 0, simPaused.i = 0
+Global camYaw.d = 0.0, camPitch.d = -0.10, camDist.d = 6.20
+Global animSec.d = 0.0, lastDtSec.d = 0.0167
+
+; Frame timing
+Global tTotalUs.i, prevFrameTick.i = 0, smoothTotUs.i = 16667
+
+; ======================================================================
+;  MIPMAP TABLE INITIALIZER (6 levels: 32, 16, 8, 4, 2, 1 in 4 KB TMEM)
+; ======================================================================
+Procedure InitMipTable(tblAt.i, baseAddr.i)
+  Protected k.i, sz.i, off.i = 0, r.i, fmt.i = #LPM_TEX_RGBA16 | #LPM_TEX_WRAP
+  For k = 0 To 5
+    sz = 32 >> k
+    r = tblAt + k * #LPM_TEXREC_BYTES
+    PokeI(r + 0,  baseAddr + off)
+    PokeI(r + 8,  sz)
+    PokeI(r + 16, sz)
+    PokeI(r + 24, sz)
+    PokeI(r + 32, fmt)
+    PokeI(r + 40, LpmRdpTexShift(k, k))
+    If sz * sz * 2 >= 8 : off = off + sz * sz * 2 : Else : off = off + 8 : EndIf
+  Next
+EndProcedure
+
+; ======================================================================
+;  PROCEDURAL 3D MESHES (Long Perspective Hall + 16-Tile Mega-Monument!)
+; ======================================================================
+Procedure AddTexBox(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, uMax.i, vMax.i)
+  Protected a.i, b.i, c.i, d.i
+  Protected ix0.i = LpmT3dTrunc(x0 * 256.0), ix1.i = LpmT3dTrunc(x1 * 256.0)
+  Protected iy0.i = LpmT3dTrunc(y0 * 256.0), iy1.i = LpmT3dTrunc(y1 * 256.0)
+  Protected iz0.i = LpmT3dTrunc(z0 * 256.0), iz1.i = LpmT3dTrunc(z1 * 256.0)
+  a = LpmMeshVertex(ix0, iy0, iz1, 0, 0, 32767, $FFFFFF, 0, vMax)
+  b = LpmMeshVertex(ix1, iy0, iz1, 0, 0, 32767, $FFFFFF, uMax, vMax)
+  c = LpmMeshVertex(ix1, iy1, iz1, 0, 0, 32767, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz1, 0, 0, 32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz0, 0, 0, -32767, $FFFFFF, 0, vMax)
+  b = LpmMeshVertex(ix0, iy0, iz0, 0, 0, -32767, $FFFFFF, uMax, vMax)
+  c = LpmMeshVertex(ix0, iy1, iz0, 0, 0, -32767, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz0, 0, 0, -32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz1, 32767, 0, 0, $FFFFFF, 0, vMax)
+  b = LpmMeshVertex(ix1, iy0, iz0, 32767, 0, 0, $FFFFFF, uMax, vMax)
+  c = LpmMeshVertex(ix1, iy1, iz0, 32767, 0, 0, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz1, 32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix0, iy0, iz0, -32767, 0, 0, $FFFFFF, 0, vMax)
+  b = LpmMeshVertex(ix0, iy0, iz1, -32767, 0, 0, $FFFFFF, uMax, vMax)
+  c = LpmMeshVertex(ix0, iy1, iz1, -32767, 0, 0, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, -32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  ; Top (+Y) face
+  a = LpmMeshVertex(ix0, iy1, iz1, 0, 32767, 0, $FFFFFF, 0, uMax)
+  b = LpmMeshVertex(ix1, iy1, iz1, 0, 32767, 0, $FFFFFF, uMax, uMax)
+  c = LpmMeshVertex(ix1, iy1, iz0, 0, 32767, 0, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, 0, 32767, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  ; Bottom (-Y) face
+  a = LpmMeshVertex(ix0, iy0, iz0, 0, -32767, 0, $FFFFFF, 0, uMax)
+  b = LpmMeshVertex(ix1, iy0, iz0, 0, -32767, 0, $FFFFFF, uMax, uMax)
+  c = LpmMeshVertex(ix1, iy0, iz1, 0, -32767, 0, $FFFFFF, uMax, 0)
+  d = LpmMeshVertex(ix0, iy0, iz1, 0, -32767, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+EndProcedure
+
+Procedure.i BuildCorridorFloorMesh(memAt.i)
+  ; Sweeping 14x40-unit perspective hall floor + vaulted ceiling (ideal for mipmap LOD gradient!)
+  Protected gx.i, gz.i, a.i, b.i, c.i, d.i, x0.i, x1.i, z0.i, z1.i
+  If LpmMeshBegin(memAt, $4000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; Floor: 2 x 10 segments covering X=[-7,+7], Z=[-34,+6], each segment tiles 4x4 repeats (4096 S10.5!)
+  For gz = 0 To 9
+    z0 = (gz * 4 - 34) * 256 : z1 = z0 + 4 * 256
+    For gx = 0 To 1
+      x0 = (gx * 7 - 7) * 256 : x1 = x0 + 7 * 256
+      a = LpmMeshVertex(x0, 0, z1, 0, 32767, 0, $FFFFFF, 0, 4096)
+      b = LpmMeshVertex(x1, 0, z1, 0, 32767, 0, $FFFFFF, 6144, 4096)
+      c = LpmMeshVertex(x1, 0, z0, 0, 32767, 0, $FFFFFF, 6144, 0)
+      d = LpmMeshVertex(x0, 0, z0, 0, 32767, 0, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+      ; High ceiling at Y = +6.5
+      a = LpmMeshVertex(x0, 1664, z0, 0, -32767, 0, $B8C8E8, 0, 4096)
+      b = LpmMeshVertex(x1, 1664, z0, 0, -32767, 0, $B8C8E8, 6144, 4096)
+      c = LpmMeshVertex(x1, 1664, z1, 0, -32767, 0, $B8C8E8, 6144, 0)
+      d = LpmMeshVertex(x0, 1664, z1, 0, -32767, 0, $B8C8E8, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildCorridorWallsMesh(memAt.i)
+  ; Long side walls + 10 perspective colonnade pillars down both sides of the hall!
+  Protected gz.i, a.i, b.i, c.i, d.i, z0.i, z1.i, pz.d
+  If LpmMeshBegin(memAt, $4000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For gz = 0 To 7
+    z0 = (gz * 5 - 34) * 256 : z1 = z0 + 5 * 256
+    ; Left wall at X = -7 (facing +X inward)
+    a = LpmMeshVertex(-1792, 0,    z0, 32767, 0, 0, $FFFFFF, 0, 4096)
+    b = LpmMeshVertex(-1792, 0,    z1, 32767, 0, 0, $FFFFFF, 4096, 4096)
+    c = LpmMeshVertex(-1792, 1664, z1, 32767, 0, 0, $FFFFFF, 4096, 0)
+    d = LpmMeshVertex(-1792, 1664, z0, 32767, 0, 0, $FFFFFF, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+    LpmMeshQuad(d, c, b, a)
+    ; Right wall at X = +7 (facing -X inward)
+    a = LpmMeshVertex(1792, 0,    z1, -32767, 0, 0, $FFFFFF, 0, 4096)
+    b = LpmMeshVertex(1792, 0,    z0, -32767, 0, 0, $FFFFFF, 4096, 4096)
+    c = LpmMeshVertex(1792, 1664, z0, -32767, 0, 0, $FFFFFF, 4096, 0)
+    d = LpmMeshVertex(1792, 1664, z1, -32767, 0, 0, $FFFFFF, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+    LpmMeshQuad(d, c, b, a)
+  Next
+  ; Far end wall at Z = -34 closing the cathedral hall!
+  a = LpmMeshVertex(-1792, 0,    -34 * 256, 0, 0, 32767, $FFFFFF, 0, 4096)
+  b = LpmMeshVertex( 1792, 0,    -34 * 256, 0, 0, 32767, $FFFFFF, 6144, 4096)
+  c = LpmMeshVertex( 1792, 1664, -34 * 256, 0, 0, 32767, $FFFFFF, 6144, 0)
+  d = LpmMeshVertex(-1792, 1664, -34 * 256, 0, 0, 32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  ; 5 pairs of receding corridor pillars (X = +-4.2, Z = -2, -8, -14, -20, -26)
+  For gz = 0 To 4
+    pz = -2.0 - gz * 6.0
+    AddTexBox(-4.65, 0.0, pz - 0.55, -3.75, 6.50, pz + 0.55, 1024, 5120)
+    AddTexBox( 3.75, 0.0, pz - 0.55,  4.65, 6.50, pz + 0.55, 1024, 5120)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildObeliskMesh(memAt.i)
+  If LpmMeshBegin(memAt, $1000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  AddTexBox(-0.95, -0.95, -0.95, 0.95, 0.95, 0.95, 2048, 2048)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure BuildMegaTileMeshes()
+  ; 16 individual 32x32-tile quads assembling one seamless 128x128 (32 KB = 8x TMEM!) double-sided monument!
+  Protected tx.i, ty.i, k.i, a.i, b.i, c.i, d.i
+  Protected x0.i, x1.i, y0.i, y1.i
+  For ty = 0 To 3
+    For tx = 0 To 3
+      k = ty * 4 + tx
+      If LpmMeshBegin(#M_MEGA_BASE + k * $400, $400, 8) = 0 : meshErrs = meshErrs + 1 : Continue : EndIf
+      x0 = (tx - 2) * 320 : x1 = x0 + 320
+      y1 = (2 - ty) * 320 : y0 = y1 - 320
+      ; Front face (Z = +32)
+      a = LpmMeshVertex(x0, y0, 32, 0, 0, 32767, $FFFFFF, 0, 992)
+      b = LpmMeshVertex(x1, y0, 32, 0, 0, 32767, $FFFFFF, 992, 992)
+      c = LpmMeshVertex(x1, y1, 32, 0, 0, 32767, $FFFFFF, 992, 0)
+      d = LpmMeshVertex(x0, y1, 32, 0, 0, 32767, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+      ; Back face (Z = -32)
+      a = LpmMeshVertex(x1, y0, -32, 0, 0, -32767, $FFFFFF, 0, 992)
+      b = LpmMeshVertex(x0, y0, -32, 0, 0, -32767, $FFFFFF, 992, 992)
+      c = LpmMeshVertex(x0, y1, -32, 0, 0, -32767, $FFFFFF, 992, 0)
+      d = LpmMeshVertex(x1, y1, -32, 0, 0, -32767, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+      megaMesh(k) = LpmMeshEnd()
+      If megaMesh(k) = 0 : meshErrs = meshErrs + 1 : EndIf
+    Next
+  Next
+EndProcedure
+
+; ======================================================================
+;  OBJECT, HUD, INPUT & MAILBOX HELPERS
+; ======================================================================
+Procedure.i FrAt(idx.i)
+  ProcedureReturn #FR_BASE + (stateSlot * 2 + idx) * $400
+EndProcedure
+
+Procedure.i ObjAt(idx.i)
+  ProcedureReturn #OBJ_POOL_BASE + (stateSlot * 8 + idx) * 128
+EndProcedure
+
+Procedure SetObjSRT(idx.i, sx.f, sy.f, sz.f, rx.f, ry.f, rz.f, tx.f, ty.f, tz.f)
+  srtBuf(0) = sx : srtBuf(1) = sy : srtBuf(2) = sz
+  srtBuf(3) = rx : srtBuf(4) = ry : srtBuf(5) = rz
+  srtBuf(6) = tx : srtBuf(7) = ty : srtBuf(8) = tz
+  LpmT3dObjectSRT(ObjAt(idx), @srtBuf(0))
+EndProcedure
+
+Procedure.s FmtTenths(v10.i)
+  Protected whole.i = v10 / 10, frac.i = v10 % 10
+  If frac < 0 : frac = -frac : EndIf
+  ProcedureReturn Str(whole) + "." + Str(frac)
+EndProcedure
+
+Procedure DrawHudPanel(x0.i, y0.i, x1.i, y1.i, r.i, g.i, b.i, br.i, bg.i, bb.i)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(r, g, b, 255)
+  LpmRdpFillRect(x0, y0, x1, y1)
+  LpmRdpFillColour(br, bg, bb, 255)
+  LpmRdpFillRect(x0, y0, x1, y0 + 1)
+  LpmRdpFillRect(x0, y1 - 1, x1, y1)
+EndProcedure
+
+Procedure EnsureHudBlocks()
+  Protected v.i, title.s
+  If hudBlkReady Or hudFont = 0 : ProcedureReturn : EndIf
+  hudBlkReady = 1
+  For v = 0 To 3
+    If LpmRdpBlockBegin(#HUD_BLK_AT + v * #HUD_BLK_SZ, #HUD_BLK_SZ)
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(0, 0, 218, #Y_TOP, 8, 12, 24, 70, 175, 235)
+      DrawHudPanel(218, 0, #W, #Y_TOP, 8, 14, 22, 80, 235, 165)
+      DrawHudPanel(0, #Y_BOT, #W, #H, 8, 12, 24, 70, 150, 215)
+      If v = 0
+        DrawHudPanel(8, #Y_TOP + 6, 100, #Y_TOP + 21, 26, 10, 14, 240, 110, 95)
+        DrawHudPanel(204, #Y_TOP + 6, 312, #Y_TOP + 21, 10, 20, 30, 90, 235, 255)
+      EndIf
+      LpmTextMode()
+      Select v
+        Case 0 : title = "LibPureMetal64  NO MIPS | HW MIP"
+        Case 1 : title = "LibPureMetal64  TRILINEAR MIPS"
+        Case 2 : title = "LibPureMetal64  MIP LEVEL BANDS"
+        Default : title = "LibPureMetal64  128x128 TMEM TILE"
+      EndSelect
+      LpmFontStyle(hudFont, 0, $E8F8FFFF, 0, 0, 0)
+      LpmTextPrint(hudFont, 8, 3, title)
+      LpmFontStyle(hudFont, 0, $9ABAE0FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 14, #Y_BOT + 7, "Stick:Cam  Z:Scene  B:Pause  START:Reset")
+      If v = 0
+        LpmFontStyle(hudFont, 0, $FFA494FF, 0, 0, 0)
+        LpmTextPrint(hudFont, 16, #Y_TOP + 8, "NO MIPMAPS")
+        LpmFontStyle(hudFont, 0, $8CF4FFFF, 0, 0, 0)
+        LpmTextPrint(hudFont, 212, #Y_TOP + 8, "HW TRILINEAR")
+      EndIf
+      hudBlk(v) = LpmRdpBlockEnd()
+    EndIf
+  Next
+EndProcedure
+
+Procedure ResetDefaults()
+  curScene = 0 : sceneManual = 0 : camManual = 0 : simPaused = 0
+  camYaw = 0.0 : camPitch = -0.10 : camDist = 6.20 : animSec = 0.0
+EndProcedure
+
+Procedure HandleInput()
+  Protected pr.i, sx.i, sy.i
+  LpmPadRead()
+  pr = LpmPadPressed(0)
+  sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+  If sx > 12 Or sx < -12 Or sy > 12 Or sy < -12
+    camManual = 1
+    camYaw = camYaw + sx * 0.024 * lastDtSec
+    camPitch = camPitch + sy * 0.016 * lastDtSec
+    If camPitch < -0.55 : camPitch = -0.55 : EndIf
+    If camPitch > 0.55 : camPitch = 0.55 : EndIf
+  EndIf
+  If (pr & #LPM_PAD_Z) Or (pr & #LPM_PAD_A)
+    curScene = (curScene + 1) & 3 : sceneManual = 1
+  EndIf
+  If pr & #LPM_PAD_B : simPaused = simPaused ! 1 : EndIf
+  If (pr & #LPM_PAD_LEFT) Or (pr & #LPM_PAD_START) : ResetDefaults() : EndIf
+EndProcedure
+
+; ======================================================================
+;  DRAW HALL HELPER (mode 0 = NO MIPS 1-cycle, 1 = 2-cycle TRILINEAR, 2 = COLOR-CODED LOD)
+; ======================================================================
+Procedure DrawHallPass(fr.i, mode.i)
+  Protected hF.i, hW.i
+  LpmRdpDepth(#LPM_Z_ON)
+  If mode = 0
+    ; Traditional un-mipmapped 1-cycle bilinear (level 0 only -> shimmers in perspective!)
+    LpmRdpMode3D(1, 1, 0)
+    LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+    hF = LpmRdpLoadTexture(#TEX_MFLOOR_AT, 32, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)
+    LpmT3dTexture(hF) : LpmT3dRdpFlush(rq)
+    If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+    hW = LpmRdpLoadTexture(#TEX_MWALL_AT, 32, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)
+    LpmT3dTexture(hW) : LpmT3dRdpFlush(rq)
+    If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshWalls) = 0 : drawErrs = drawErrs + 1 : EndIf
+    If LpmT3dDrawObject(rq, fr, ObjAt(0), meshObelisk) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Else
+    ; Real N64 2-cycle Hardware Trilinear Mipmapping (6 levels packed in 4 KB TMEM!)
+    LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | $C00, 0)
+    LpmRdpFilter(#LPM_FILTER_BILINEAR)
+    LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+    LpmRdpMipmap(#LPM_MIP_INTERPOLATE, 6)
+    LpmRdpCombinerMipmap(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+
+    If mode = 2
+      hF = LpmRdpLoadTextures(#TEX_REC_BASE + 2 * 6 * #LPM_TEXREC_BYTES, 6)
+      LpmT3dTextureLevels(hF, 6) : LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshWalls) = 0 : drawErrs = drawErrs + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, ObjAt(0), meshObelisk) = 0 : drawErrs = drawErrs + 1 : EndIf
+    Else
+      hF = LpmRdpLoadTextures(#TEX_REC_BASE + 0 * 6 * #LPM_TEXREC_BYTES, 6)
+      LpmT3dTextureLevels(hF, 6) : LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+      hW = LpmRdpLoadTextures(#TEX_REC_BASE + 1 * 6 * #LPM_TEXREC_BYTES, 6)
+      LpmT3dTextureLevels(hW, 6) : LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, fr, #OBJ_STATIC_AT, meshWalls) = 0 : drawErrs = drawErrs + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, ObjAt(0), meshObelisk) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+    LpmRdpMipmap(#LPM_MIP_NONE, 0)
+  EndIf
+  LpmT3dTexture(0)
+EndProcedure
+
+; ======================================================================
+;  RENDER ONE COMPLETE HARDWARE MIPMAP / MEGA-TILE FRAME
+; ======================================================================
+Procedure.i RenderFrame(f.i, showHud.i)
+  Protected fb.i, t0.i, t1.i, t2.i, dtUs.i, dtSec.d
+  Protected ex.d, ey.d, ez.d, lx.d, ly.d, lz.d
+  Protected fr.i, k.i, hT.i, fps10.i, line2.s, fpsStr.s, subTag.s
+
+  fb = LpmDisplayGet()
+  t0 = LpmCpuCount()
+  If prevFrameTick <> 0
+    tTotalUs = (((t0 - prevFrameTick) & $FFFFFFFF) * 64) / 3000
+    If tTotalUs > 3000 And tTotalUs < 500000 : smoothTotUs = (smoothTotUs * 7 + tTotalUs) / 8 : EndIf
+    dtUs = tTotalUs
+    If dtUs < 4000 : dtUs = 4000 : EndIf
+    If dtUs > 100000 : dtUs = 100000 : EndIf
+  Else
+    dtUs = 16667
+  EndIf
+  prevFrameTick = t0
+
+  dtSec = dtUs / 1000000.0
+  lastDtSec = dtSec
+  If simPaused = 0 : animSec = animSec + dtSec : EndIf
+
+  ; Sweeping perspective corridor camera (glides down & sweeps subtly so mip aliasing is dramatic!)
+  If camManual = 0
+    If curScene = 3
+      ; Scene 3 (128x128 Mega-Texture Monument): smooth showcase framing the entire 4x4 tiled mural!
+      ex = 3.20 * LpmT3dSin(animSec * 0.55)
+      ey = 2.85 + 0.45 * LpmT3dSin(animSec * 0.85)
+      ez = 1.60 + 0.80 * LpmT3dCos(animSec * 0.55)
+      lx = 0.0 : ly = 2.75 : lz = -6.0
+    Else
+      ex = 1.65 * LpmT3dSin(animSec * 0.65)
+      ey = 1.75 + 0.45 * LpmT3dSin(animSec * 0.90)
+      ez = 2.80 - 4.50 * (0.5 - 0.5 * LpmT3dCos(animSec * 0.45))
+      lx = 0.70 * LpmT3dSin(animSec * 0.48)
+      ly = 1.35 + 0.20 * LpmT3dCos(animSec * 0.70)
+      lz = ez - 12.0
+    EndIf
+  Else
+    ex = camDist * LpmT3dSin(camYaw) : ey = 2.20 + 2.0 * LpmT3dSin(camPitch) : ez = 2.0 - camDist * LpmT3dCos(camYaw)
+    lx = 0.0 : ly = 1.80 : lz = -8.0
+  EndIf
+
+  stateSlot = (stateSlot + 1) % 3
+  fr = FrAt(0)
+
+  LpmT3dViewport(0, 0, #W, #H)
+  LpmT3dPerspective(#M_PROJ, 54.0, 320.0 / 240.0, 0.5, 48.0)
+  LpmT3dLookAt(#M_VIEW, ex, ey, ez, lx, ly, lz, 0.0, 1.0, 0.0)
+
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dAmbient(0.55, 0.58, 0.65)
+  LpmT3dEmissive(0, 0, 0)
+  LpmT3dLightDir(0, 0.35, 0.85, 0.55, 0.52, 0.52, 0.48, 0.0, 0.0, 0.0)
+  LpmT3dLights(1)
+  LpmT3dFrame(fr, #M_PROJ, #M_VIEW)
+
+  SetObjSRT(0, 1.0, 1.0, 1.0, animSec * 0.75, animSec * 1.15, 0.25 * LpmT3dSin(animSec), 0.0, 2.35 + 0.30 * LpmT3dSin(animSec * 1.4), -8.5)
+  SetObjSRT(1, 1.0, 1.0, 1.0, 0.0, 0.42 * LpmT3dSin(animSec * 0.7), 0.0, 0.0, 2.75, -6.0)
+
+  t1 = LpmCpuCount()
+
+  LpmRdpAttach(fb)
+  LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+  LpmRdpZBuffer(#ZBUF_AT)
+  LpmRdpZClear()
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(8, 13, 28, 255)
+  LpmRdpFillRect(0, #Y_TOP, #W, #Y_BOT)
+
+  Select curScene
+    Case 0
+      ; SCENE 0: Split-Screen Compare! Left = NO MIPMAPS (shimmer); Right = 2-CYCLE HW TRILINEAR!
+      LpmRdpScissor(0, #Y_TOP, 160, #Y_BOT)
+      DrawHallPass(fr, 0)
+      LpmRdpScissor(160, #Y_TOP, #W, #Y_BOT)
+      DrawHallPass(fr, 1)
+      LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+      LpmRdpDepth(#LPM_Z_OFF)
+      LpmRdpModeFill(0)
+      LpmRdpFillColour(210, 245, 255, 255)
+      LpmRdpFillRect(159, #Y_TOP, 161, #Y_BOT)
+
+    Case 1
+      ; SCENE 1: Full-Screen 6-Level Hardware RDP Trilinear Mipmapping!
+      DrawHallPass(fr, 1)
+
+    Case 2
+      ; SCENE 2: Live Color-Coded Mipmap Level Bands (Cyan->Green->Gold->Orange->Magenta!)
+      DrawHallPass(fr, 2)
+
+    Default
+      ; SCENE 3: Draw 128x128 Mega-Monument FIRST so hardware early Z-reject skips occluded corridor pixels (59.8 FPS!)
+      LpmRdpDepth(#LPM_Z_ON)
+      LpmRdpMode3D(1, 1, 0)
+      LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+      For k = 0 To 15
+        hT = LpmRdpLoadTexture(#TEX_MEGA_AT + k * 2048, 32, 32, #LPM_TEX_RGBA16)
+        LpmT3dTexture(hT) : LpmT3dRdpFlush(rq)
+        If LpmT3dDrawObject(rq, fr, ObjAt(1), megaMesh(k)) = 0 : drawErrs = drawErrs + 1 : EndIf
+      Next
+      LpmT3dTexture(0)
+      DrawHallPass(fr, 1)
+  EndSelect
+
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpScissor(0, 0, #W, #H)
+
+  If showHud And hudFont
+    EnsureHudBlocks()
+    If hudBlk(curScene & 3)
+      LpmRdpBlockRun(hudBlk(curScene & 3))
+    EndIf
+    hudDynAge = hudDynAge + 1
+    If hudDynAge >= 6 Or curScene <> hudDynScene Or hudDynBlk(hudDynSlot) = 0
+      hudDynAge = 0 : hudDynScene = curScene
+      hudDynSlot = (hudDynSlot + 1) % 3
+      If LpmRdpBlockBegin(#HUD_DYN_AT + hudDynSlot * #HUD_DYN_SZ, #HUD_DYN_SZ)
+        LpmRdpDepth(#LPM_Z_OFF)
+        LpmTextMode()
+        fps10 = 10000000 / (smoothTotUs + 1)
+        If fps10 > 600 : fps10 = 600 : EndIf
+        Select curScene
+          Case 0 : subTag = "6 MIPS IN 4KB TMEM  "
+          Case 1 : subTag = "2-CYC LOD_FRAC MIP  "
+          Case 2 : subTag = "CY>GN>GD>OR>MG LOD  "
+          Default : subTag = "16x 32x32=128x128   "
+        EndSelect
+        LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+        line2 = subTag + FmtTenths(smoothTotUs / 100) + "ms"
+        LpmTextPrint(hudFont, 8, 16, line2)
+        If fpsFont
+          fpsStr = FmtTenths(fps10) + " FPS"
+          LpmTextPrint(fpsFont, 226, 5, fpsStr)
+        EndIf
+        hudDynBlk(hudDynSlot) = LpmRdpBlockEnd()
+      EndIf
+    EndIf
+    If hudDynBlk(hudDynSlot)
+      LpmRdpBlockRun(hudDynBlk(hudDynSlot))
+    EndIf
+  EndIf
+
+  LpmRdpDetachShow(fb)
+  t2 = LpmCpuCount()
+  If tTotalUs = 0 : tTotalUs = (((t2 - t0) & $FFFFFFFF) * 64) / 3000 : EndIf
+  ProcedureReturn fb
+EndProcedure
+
+; ======================================================================
+;  MAIN ENTRY
+; ======================================================================
+Procedure Main()
+  Protected fbytes.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmInterruptsOn()
+
+  LpmDisplayMemory(#DSP_LO, #DSP_HI, 0, 0)
+  LpmDisplaySpread(0)
+  If LpmDisplayInit(#W, #H, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO) = 0
+    Repeat : ForEver
+  EndIf
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmPadScan()
+
+  rq = LpmRspqProgram(LpmCartFile(0), #RSP_PROG_AT)
+  If rq = 0
+    Repeat : ForEver
+  EndIf
+  LpmT3dRdpBuffers(#RQ_BUFS_AT, $20000)
+  LpmT3dWork(#T3D_WORK_AT, #T3D_WORK_SZ)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+
+  fbytes = (LpmCartFileLen(1) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_HUD_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(1), #FONT_HUD_AT, fbytes))
+    hudFont = LpmFontLoad(#FONT_HUD_AT, fbytes)
+  EndIf
+  fbytes = (LpmCartFileLen(2) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_FPS_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(2), #FONT_FPS_AT, fbytes))
+    fpsFont = LpmFontLoad(#FONT_FPS_AT, fbytes)
+    If fpsFont
+      LpmFontStyle(fpsFont, 0, $7EFFB8FF, 0, 0, 0)
+    EndIf
+  EndIf
+
+  LpmPiWait(LpmPiRead(LpmCartFile(3), #TEX_MFLOOR_AT, 2736))
+  LpmPiWait(LpmPiRead(LpmCartFile(4), #TEX_MWALL_AT,  2736))
+  LpmPiWait(LpmPiRead(LpmCartFile(5), #TEX_MDEBUG_AT, 2736))
+  LpmPiWait(LpmPiRead(LpmCartFile(6), #TEX_MEGA_AT,   32768))
+
+  InitMipTable(#TEX_REC_BASE + 0 * 6 * #LPM_TEXREC_BYTES, #TEX_MFLOOR_AT)
+  InitMipTable(#TEX_REC_BASE + 1 * 6 * #LPM_TEXREC_BYTES, #TEX_MWALL_AT)
+  InitMipTable(#TEX_REC_BASE + 2 * 6 * #LPM_TEXREC_BYTES, #TEX_MDEBUG_AT)
+
+  meshFloor   = BuildCorridorFloorMesh(#M_FLOOR_AT)
+  meshWalls   = BuildCorridorWallsMesh(#M_WALLS_AT)
+  meshObelisk = BuildObeliskMesh(#M_OBELISK_AT)
+  BuildMegaTileMeshes()
+
+  LpmT3dIdentity(#M_MOD)
+  LpmT3dObject(#OBJ_STATIC_AT, #M_MOD)
+
+  frame = 0
+  Repeat
+    HandleInput()
+    If sceneManual = 0 : curScene = (LpmT3dTrunc(animSec / 7.5)) & 3 : EndIf
+    RenderFrame(frame, 1)
+    frame = frame + 1
+  ForEver
+EndProcedure
+
+Main()
