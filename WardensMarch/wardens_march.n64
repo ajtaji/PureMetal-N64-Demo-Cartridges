@@ -443,10 +443,45 @@ Procedure GfxService()
   gfxLaunched = 1
 EndProcedure
 
-; The program's idle hook: the RSP's two jobs.
-Procedure DemoIdle()
+; THE RSP IS SERVED AT ONCE, BY ITS OWN INTERRUPT (2026-12-27). The music and the torus take turns on the RSP, and
+; each turn ends in a "break". Until now the next turn began when the program next looked (DemoIdle) - without pause
+; while it waits for a display buffer, but only every few milliseconds while it draws; the RSP stood idle between
+; turns meanwhile, and in the music's busiest bars a buffer came late: short gaps heard on the console, after the
+; music was already built in time (the probe: every silence with all of the buffer's blocks built). So the RSP's
+; break (the SP interrupt) and the AI's "a buffer began" (room for the next) now do the service themselves:
+; the finished task settled, a whole buffer queued, the other program or the next buffer started - in that order,
+; the music's side before and after the torus's, so a hand-over is one interrupt, not three looks.
+; The handler runs with the interrupts off; what the program itself calls is put under the same lock (DemoIdle,
+; MusicBuild: a block at a time, so the lock is never held longer than one block's work).
+Procedure RspTurn()
+  WsService()
   GfxService()
   WsService()
+EndProcedure
+
+; The program's idle hook: the RSP's two jobs (the interrupt does the same; this is the look that needs none).
+Procedure DemoIdle()
+  Protected st.i = LpmInterruptsOff()
+  RspTurn()
+  LpmInterruptsRestore(st)
+EndProcedure
+
+; Up to n more blocks of music, each one whole before an interrupt may look at it.
+Procedure MusicBuild(n.i)
+  Protected st.i
+  While n > 0
+    st = LpmInterruptsOff()
+    WsBuild(1)
+    LpmInterruptsRestore(st)
+    n = n - 1
+  Wend
+EndProcedure
+
+; What WsPump does (a look, six blocks, a look), under the lock.
+Procedure MusicPump()
+  DemoIdle()
+  MusicBuild(#WS_STEP)
+  DemoIdle()
 EndProcedure
 
 ; The newest torus the RSP has finished: its triangles are RDP commands
@@ -642,6 +677,13 @@ Procedure DrawHud()
   EndIf
 EndProcedure
 
+; The music's records brought up to full: every block both areas still have room for.
+Procedure MusicFill()
+  DemoIdle()
+  MusicBuild(#WS_BLOCKS * 2)
+  DemoIdle()
+EndProcedure
+
 ; ----------------------------------------------------------------------
 Procedure Main()
   Protected fb.i
@@ -659,24 +701,33 @@ Procedure Main()
   InitStars()
   InitTorus()
   GfxStart(LpmCartFile(2))
+  ; the RSP's break and the AI's next buffer serve the RSP's two jobs (RspTurn, above)
+  PokeL($A4040010, $100)                  ; SP_STATUS: an interrupt at a break
+  LpmIrqAttach(#LPM_IRQ_SP, @RspTurn) : LpmIrqEnable(#LPM_IRQ_SP)
+  LpmIrqAttach(#LPM_IRQ_AI, @RspTurn) : LpmIrqEnable(#LPM_IRQ_AI)
   Repeat
-    WsPump()
+    ; THE MUSIC KEEPS UP WITH THE CLOCK, NOT WITH THE PICTURES. Three WsPumps a picture built 18 blocks, and a second
+    ; of music is 750: enough at 60 pictures a second (1080), NOT at 30 (540 - the audio interface ran empty for 28 of
+    ; every 100 ms on the console, the music heard in pieces). So a picture begins by building ALL that is missing
+    ; (MusicFill: WsBuild stops when both of its areas are full - what the time since the last picture used up, no
+    ; more), and the wait for a display buffer builds too, a block a turn: that is time the CPU has.
+    MusicFill()
     MusicClock()
     GfxRequest()
     Repeat                                ; the RSP's two jobs while no buffer is free to draw in
       fb = LpmDisplayTryGet()
-      If fb = 0 : DemoIdle() : EndIf
+      If fb = 0 : DemoIdle() : MusicBuild(1) : EndIf
     Until fb
     LpmRdpAttach(fb)
     DrawSky()
     DrawFloor()
     DrawCopper()
     DrawStars()
-    WsPump()
+    MusicPump()
     DrawTorus()
     DrawTitle()
     DrawScroller()
-    WsPump()
+    MusicPump()
     DrawHud()
     LpmRdpDetachShow(fb)
     DemoIdle()
