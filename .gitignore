@@ -5,10 +5,16 @@
 *.sym
 *.asm
 *.rspbin
+*.rspbin.rsp
 *.pmft
 PureMetalDemo/*.z64
 TrueTypeDemo/*.z64
 WardensMarch/*.z64
 RspFuzz/*.z64
+HdrBloom/*.z64
+HiResTex/*.z64
+TexParticles/*.z64
+SphereUV/*.z64
+_preview_*.png
 dist/
 *.bin.layout

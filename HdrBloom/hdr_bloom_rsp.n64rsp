@@ -1,0 +1,26 @@
+; ======================================================================
+;  hdr_bloom_rsp.n64rsp - RSP queue program for the N64 HDR & Bloom demo
+;  Combines LibPureMetal64's lpm_t3d 3D pipeline (lit + clipped) with
+;  the custom RSP Vector Unit HDR & Bloom post-processing segments (1-3).
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST
+#LPM_SEG_PROGRAM = (1 << 1) | (1 << 2) | (1 << 3)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "hdr_bloom_post.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #HDR_CMD_DOWNSAMPLE
+      If RspqSegment(#HDR_SEG_DOWN) : HdrDownsample() : EndIf
+    Case #HDR_CMD_BLUR_H, #HDR_CMD_BLUR_V
+      If RspqSegment(#HDR_SEG_BLUR) : HdrBlur() : EndIf
+    Case #HDR_CMD_RESOLVE
+      If RspqSegment(#HDR_SEG_RESOLVE) : HdrResolve() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

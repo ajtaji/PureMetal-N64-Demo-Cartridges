@@ -1,0 +1,912 @@
+; ======================================================================
+;  hdr_bloom.n64 - Real-Time HDR, Auto-Exposure, Filmic Tone-Mapping
+;  and RSP-Accelerated Bloom Demo for the Nintendo 64
+; ======================================================================
+;  "Obsidian Astral Sanctuary" - built with PureMetal Forge and
+;  LibPureMetal64.
+;
+;  PIPELINE:
+;    1. Procedural 3D scene ("Obsidian Astral Sanctuary") rendered by
+;       lpm_t3d + RDP into an offscreen 320x240 RGBA32 pseudo-HDR target:
+;       - Checkered obsidian stone plaza + 2-tier stepped temple dais
+;         with inlaid glowing HDR neon perimeter trim
+;       - Double counter-rotating metallic chrome & gold gyroscopic rings
+;       - Interlocking pulsing HDR Stella Octangula star core + inner orb
+;       - 4 corner obsidian obelisks with stepped plinths, inlaid HDR
+;         neon energy channels, and levitating glowing crystal capstones
+;       - 3 orbiting HDR energy orbs with dynamic colored point lights
+;         and comet-tail diamond sparks + rising golden sanctuary embers
+;    2. Custom dual-issue RSP Vector Unit post-processing segments:
+;       - #HDR_CMD_DOWNSAMPLE (Seg 1): 4x4 strided-DMA box downsample to
+;         80x60 RGBA32 + bloom threshold + VU scene luminance sum
+;       - #HDR_CMD_BLUR_H / _V (Seg 2): 2x separable 5-tap [1,4,6,4,1]/16
+;         Gaussian blur (9-tap equivalent)
+;       - #HDR_CMD_RESOLVE (Seg 3): single-pass 320x240 bilinear bloom +
+;         exposure + 3-segment concave filmic shoulder + 2x2 Bayer dither
+;         + software-pipelined dual-issue RGBA5551 pack
+;    3. Outlined Lato TrueType HUD (LpmTextMode) with prominent live FPS
+;       badge and status/mode bar.
+;
+;  CONTROLS:
+;    Stick        : Orbit / tilt camera
+;    A            : Toggle Filmic Tone-Mapping ON / OFF
+;    B            : Toggle Bloom ON / OFF
+;    Z            : Cycle View (HDR+BLOOM / SPLIT / BLOOM ONLY / NO BLOOM)
+;    L / R        : Manual Exposure down / up
+;    C-Up / Down  : Bloom Strength up / down
+;    C-Left/Right : Bloom Threshold down / up
+;    D-Up / Down  : Core Intensity up / down
+;    D-Left/START : Reset defaults & re-enable Auto-Exposure
+; ======================================================================
+EnableFloatingPoint
+
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_pad.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "hdr_bloom_ids.pmi"
+
+ASM
+  .rspfile "hdr_bloom_rsp.n64rsp"
+  .cartfile "hdr_hud.pmft"
+  .cartfile "hdr_fps.pmft"
+EndASM
+
+; ======================================================================
+;  MEMORY MAP (all buffers below $A03C0000: 4 MB + 8 MB safe)
+; ======================================================================
+#W = 320
+#H = 240
+#MESH_ARCH_AT   = $80100000             ; 24 KB (2-tier dais + 4 corner obelisks batched!)
+#MESH_ARCH_SZ   = $00006000
+#MESH_FLOOR_AT  = $80106000             ; 16 KB (6x6 checkered obsidian plaza - drawn LAST with Z_TEST only!)
+#MESH_FLOOR_SZ  = $00004000
+#MESH_TORUS_AT  = $8010A000             ; 16 KB (12x8 metallic gyro ring)
+#MESH_TORUS_SZ  = $00004000
+#MESH_RING_AT   = $8010E000             ; 12 KB (glowing cyan dais perimeter trim)
+#MESH_RING_SZ   = $00003000
+#MESH_STRIP_AT  = $80111000             ; 12 KB (all 4 colored neon strips batched)
+#MESH_STRIP_SZ  = $00003000
+#MESH_ORBC_AT   = $80114000             ; 4 KB  (white-gold solar core orb)
+#MESH_ORB0_AT   = $80115000             ; 4 KB  (electric cyan orb)
+#MESH_ORB1_AT   = $80116000             ; 4 KB  (neon magenta orb)
+#MESH_ORB2_AT   = $80117000             ; 4 KB  (solar gold orb)
+#MESH_ORB_SZ    = $00001000
+#MESH_SPKC_AT   = $80118000             ; 2 KB  (white-gold solar star crystal)
+#MESH_SPK0_AT   = $80118800             ; 2 KB  (electric cyan crystal)
+#MESH_SPK1_AT   = $80119000             ; 2 KB  (neon magenta crystal)
+#MESH_SPK2_AT   = $80119800             ; 2 KB  (solar gold crystal)
+#MESH_SPK3_AT   = $8011A000             ; 2 KB  (emerald crystal)
+#MESH_SPKA_AT   = $8011A800             ; 2 KB  (amber ember crystal)
+#MESH_SPARK_SZ  = $00000800
+#RSP_PROG_AT    = $A0120000             ; 32 KB: RSP program copy
+#FONT_HUD_AT    = $80128000             ; 48 KB: Lato 11 outlined HUD font
+#FONT_HUD_ROOM  = $0000C000
+#FONT_FPS_AT    = $80134000             ; 32 KB: Lato 18 outlined FPS font
+#FONT_FPS_ROOM  = $00008000
+
+#FR_LIT_AT      = $A0140000             ; 768B: lit+spec 3D frame block (hero gyro rings)
+#FR_EMIT_AT     = $A0140400             ; 768B: unlit HDR emissive frame block
+#FR_ARCH_AT     = $A0140800             ; 768B: diffuse-only lit frame block (floor/dais/obelisks)
+#OBJ_BASE_AT    = $A0141000             ; 48 object blocks x 128B (6 KB)
+#LUM_BUF_AT     = $A014F000             ; 16B: RSP downsample status
+
+#ZBUF_AT        = $A0150000             ; 150 KB: 320x240x2 Z-buffer
+#T3D_WORK_AT    = $A0180000             ; 128 KB: expanded lpm_t3d vertex work buffer for Draw Lists!
+#T3D_WORK_SZ    = $00020000
+#LIST_RINGS_AT  = $A01A0000             ; 4 KB: Draw List for double hero gyro rings (2 objects)
+#LIST_RINGS_SZ  = $00001000
+#LIST_CORE_AT   = $A01A1000             ; 4 KB: Draw List for pulsing solar core + 2 star crystals (3 objects)
+#LIST_CORE_SZ   = $00001000
+#LIST_EMIT_AT   = $A01A2000             ; 16 KB: Draw List for ALL 16 other emissive objects in 1 RSP command!
+#LIST_EMIT_SZ   = $00004000
+#HUD_BLK_AT     = $801A8000             ; 4 x 16 KB cached: per-view static HUD panels + title + bottom bar
+#HUD_BLK_SZ     = $00004000
+#BLOOM_A_AT     = $A01D0000             ; 4.8 KB: 40x30x4 bloom ping-pong A
+#BLOOM_B_AT     = $A01D8000             ; 4.8 KB: 40x30x4 bloom ping-pong B
+; ($801E0000..$801FFFF0 reserved for VR4300 CPU stack growing down from $801FFFF0!)
+
+#DSP_LO         = $A0200000             ; 1.5 MB display pool (3x 150 KB uses $A0200000..$A0270800)
+#DSP_HI         = $A0380000
+#RQ_BUFS_AT     = $A0380000             ; 128 KB: 2 x 64 KB lpm_t3d RDP buffers ($A0380000..$A039FFFF, clear of stack & crash screen)
+
+; Matrix slots
+#M_PROJ = 0 : #M_VIEW = 1 : #M_MOD = 2
+
+; ======================================================================
+;  GLOBALS
+; ======================================================================
+Global rq.i, hudFont.i, fpsFont.i, hudBlkReady.i
+Global Dim hudBlk.i[4]
+Global meshArch.i, meshFloor.i, meshTorus.i, meshRing.i, meshStrip.i
+Global meshOrbCore.i, meshOrb0.i, meshOrb1.i, meshOrb2.i
+Global meshSpkCore.i, meshSpk0.i, meshSpk1.i, meshSpk2.i, meshSpk3.i, meshSpkAmb.i
+Global Dim srtBuf.f[9]
+Global meshErrs.i, drawErrs.i
+Global frame.i
+
+; Interactive / demo parameters
+Global optTonemap.i = 1
+Global optBloom.i = 1
+Global optView.i = 0                    ; 0=HDR+BLOOM, 1=SPLIT, 2=BLOOM ONLY, 3=RAW HDR
+Global optAutoExp.i = 1
+Global curExp.d = 1.25
+Global manExp.d = 1.35
+Global bloomStr.i = 512                 ; Q8.8 bloom strength (512 -> 100% lush clamped RDP blend)
+Global bloomThresh.i = 92               ; 0..248 threshold on exposed RGBA16 scene
+Global bloomGain.i = 512                ; Q8.8 extraction pre-gain (2.0x)
+Global corePower.d = 1.0
+
+; Camera & interactive state
+Global camYaw.d = 0.0, camPitch.d = 0.34, camDist.d = 7.6
+Global camManual.i = 0, viewManual.i = 0
+
+; Live telemetry & smoothed FPS
+Global t3dUs.i, tGateUs.i, t3dCpuUs.i, tRspUs.i, tRdpUs.i, tDownUs.i, tBlurUs.i, tResUs.i, tTotalUs.i
+Global dpcClkUs.i, dpcPipeUs.i, dpcBufUs.i
+Global prevFrameTick.i = 0
+Global smoothTotUs.i = 20000
+Global lastLum.i, lastBloom.i, lastMax.i, lastMagic.i
+
+; ======================================================================
+;  PROCEDURAL 3D MESH GENERATORS (lpm_mesh.n64, built at startup)
+; ======================================================================
+Procedure MeshAddBoxOpt(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, colTop.i, colSide.i, hasTop.i, hasBot.i)
+  Protected a.i, b.i, c.i, d.i
+  Protected ix0.i = LpmT3dTrunc(x0 * 256.0), ix1.i = LpmT3dTrunc(x1 * 256.0)
+  Protected iy0.i = LpmT3dTrunc(y0 * 256.0), iy1.i = LpmT3dTrunc(y1 * 256.0)
+  Protected iz0.i = LpmT3dTrunc(z0 * 256.0), iz1.i = LpmT3dTrunc(z1 * 256.0)
+  a = LpmMeshVertex(ix0, iy0, iz1, 0, 0, 32767, colSide, 0, 0)
+  b = LpmMeshVertex(ix1, iy0, iz1, 0, 0, 32767, colSide, 0, 0)
+  c = LpmMeshVertex(ix1, iy1, iz1, 0, 0, 32767, colSide, 0, 0)
+  d = LpmMeshVertex(ix0, iy1, iz1, 0, 0, 32767, colSide, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz0, 0, 0, -32767, colSide, 0, 0)
+  b = LpmMeshVertex(ix0, iy0, iz0, 0, 0, -32767, colSide, 0, 0)
+  c = LpmMeshVertex(ix0, iy1, iz0, 0, 0, -32767, colSide, 0, 0)
+  d = LpmMeshVertex(ix1, iy1, iz0, 0, 0, -32767, colSide, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz1, 32767, 0, 0, colSide, 0, 0)
+  b = LpmMeshVertex(ix1, iy0, iz0, 32767, 0, 0, colSide, 0, 0)
+  c = LpmMeshVertex(ix1, iy1, iz0, 32767, 0, 0, colSide, 0, 0)
+  d = LpmMeshVertex(ix1, iy1, iz1, 32767, 0, 0, colSide, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix0, iy0, iz0, -32767, 0, 0, colSide, 0, 0)
+  b = LpmMeshVertex(ix0, iy0, iz1, -32767, 0, 0, colSide, 0, 0)
+  c = LpmMeshVertex(ix0, iy1, iz1, -32767, 0, 0, colSide, 0, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, -32767, 0, 0, colSide, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  If hasTop
+    a = LpmMeshVertex(ix0, iy1, iz1, 0, 32767, 0, colTop, 0, 0)
+    b = LpmMeshVertex(ix1, iy1, iz1, 0, 32767, 0, colTop, 0, 0)
+    c = LpmMeshVertex(ix1, iy1, iz0, 0, 32767, 0, colTop, 0, 0)
+    d = LpmMeshVertex(ix0, iy1, iz0, 0, 32767, 0, colTop, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+  If hasBot
+    a = LpmMeshVertex(ix0, iy0, iz0, 0, -32767, 0, colSide, 0, 0)
+    b = LpmMeshVertex(ix1, iy0, iz0, 0, -32767, 0, colSide, 0, 0)
+    c = LpmMeshVertex(ix1, iy0, iz1, 0, -32767, 0, colSide, 0, 0)
+    d = LpmMeshVertex(ix0, iy0, iz1, 0, -32767, 0, colSide, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+EndProcedure
+
+; Batched static dais + 4 corner obelisks (drawn front-to-back BEFORE floor!)
+Procedure.i BuildArchMesh()
+  Protected i.i, px.d, pz.d
+  If LpmMeshBegin(#MESH_ARCH_AT, #MESH_ARCH_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; 1. 2-tier stepped central sanctuary altar dais (no underground bottom faces!)
+  MeshAddBoxOpt(-2.65, 0.00, -2.65, 2.65, 0.24, 2.65, $5A688C, $38425E, 1, 0)
+  MeshAddBoxOpt(-1.90, 0.24, -1.90, 1.90, 0.50, 1.90, $7080A8, $445070, 1, 0)
+  ; 2. 4 corner obsidian obelisks (no buried top/bottom faces!)
+  For i = 0 To 3
+    If i & 1 : px = 6.40 : Else : px = -6.40 : EndIf
+    If i & 2 : pz = 6.40 : Else : pz = -6.40 : EndIf
+    MeshAddBoxOpt(px - 0.70, 0.00, pz - 0.70, px + 0.70, 0.36, pz + 0.70, $6C7DA2, $424E6C, 1, 0)
+    MeshAddBoxOpt(px - 0.46, 0.36, pz - 0.46, px + 0.46, 4.10, pz + 0.46, $7486AE, $4C5878, 0, 0)
+    MeshAddBoxOpt(px - 0.58, 4.10, pz - 0.58, px + 0.58, 4.32, pz + 0.58, $8296BE, $566488, 1, 0)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; 6x6 checkered obsidian marble plaza (drawn LAST with #LPM_Z_TEST only -> zero Z-writes & rejects occluded pixels!)
+Procedure.i BuildFloorMesh()
+  Protected gx.i, gz.i, a.i, b.i, c.i, d.i, col.i
+  Protected x0.i, x1.i, z0.i, z1.i, stepU.i = 720
+  If LpmMeshBegin(#MESH_FLOOR_AT, #MESH_FLOOR_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For gz = 0 To 5
+    z0 = (gz - 3) * stepU : z1 = z0 + stepU
+    For gx = 0 To 5
+      x0 = (gx - 3) * stepU : x1 = x0 + stepU
+      If (gx + gz) & 1 : col = $546488 : Else : col = $22293F : EndIf
+      a = LpmMeshVertex(x0, 0, z1, 0, 32767, 0, col, 0, 0)
+      b = LpmMeshVertex(x1, 0, z1, 0, 32767, 0, col, 0, 0)
+      c = LpmMeshVertex(x1, 0, z0, 0, 32767, 0, col, 0, 0)
+      d = LpmMeshVertex(x0, 0, z0, 0, 32767, 0, col, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; Glowing cyan HDR neon perimeter strips around both tiers of the dais (baked vertex color, no buried bottoms!)
+Procedure.i BuildRingMesh()
+  If LpmMeshBegin(#MESH_RING_AT, #MESH_RING_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  MeshAddBoxOpt(-2.68, 0.21,  2.58,  2.68, 0.28,  2.68, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt(-2.68, 0.21, -2.68,  2.68, 0.28, -2.58, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt( 2.58, 0.21, -2.58,  2.68, 0.28,  2.58, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt(-2.68, 0.21, -2.58, -2.58, 0.28,  2.58, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt(-1.92, 0.48,  1.84,  1.92, 0.54,  1.92, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt(-1.92, 0.48, -1.92,  1.92, 0.54, -1.84, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt( 1.84, 0.48, -1.84,  1.92, 0.54,  1.84, $5FF0FF, $5FF0FF, 1, 0)
+  MeshAddBoxOpt(-1.92, 0.48, -1.84, -1.84, 0.54,  1.84, $5FF0FF, $5FF0FF, 1, 0)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; Polished metallic torus (12x6 = 144 tris) used for BOTH outer chrome & inner gold gyro rings!
+Procedure.i BuildTorusMesh()
+  Protected i.i, j.i, u.d, v.d, cu.d, su.d, cv.d, sv.d
+  Protected R.d = 1.65, r2.d = 0.36, rad.d
+  Protected px.i, py.i, pz.i, nx.i, ny.i, nz.i
+  Protected r0.i, r1.i, jn.i
+  If LpmMeshBegin(#MESH_TORUS_AT, #MESH_TORUS_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 12
+    u = (i % 12) * (6.28318530718 / 12.0)
+    cu = LpmT3dCos(u) : su = LpmT3dSin(u)
+    For j = 0 To 5
+      v = j * (6.28318530718 / 6.0)
+      cv = LpmT3dCos(v) : sv = LpmT3dSin(v)
+      rad = R + r2 * cv
+      px = LpmT3dTrunc(rad * cu * 256.0)
+      py = LpmT3dTrunc(r2 * sv * 256.0)
+      pz = LpmT3dTrunc(rad * su * 256.0)
+      nx = LpmT3dTrunc(cv * cu * 32767.0)
+      ny = LpmT3dTrunc(sv * 32767.0)
+      nz = LpmT3dTrunc(cv * su * 32767.0)
+      LpmMeshVertex(px, py, pz, nx, ny, nz, $DCE8FC, 0, 0)
+    Next
+  Next
+  For i = 0 To 11
+    r0 = i * 6 : r1 = (i + 1) * 6
+    For j = 0 To 5
+      jn = (j + 1) % 6
+      LpmMeshQuad(r0 + j, r0 + jn, r1 + jn, r1 + j)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; Smooth UV sphere (4x6 = 48 tris) with baked HDR vertex tint (enables 1-list emissive batching!)
+Procedure.i BuildOrbMeshColor(memAt.i, tr.i, tg.i, tb.i)
+  Protected i.i, j.i, phi.d, th.d, sp.d, cp.d, st.d, ct.d
+  Protected px.i, py.i, pz.i, nx.i, ny.i, nz.i, shade.i, cr.i, cg.i, cb.i, col.i
+  Protected r0.i, r1.i, jn.i
+  If LpmMeshBegin(memAt, #MESH_ORB_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 4
+    phi = i * (3.14159265359 / 4.0)
+    sp = LpmT3dSin(phi) : cp = LpmT3dCos(phi)
+    shade = 216 + LpmT3dTrunc((cp + 1.0) * 19.5)
+    If shade > 255 : shade = 255 : EndIf
+    cr = (tr * shade) >> 8 : cg = (tg * shade) >> 8 : cb = (tb * shade) >> 8
+    col = (cr << 16) | (cg << 8) | cb
+    For j = 0 To 5
+      th = j * (6.28318530718 / 6.0)
+      ct = LpmT3dCos(th) : st = LpmT3dSin(th)
+      px = LpmT3dTrunc(sp * ct * 256.0)
+      py = LpmT3dTrunc(cp * 256.0)
+      pz = LpmT3dTrunc(sp * st * 256.0)
+      nx = LpmT3dTrunc(sp * ct * 32767.0)
+      ny = LpmT3dTrunc(cp * 32767.0)
+      nz = LpmT3dTrunc(sp * st * 32767.0)
+      LpmMeshVertex(px, py, pz, nx, ny, nz, col, 0, 0)
+    Next
+  Next
+  For i = 0 To 3
+    r0 = i * 6 : r1 = (i + 1) * 6
+    For j = 0 To 5
+      jn = (j + 1) % 6
+      LpmMeshQuad(r0 + j, r0 + jn, r1 + jn, r1 + j)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; All 4 colored inlaid HDR neon obelisk strips batched into 1 static mesh (no buried top/bottom faces!)
+Procedure.i BuildStripMesh()
+  Protected i.i, sx.d, sz.d, col.i
+  If LpmMeshBegin(#MESH_STRIP_AT, #MESH_STRIP_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 3
+    If i & 1 : sx = 5.90 : Else : sx = -5.90 : EndIf
+    If i & 2 : sz = 5.90 : Else : sz = -5.90 : EndIf
+    Select i
+      Case 0 : col = $55F0FF            ; electric cyan
+      Case 1 : col = $FF55EB            ; neon magenta
+      Case 2 : col = $FFC346            ; amber gold
+      Default : col = $5AFF9B           ; emerald
+    EndSelect
+    MeshAddBoxOpt(sx - 0.10, 0.55, sz - 0.10, sx + 0.10, 3.92, sz + 0.10, col, col, 0, 0)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; Faceted 8-triangle glowing crystal octahedron with baked HDR color tint!
+Procedure.i BuildSparkMeshColor(memAt.i, tr.i, tg.i, tb.i)
+  Protected top.i, bot.i, px.i, nx.i, pz.i, nz.i
+  Protected cHi.i = (tr << 16) | (tg << 8) | tb
+  Protected cLo.i = (((tr * 224) >> 8) << 16) | (((tg * 228) >> 8) << 8) | ((tb * 245) >> 8)
+  If LpmMeshBegin(memAt, #MESH_SPARK_SZ, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(0, 360, 0, 0, 32767, 0, cHi, 0, 0)
+  bot = LpmMeshVertex(0, -360, 0, 0, -32767, 0, cLo, 0, 0)
+  px  = LpmMeshVertex(256, 0, 0, 32767, 0, 0, cHi, 0, 0)
+  nx  = LpmMeshVertex(-256, 0, 0, -32767, 0, 0, cLo, 0, 0)
+  pz  = LpmMeshVertex(0, 0, 256, 0, 0, 32767, cHi, 0, 0)
+  nz  = LpmMeshVertex(0, 0, -256, 0, 0, -32767, cLo, 0, 0)
+  LpmMeshTriangle(top, pz, px) : LpmMeshTriangle(top, px, nz) : LpmMeshTriangle(top, nz, nx) : LpmMeshTriangle(top, nx, pz)
+  LpmMeshTriangle(bot, px, pz) : LpmMeshTriangle(bot, nz, px) : LpmMeshTriangle(bot, nx, nz) : LpmMeshTriangle(bot, pz, nx)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; ======================================================================
+;  SCENE PLACEMENT & HUD HELPERS
+; ======================================================================
+Procedure.i ObjSlot(n.i)
+  ProcedureReturn #OBJ_BASE_AT + n * 128
+EndProcedure
+
+Procedure DrawMesh(fr.i, slot.i, m.i)
+  If LpmT3dDrawObject(rq, fr, ObjSlot(slot), m) = 0
+    drawErrs = drawErrs + 1
+  EndIf
+EndProcedure
+
+Procedure SetObjSRT(slot.i, sx.f, sy.f, sz.f, rx.f, ry.f, rz.f, tx.f, ty.f, tz.f)
+  srtBuf(0) = sx : srtBuf(1) = sy : srtBuf(2) = sz
+  srtBuf(3) = rx : srtBuf(4) = ry : srtBuf(5) = rz
+  srtBuf(6) = tx : srtBuf(7) = ty : srtBuf(8) = tz
+  LpmT3dObjectSRT(ObjSlot(slot), @srtBuf(0))
+EndProcedure
+
+Procedure ListAdd(list.i, slot.i, m.i)
+  If LpmT3dListAdd(list, ObjSlot(slot), m) = 0
+    drawErrs = drawErrs + 1
+  EndIf
+EndProcedure
+
+Procedure ListDraw(list.i)
+  If LpmT3dListDraw(rq, list) = 0
+    drawErrs = drawErrs + 1
+  EndIf
+EndProcedure
+
+Procedure.i Clamp255(v.i)
+  If v < 0 : ProcedureReturn 0 : EndIf
+  If v > 255 : ProcedureReturn 255 : EndIf
+  ProcedureReturn v
+EndProcedure
+
+Procedure.d FastSqrt(x.d)
+  Protected r.d = 1.5
+  If x <= 0.0 : ProcedureReturn 0.0 : EndIf
+  r = 0.5 * (r + x / r)
+  r = 0.5 * (r + x / r)
+  r = 0.5 * (r + x / r)
+  r = 0.5 * (r + x / r)
+  ProcedureReturn r
+EndProcedure
+
+; Draw a crisp dark obsidian HUD panel in 4-px/clk RDP fill mode (zero IM_RD RMW overhead!)
+Procedure DrawHudPanel(x0.i, y0.i, x1.i, y1.i, r.i, g.i, b.i, a.i, br.i, bg.i, bb.i)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(r, g, b, 255)
+  LpmRdpFillRect(x0, y0, x1, y1)
+  ; Crisp 1px glowing neon top & bottom accent lines
+  LpmRdpFillColour(br, bg, bb, 255)
+  LpmRdpFillRect(x0, y0, x1, y0 + 1)
+  LpmRdpFillRect(x0, y1 - 1, x1, y1)
+EndProcedure
+
+; Record the 4 per-view static HUD blocks once an RGBA16 framebuffer is attached (lpm_rdp_w=320, h=240, bytes=2)
+Procedure EnsureHudBlocks()
+  Protected v.i, mTitle.s
+  If hudBlkReady Or hudFont = 0 : ProcedureReturn : EndIf
+  hudBlkReady = 1
+  For v = 0 To 3
+    If LpmRdpBlockBegin(#HUD_BLK_AT + v * #HUD_BLK_SZ, #HUD_BLK_SZ)
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(8, 8, 214, 36, 8, 12, 24, 255, 70, 175, 235)
+      DrawHudPanel(220, 8, 312, 36, 8, 14, 22, 255, 80, 235, 165)
+      DrawHudPanel(8, 212, 312, 232, 8, 12, 24, 255, 70, 150, 215)
+      If v = 1
+        DrawHudPanel(12, 42, 102, 57, 24, 10, 14, 255, 235, 110, 95)
+        DrawHudPanel(216, 42, 308, 57, 10, 20, 30, 255, 90, 235, 255)
+      EndIf
+      LpmTextMode()
+      Select v
+        Case 0 : mTitle = "LibPureMetal64  HDR + BLOOM"
+        Case 1 : mTitle = "LibPureMetal64  SPLIT LDR | HDR"
+        Case 2 : mTitle = "LibPureMetal64  BLOOM ONLY"
+        Default : mTitle = "LibPureMetal64  NO BLOOM"
+      EndSelect
+      LpmFontStyle(hudFont, 0, $E8F8FFFF, 0, 0, 0)
+      LpmTextPrint(hudFont, 14, 10, mTitle)
+      LpmFontStyle(hudFont, 0, $9ABAE0FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 14, 216, "Stick:Cam  A:Tone  B:Bloom  Z:View  L/R:Exp  START:Reset")
+      If v = 1
+        LpmFontStyle(hudFont, 0, $FFA494FF, 0, 0, 0)
+        LpmTextPrint(hudFont, 20, 44, "LDR CLIPPED")
+        LpmFontStyle(hudFont, 0, $8CF4FFFF, 0, 0, 0)
+        LpmTextPrint(hudFont, 226, 44, "HDR + BLOOM")
+      EndIf
+      hudBlk(v) = LpmRdpBlockEnd()
+    EndIf
+  Next
+EndProcedure
+
+Procedure.s FmtTenths(v10.i)
+  Protected whole.i = v10 / 10, frac.i = v10 % 10
+  If frac < 0 : frac = -frac : EndIf
+  ProcedureReturn Str(whole) + "." + Str(frac)
+EndProcedure
+
+; ======================================================================
+;  INPUT HANDLING
+; ======================================================================
+Procedure ResetDefaults()
+  optTonemap = 1 : optBloom = 1 : optView = 0 : optAutoExp = 1
+  manExp = 1.35 : bloomStr = 512 : bloomThresh = 92 : corePower = 1.0
+  camManual = 0 : viewManual = 0 : camPitch = 0.34 : camDist = 7.6
+EndProcedure
+
+Procedure HandleInput()
+  Protected pr.i, hd.i, sx.i, sy.i
+  LpmPadRead()
+  pr = LpmPadPressed(0) : hd = LpmPadButtons(0)
+  sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+
+  If sx > 12 Or sx < -12 Or sy > 12 Or sy < -12
+    camManual = 1
+    camYaw = camYaw + sx * 0.00055
+    camPitch = camPitch + sy * 0.00038
+    If camPitch < 0.08 : camPitch = 0.08 : EndIf
+    If camPitch > 1.15 : camPitch = 1.15 : EndIf
+  EndIf
+
+  If pr & #LPM_PAD_A : optTonemap = optTonemap ! 1 : viewManual = 1 : EndIf
+  If pr & #LPM_PAD_B : optBloom = optBloom ! 1 : viewManual = 1 : EndIf
+  If pr & #LPM_PAD_Z : optView = (optView + 1) & 3 : viewManual = 1 : EndIf
+
+  If hd & #LPM_PAD_R
+    optAutoExp = 0 : manExp = manExp + 0.08 : If manExp > 10.0 : manExp = 10.0 : EndIf
+  EndIf
+  If hd & #LPM_PAD_L
+    optAutoExp = 0 : manExp = manExp - 0.08 : If manExp < 0.5 : manExp = 0.5 : EndIf
+  EndIf
+
+  If hd & #LPM_PAD_C_UP : bloomStr = bloomStr + 10 : If bloomStr > 768 : bloomStr = 768 : EndIf : EndIf
+  If hd & #LPM_PAD_C_DOWN : bloomStr = bloomStr - 10 : If bloomStr < 0 : bloomStr = 0 : EndIf : EndIf
+  If hd & #LPM_PAD_C_RIGHT : bloomThresh = bloomThresh + 2 : If bloomThresh > 220 : bloomThresh = 220 : EndIf : EndIf
+  If hd & #LPM_PAD_C_LEFT : bloomThresh = bloomThresh - 2 : If bloomThresh < 8 : bloomThresh = 8 : EndIf : EndIf
+
+  If hd & #LPM_PAD_UP : corePower = corePower + 0.025 : If corePower > 1.40 : corePower = 1.40 : EndIf : EndIf
+  If hd & #LPM_PAD_DOWN : corePower = corePower - 0.025 : If corePower < 0.20 : corePower = 0.20 : EndIf : EndIf
+  If pr & #LPM_PAD_LEFT : ResetDefaults() : EndIf
+  If pr & #LPM_PAD_START : ResetDefaults() : EndIf
+EndProcedure
+
+; ======================================================================
+;  RENDER ONE COMPLETE HDR + BLOOM FRAME
+; ======================================================================
+Procedure.i RenderFrame(f.i, showHud.i)
+  Protected fb.i, tHdr.i, i.i, slot.i
+  Protected t0.i, tGate.i, tSub.i, tRsp.i, t1.i, t2.i, t3.i, t4.i
+  Protected c0.i, p0.i, b0.i, c1.i, p1.i, b1.i
+  Protected ang.d = f * 0.026
+  Protected ex.d, ey.d, ez.d, pulse.d, cScale.d
+  Protected o0x.d, o0y.d, o0z.d, o1x.d, o1y.d, o1z.d, o2x.d, o2y.d, o2z.d
+  Protected px.d, pz.d, sx.d, sz.d, bob.d, ta.d, tx.d, ty.d, tz.d, sc.f
+  Protected cr.i, cg.i, cb.i
+  Protected expQ8.i, resFlags.i
+  Protected lumAvg.d, targetExp.d
+  Protected modeName.s, line1.s, line2.s, fpsStr.s, fps10.i
+
+  If camManual = 0
+    camYaw = f * 0.015
+    camPitch = 0.36 + 0.10 * LpmT3dSin(f * 0.011)
+    camDist = 6.8 + 0.45 * LpmT3dSin(f * 0.008)
+  EndIf
+
+  ex = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camYaw)
+  ey = 1.85 + camDist * LpmT3dSin(camPitch)
+  ez = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camYaw)
+
+  ; 3 Orbiting HDR energy orbs (also dynamic colored point lights!)
+  o0x = 2.95 * LpmT3dCos(ang * 1.15)
+  o0y = 2.15 + 0.55 * LpmT3dSin(ang * 1.9)
+  o0z = 2.95 * LpmT3dSin(ang * 1.15)
+
+  o1x = 3.35 * LpmT3dCos(-ang * 0.85 + 2.1)
+  o1y = 2.55 + 0.65 * LpmT3dCos(ang * 1.4)
+  o1z = 3.35 * LpmT3dSin(-ang * 0.85 + 2.1)
+
+  o2x = 2.45 * LpmT3dCos(ang * 1.45 + 4.2)
+  o2y = 1.85 + 0.45 * LpmT3dSin(ang * 2.2 + 1.0)
+  o2z = 2.45 * LpmT3dSin(ang * 1.45 + 4.2)
+
+  pulse = 0.94 + 0.16 * LpmT3dSin(f * 0.06)
+  cScale = corePower * pulse
+
+  ; ---- Update Auto-Exposure from previous frame's RSP luminance sum ----
+  If optAutoExp
+    If lastMagic = #HDR_LUM_MAGIC And lastLum > 0
+      lumAvg = lastLum / 14400.0
+      If lumAvg < 12.0 : lumAvg = 12.0 : EndIf
+      targetExp = 92.0 / lumAvg
+      If targetExp < 1.05 : targetExp = 1.05 : EndIf
+      If targetExp > 2.20 : targetExp = 2.20 : EndIf
+      curExp = curExp + (targetExp - curExp) * 0.10
+    EndIf
+  Else
+    curExp = curExp + (manExp - curExp) * 0.22
+  EndIf
+
+  ; ---- 1. ATTACH DISPLAY DIRECTLY (320x240 RGBA16: 2x faster fill, zero copy/resolve!) ----
+  fb = LpmDisplayGet()
+  t0 = LpmCpuCount()
+  If prevFrameTick <> 0
+    tTotalUs = (((t0 - prevFrameTick) & $FFFFFFFF) * 64) / 3000
+    If tTotalUs > 4000 And tTotalUs < 500000
+      smoothTotUs = (smoothTotUs * 7 + tTotalUs) / 8
+    EndIf
+  EndIf
+  prevFrameTick = t0
+
+  Protected eLit.d = curExp
+  If optTonemap
+    ; Soft filmic roll-off on exposure curve so highlights stay rich without clipping harshly
+    eLit = eLit / (0.65 + 0.35 * eLit)
+  EndIf
+
+  LpmRdpAttach(fb)
+  LpmRdpAttachTarget(fb, #W, #H, 16, #W)
+  LpmRdpZBuffer(#ZBUF_AT)
+  LpmRdpZClear()
+  ; Deep midnight indigo sky (directly exposed for RGBA16)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(Clamp255(LpmT3dTrunc(10.0 * eLit)), Clamp255(LpmT3dTrunc(15.0 * eLit)), Clamp255(LpmT3dTrunc(34.0 * eLit)), 255)
+  LpmRdpFillRect(0, 0, #W, #H)
+
+  ; ---- 2. CAMERA & DYNAMIC HDR LIGHTING (real-time exposure applied directly!) ----
+  LpmT3dViewport(0, 0, #W, #H)
+  LpmT3dPerspective(#M_PROJ, 54.0, 320.0 / 240.0, 0.5, 48.0)
+  LpmT3dLookAt(#M_VIEW, ex, ey, ez, 0.0, 2.10, 0.0, 0.0, 1.0, 0.0)
+
+  ; Lit frame: deep obsidian ambient + moonlit key + 3 vivid colored point lights with blazing specular
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_SPEC)
+  LpmT3dFog(0, 0.0, 0.0)
+  LpmT3dAmbient(0.085 * eLit, 0.105 * eLit, 0.175 * eLit)
+  LpmT3dEmissive(0, 0, 0)
+  LpmT3dShininess(36)
+  LpmT3dLightDir(0, 0.35, 1.0, 0.45, 0.24 * eLit, 0.28 * eLit, 0.38 * eLit, 0.85 * eLit, 0.95 * eLit, 1.15 * eLit)
+  LpmT3dLightPoint(1, o0x, o0y, o0z, 0.05 * eLit, 0.22 * eLit, 0.28 * eLit, 0.80 * eLit, 2.20 * eLit, 2.50 * eLit, 1.2, 0.00003)
+  LpmT3dLightPoint(2, o1x, o1y, o1z, 0.28 * eLit, 0.05 * eLit, 0.22 * eLit, 2.30 * eLit, 0.80 * eLit, 2.20 * eLit, 1.2, 0.00003)
+  LpmT3dLightPoint(3, o2x, o2y, o2z, 0.30 * eLit * cScale, 0.21 * eLit * cScale, 0.07 * eLit * cScale, 2.40 * eLit * cScale, 1.90 * eLit * cScale, 0.75 * eLit * cScale, 1.2, 0.00003)
+  LpmT3dLights(4)
+  LpmT3dFrame(#FR_LIT_AT, #M_PROJ, #M_VIEW)
+
+  ; Diffuse-only lit frame for static obsidian architecture (skips specular half-vector math!)
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(#FR_ARCH_AT, #M_PROJ, #M_VIEW)
+
+  ; Unlit HDR emissive frame
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dLights(0)
+  LpmT3dFrame(#FR_EMIT_AT, #M_PROJ, #M_VIEW)
+
+  ; ---- 3. BUILD ALL SRT OBJECTS & T3D DRAW LISTS *BEFORE* DP GATE (overlaps Frame N-1 RDP HUD!) ----
+  SetObjSRT(2, 1.0, 1.0, 1.0, (54.0 + 22.0 * LpmT3dSin(f * 0.017)) * 0.0174532925, (f * 1.15) * 0.0174532925, (f * 0.70) * 0.0174532925, 0.0, 2.25, 0.0)
+  SetObjSRT(3, 0.66, 0.66, 0.66, (f * 1.10) * 0.0174532925, (-f * 1.65) * 0.0174532925, (-38.0 + 28.0 * LpmT3dCos(f * 0.021)) * 0.0174532925, 0.0, 2.25, 0.0)
+  LpmT3dListBegin(#LIST_RINGS_AT, #LIST_RINGS_SZ, #FR_LIT_AT)
+  ListAdd(#LIST_RINGS_AT, 2, meshTorus)
+  ListAdd(#LIST_RINGS_AT, 3, meshTorus)
+
+  sc = 0.46 + 0.04 * LpmT3dSin(f * 0.08)
+  SetObjSRT(9, sc, sc, sc, 0.0, 0.0, 0.0, 0.0, 2.25, 0.0)
+  SetObjSRT(10, 0.58 * pulse, 0.70 * pulse, 0.58 * pulse, 0.610865, (f * 2.2) * 0.0174532925, 0.610865, 0.0, 2.25, 0.0)
+  SetObjSRT(11, 0.58 * pulse, 0.70 * pulse, 0.58 * pulse, -0.610865, (-f * 2.2 + 45.0) * 0.0174532925, -0.610865, 0.0, 2.25, 0.0)
+  LpmT3dListBegin(#LIST_CORE_AT, #LIST_CORE_SZ, #FR_EMIT_AT)
+  ListAdd(#LIST_CORE_AT, 9, meshOrbCore)
+  ListAdd(#LIST_CORE_AT, 10, meshSpkCore)
+  ListAdd(#LIST_CORE_AT, 11, meshSpkCore)
+
+  LpmT3dListBegin(#LIST_EMIT_AT, #LIST_EMIT_SZ, #FR_EMIT_AT)
+  ListAdd(#LIST_EMIT_AT, 0, meshRing)
+  ListAdd(#LIST_EMIT_AT, 0, meshStrip)
+
+  SetObjSRT(12, 0.30, 0.30, 0.30, 0.0, 0.0, 0.0, o0x, o0y, o0z)
+  ListAdd(#LIST_EMIT_AT, 12, meshOrb0)
+  ta = ang - 0.18
+  tx = 2.95 * LpmT3dCos(ta * 1.15) : ty = 2.15 + 0.55 * LpmT3dSin(ta * 1.9) : tz = 2.95 * LpmT3dSin(ta * 1.15)
+  SetObjSRT(13, 0.14, 0.14, 0.14, 0.0, 0.0, 0.0, tx, ty, tz)
+  ListAdd(#LIST_EMIT_AT, 13, meshSpk0)
+
+  SetObjSRT(15, 0.30, 0.30, 0.30, 0.0, 0.0, 0.0, o1x, o1y, o1z)
+  ListAdd(#LIST_EMIT_AT, 15, meshOrb1)
+  ta = ang - 0.18
+  tx = 3.35 * LpmT3dCos(-ta * 0.85 + 2.1) : ty = 2.55 + 0.65 * LpmT3dCos(ta * 1.4) : tz = 3.35 * LpmT3dSin(-ta * 0.85 + 2.1)
+  SetObjSRT(16, 0.14, 0.14, 0.14, 0.0, 0.0, 0.0, tx, ty, tz)
+  ListAdd(#LIST_EMIT_AT, 16, meshSpk1)
+
+  SetObjSRT(18, 0.28, 0.28, 0.28, 0.0, 0.0, 0.0, o2x, o2y, o2z)
+  ListAdd(#LIST_EMIT_AT, 18, meshOrb2)
+  ta = ang - 0.17
+  tx = 2.45 * LpmT3dCos(ta * 1.45 + 4.2) : ty = 1.85 + 0.45 * LpmT3dSin(ta * 2.2 + 1.0) : tz = 2.45 * LpmT3dSin(ta * 1.45 + 4.2)
+  SetObjSRT(19, 0.13, 0.13, 0.13, 0.0, 0.0, 0.0, tx, ty, tz)
+  ListAdd(#LIST_EMIT_AT, 19, meshSpk2)
+
+  For i = 0 To 3
+    If i & 1 : px = 6.40 : Else : px = -6.40 : EndIf
+    If i & 2 : pz = 6.40 : Else : pz = -6.40 : EndIf
+    bob = 4.85 + 0.18 * LpmT3dSin(ang * 1.4 + i * 1.57)
+    SetObjSRT(25 + i, 0.34, 0.44, 0.34, 0.0, 0.0, 0.0, px, bob, pz)
+    Select i
+      Case 0 : ListAdd(#LIST_EMIT_AT, 25 + i, meshSpk0)
+      Case 1 : ListAdd(#LIST_EMIT_AT, 25 + i, meshSpk1)
+      Case 2 : ListAdd(#LIST_EMIT_AT, 25 + i, meshSpk2)
+      Default : ListAdd(#LIST_EMIT_AT, 25 + i, meshSpk3)
+    EndSelect
+  Next
+
+  For i = 0 To 3
+    Protected ea.d = ang * 0.9 + i * 1.5708
+    Protected er.d = 1.35 + 0.48 * LpmT3dSin(ang * 1.3 + i * 1.7)
+    Protected ey2.d = 0.65 + (((f * 3 + i * 61) % 240) / 62.0)
+    SetObjSRT(29 + i, 0.12, 0.15, 0.12, 0.0, 0.0, 0.0, er * LpmT3dCos(ea), ey2, er * LpmT3dSin(ea))
+    ListAdd(#LIST_EMIT_AT, 29 + i, meshSpkAmb)
+  Next
+
+  ; ---- 4. KICK ALL 3D COMMANDS FRONT-TO-BACK (maximizes RDP early Z-reject, floor skips Z-writes!) ----
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmT3dRdpFlush(rq)
+  tGate = LpmCpuCount()
+  c0 = PeekL($A4100010) & $FFFFFF : b0 = PeekL($A4100014) & $FFFFFF : p0 = PeekL($A4100018) & $FFFFFF
+
+  ; 1) Hero foreground gyro rings + dais/obelisks (writes Z-buffer first -> rejects occluded floor pixels!)
+  ListDraw(#LIST_RINGS_AT)
+  DrawMesh(#FR_ARCH_AT, 0, meshArch)
+
+  ; 2) Emissives (core + orbs + neon rails + strips + capstones + embers) BEFORE floor so they also Z-reject floor!
+  LpmRdpModeOneCycle(0)
+  LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  cr = Clamp255(LpmT3dTrunc(255.0 * cScale))
+  cg = Clamp255(LpmT3dTrunc(244.0 * cScale))
+  cb = Clamp255(LpmT3dTrunc(195.0 * cScale))
+  LpmRdpPrimColour(cr, cg, cb, 255)
+  LpmT3dRdpFlush(rq)
+  ListDraw(#LIST_CORE_AT)
+
+  LpmRdpPrimColour(255, 255, 255, 255)
+  LpmT3dRdpFlush(rq)
+  ListDraw(#LIST_EMIT_AT)
+
+  ; 3) Floor LAST with #LPM_Z_TEST ONLY (no Z-write! Every pixel under dais/rings/obelisks/orbs is Z-rejected!)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmT3dRdpFlush(rq)
+  DrawMesh(#FR_ARCH_AT, 0, meshFloor)
+
+  ; Detach fb render target & wait for 3D pixels to land in RDRAM
+  tHdr = LpmRdpDetachTarget()
+  tSub = LpmCpuCount()
+  tRsp = tSub
+  LpmRdpTargetDone(tHdr)
+  t1 = LpmCpuCount()
+  c1 = PeekL($A4100010) & $FFFFFF : b1 = PeekL($A4100014) & $FFFFFF : p1 = PeekL($A4100018) & $FFFFFF
+
+  ; ---- 5. ULTRA-FAST 40x30 RSP BLOOM EXTRACT + GAUSSIAN BLUR (1 single sync!) ----
+  LpmRspqCmd7(rq, #HDR_CMD_DOWNSAMPLE, fb & $1FFFFFFF, #BLOOM_A_AT & $1FFFFFFF, #LUM_BUF_AT & $1FFFFFFF, bloomThresh, bloomGain, 0, 0)
+  LpmRspqCmd(rq, #HDR_CMD_BLUR_H, #BLOOM_A_AT & $1FFFFFFF, #BLOOM_B_AT & $1FFFFFFF, 0)
+  LpmRspqCmd(rq, #HDR_CMD_BLUR_V, #BLOOM_B_AT & $1FFFFFFF, #BLOOM_A_AT & $1FFFFFFF, 1)
+  LpmRspqSync()
+  t2 = LpmCpuCount()
+  t3 = t2
+
+  lastLum = PeekL(#LUM_BUF_AT + 0) & $FFFFFFFF
+  lastBloom = PeekL(#LUM_BUF_AT + 4) & $FFFFFFFF
+  lastMax = PeekL(#LUM_BUF_AT + 8) & $FFFFFFFF
+  lastMagic = PeekL(#LUM_BUF_AT + 12) & $FFFFFFFF
+
+  ; ---- 6. RDP HARDWARE BILINEAR BLOOM COMPOSITE: ONLY 2 LOAD_BLOCK STRIPS (40x30 -> 320x240)! ----
+  LpmRdpDepth(#LPM_Z_OFF)
+  If optView = 2
+    LpmRdpModeFill(0)
+    LpmRdpFillColour(0, 0, 0, 255)
+    LpmRdpFillRect(0, 0, #W, #H)
+  EndIf
+
+  If (optBloom Or optView = 2) And optView <> 3
+    Protected bAlpha.i = Clamp255((bloomStr * 235) / 512)
+    If optView = 1
+      LpmRdpScissor(160, 0, #W, #H)
+    EndIf
+    If optView = 2
+      LpmRdpModeOneCycle(0)
+      LpmRdpFilter(#LPM_FILTER_BILINEAR)
+      LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    Else
+      LpmRdpModeOneCycle(1)
+      LpmRdpFilter(#LPM_FILTER_BILINEAR)
+      LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+      LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+      LpmRdpPrimColour(255, 255, 255, bAlpha)
+    EndIf
+
+    ; 2 seamless 40x14 RGBA32 LOAD_BLOCK strips covering y=36..240 (cleanly meets top HUD border, zero bottom seam!)
+    LpmRdpLoadTextureSub(#BLOOM_A_AT, 40, 0, 0, 40, 14, #LPM_TEX_RGBA32)
+    LpmRdpTextureRectSub(0, 36, #W, 136, 0, 16, 128, 128)
+    LpmRdpLoadTextureSub(#BLOOM_A_AT, 40, 0, 12, 40, 14, #LPM_TEX_RGBA32)
+    LpmRdpTextureRectSub(0, 136, #W, 240, 0, 13 << 5, 128, 128)
+
+    If optView = 1
+      LpmRdpScissor(0, 0, #W, #H)
+      LpmRdpModeFlat(220, 245, 255, 255)
+      LpmRdpTriangle(159, 0, 161, 0, 161, #H)
+      LpmRdpTriangle(159, 0, 161, #H, 159, #H)
+    EndIf
+    ; Kick bloom strips to RDP immediately so they rasterize IN PARALLEL with CPU HUD text!
+    LpmRdpKick()
+  EndIf
+  t4 = LpmCpuCount()
+
+  tGateUs = (((tGate - t0) & $FFFFFFFF) * 64) / 3000
+  t3dCpuUs = (((tSub - tGate) & $FFFFFFFF) * 64) / 3000
+  tRspUs = (((tRsp - tSub) & $FFFFFFFF) * 64) / 3000
+  tRdpUs = (((t1 - tRsp) & $FFFFFFFF) * 64) / 3000
+  t3dUs = (((t1 - t0) & $FFFFFFFF) * 64) / 3000
+  tDownUs = (((t2 - t1) & $FFFFFFFF) * 64) / 3000
+  tBlurUs = (((t3 - t2) & $FFFFFFFF) * 64) / 3000
+  tResUs = (((t4 - t3) & $FFFFFFFF) * 64) / 3000
+  dpcClkUs = (((c1 - c0) & $FFFFFF) * 2) / 125
+  dpcBufUs = (((b1 - b0) & $FFFFFF) * 2) / 125
+  dpcPipeUs = (((p1 - p0) & $FFFFFF) * 2) / 125
+  If tTotalUs = 0 : tTotalUs = (((t4 - t0) & $FFFFFFFF) * 64) / 3000 : EndIf
+
+  ; ---- 6. CRISP OUTLINED LATO HUD + BOLD LIVE FPS COUNTER (per-view pre-recorded LpmRdpBlock!) ----
+  If showHud And hudFont
+    EnsureHudBlocks()
+    If hudBlk(optView & 3)
+      LpmRdpBlockRun(hudBlk(optView & 3))
+    Else
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(8, 8, 214, 36, 8, 12, 24, 255, 70, 175, 235)
+      DrawHudPanel(220, 8, 312, 36, 8, 14, 22, 255, 80, 235, 165)
+      DrawHudPanel(8, 212, 312, 232, 8, 12, 24, 255, 70, 150, 215)
+      LpmTextMode()
+    EndIf
+
+    ; Live FPS from smoothed real frame time (always accurate even under triple-buffering)
+    fps10 = 10000000 / (smoothTotUs + 1)
+    If fps10 > 600 : fps10 = 600 : EndIf
+
+    LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+    If optAutoExp
+      line2 = "EXP " + FmtTenths(LpmT3dTrunc(curExp * 10.0)) + "x  BLM " + Str((bloomStr * 100) / 256) + "%  " + FmtTenths(smoothTotUs / 100) + "ms"
+    Else
+      line2 = "MAN " + FmtTenths(LpmT3dTrunc(curExp * 10.0)) + "x  BLM " + Str((bloomStr * 100) / 256) + "%  " + FmtTenths(smoothTotUs / 100) + "ms"
+    EndIf
+    LpmTextPrint(hudFont, 14, 22, line2)
+
+    ; Prominent Lato 18 FPS readout in top-right badge
+    If fpsFont
+      fpsStr = FmtTenths(fps10) + " FPS"
+      LpmTextPrint(fpsFont, 227, 12, fpsStr)
+    EndIf
+  EndIf
+
+  LpmRdpDetachShow(fb)
+  ProcedureReturn fb
+EndProcedure
+
+; ======================================================================
+;  MAIN ENTRY
+; ======================================================================
+Procedure Main()
+  Protected fbytes.i, phase.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmInterruptsOn()
+
+  LpmDisplayMemory(#DSP_LO, #DSP_HI, $A0400000, $A07FF000)
+  LpmDisplaySpread(1)
+  If LpmDisplayInit(#W, #H, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO) = 0
+    Repeat : ForEver
+  EndIf
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmPadScan()
+
+  rq = LpmRspqProgram(LpmCartFile(0), #RSP_PROG_AT)
+  If rq = 0
+    Repeat : ForEver
+  EndIf
+  LpmT3dRdpBuffers(#RQ_BUFS_AT, $20000)
+  LpmT3dWork(#T3D_WORK_AT, #T3D_WORK_SZ)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+
+  ; Load Lato 11 outlined HUD font (cart file 1) & Lato 18 outlined FPS font (cart file 2)
+  fbytes = (LpmCartFileLen(1) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_HUD_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(1), #FONT_HUD_AT, fbytes))
+    hudFont = LpmFontLoad(#FONT_HUD_AT, fbytes)
+    If hudFont : LpmFontOutline(hudFont, 0, $060A14E8) : EndIf
+  EndIf
+  fbytes = (LpmCartFileLen(2) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_FPS_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(2), #FONT_FPS_AT, fbytes))
+    fpsFont = LpmFontLoad(#FONT_FPS_AT, fbytes)
+    If fpsFont
+      LpmFontStyle(fpsFont, 0, $7EFFB8FF, 0, 0, 0)
+      LpmFontOutline(fpsFont, 0, $041010F0)
+    EndIf
+  EndIf
+
+  ; Procedurally generate the Obsidian Astral Sanctuary meshes on the N64
+  meshArch = BuildArchMesh()
+  meshFloor = BuildFloorMesh()
+  meshTorus = BuildTorusMesh()
+  meshRing = BuildRingMesh()
+  meshStrip = BuildStripMesh()
+  meshOrbCore = BuildOrbMeshColor(#MESH_ORBC_AT, 255, 255, 255)
+  meshOrb0    = BuildOrbMeshColor(#MESH_ORB0_AT, 110, 250, 255)
+  meshOrb1    = BuildOrbMeshColor(#MESH_ORB1_AT, 255, 110, 245)
+  meshOrb2    = BuildOrbMeshColor(#MESH_ORB2_AT, 255, 220, 100)
+  meshSpkCore = BuildSparkMeshColor(#MESH_SPKC_AT, 255, 255, 255)
+  meshSpk0    = BuildSparkMeshColor(#MESH_SPK0_AT,  95, 245, 255)
+  meshSpk1    = BuildSparkMeshColor(#MESH_SPK1_AT, 255,  95, 240)
+  meshSpk2    = BuildSparkMeshColor(#MESH_SPK2_AT, 255, 215,  90)
+  meshSpk3    = BuildSparkMeshColor(#MESH_SPK3_AT, 100, 255, 165)
+  meshSpkAmb  = BuildSparkMeshColor(#MESH_SPKA_AT, 255, 185,  75)
+
+  ; Static identity object block for floor, dais, 4 obelisks, 4 neon strips & dais trim (built once!)
+  LpmT3dIdentity(#M_MOD)
+  LpmT3dObject(ObjSlot(0), #M_MOD)
+
+  frame = 0
+  Repeat
+    HandleInput()
+    If viewManual = 0
+      phase = frame % 560
+      If phase < 240 : optView = 0
+      ElseIf phase < 400 : optView = 1
+      ElseIf phase < 490 : optView = 2
+      Else : optView = 3
+      EndIf
+    EndIf
+    RenderFrame(frame, 1)
+    frame = frame + 1
+  ForEver
+EndProcedure
+
+Main()

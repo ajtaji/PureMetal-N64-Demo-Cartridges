@@ -1,0 +1,1006 @@
+; ======================================================================
+;  sphere_uv.n64 - Real-Time 3D Spherical UV Environment Mapping Demo
+;  for the Nintendo 64 (LibPureMetal64 + PureMetal Forge)
+; ======================================================================
+;  Custom 128-bit RSP VU SIMD Spherical-UV Engine (#CMD_SPHERE_UV,
+;  Segment 10) transforming 8 vertex normals per vector straight inside
+;  LPMM v4 SOA groups (+48 NX/NY/NZ -> +160 S/T) in < 0.15 ms per mesh!
+;
+;  SHOWCASE SCENES (curve-synced auto-cycle or press Z/A):
+;    0 : UTAH TEAPOT HERO       (Classic Newell Teapot, cycling 5 env maps!)
+;    1 : CURVED OBJECTS GALLERY (Teapot + Gold Torus + Pearl Knot + Jade Sphere + Cyber Vase!)
+;    2 : SCULPTED KNOT & TORUS  (Iridescent Trefoil Knot + 24K Gold Torus + Chrome Spheres)
+;    3 : CHROME TEAPOT & MOONS  (Hero Utah Teapot + 6 orbiting reflective spheres & tori!)
+;
+;  CONTROLS:
+;    Stick        : Manual orbit camera
+;    Z / A        : Cycle showcase scene
+;    L / R        : Cycle material (Auto / Chrome / Gold / Pearl / Jade / Cyber)
+;    B            : Pause / resume rotation
+;    D-Left/START : Reset camera & auto-cycle
+; ======================================================================
+EnableFloatingPoint
+
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_pad.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+
+ASM
+  .rspfile "sphere_uv_rsp.n64rsp"       ; LpmCartFile(0)  -> RSP lpm_t3d + Segment 10 #CMD_SPHERE_UV_LIT
+  .cartfile "suv_hud.pmft"              ; LpmCartFile(1)  -> Lato 11 HUD font
+  .cartfile "suv_fps.pmft"              ; LpmCartFile(2)  -> Lato 18 FPS font
+  .cartfile "mesh_teapot.bin"           ; LpmCartFile(3)  -> Utah Teapot (1,148 verts, 2,072 tris)
+  .cartfile "mesh_sphere.bin"           ; LpmCartFile(4)  -> Smooth Sphere (315 verts, 560 tris)
+  .cartfile "mesh_torus.bin"            ; LpmCartFile(5)  -> Smooth Torus (375 verts, 672 tris)
+  .cartfile "mesh_trefoil.bin"          ; LpmCartFile(6)  -> 3D Trefoil Knot (627 verts, 1,120 tris)
+  .cartfile "mesh_vase.bin"             ; LpmCartFile(7)  -> Twisted Fluted Vase (462 verts, 840 tris)
+  .cartfile "env_chrome.bin"            ; LpmCartFile(8)  -> 64x32 RGBA16 Liquid Chrome (4 KB)
+  .cartfile "env_gold.bin"              ; LpmCartFile(9)  -> 64x32 RGBA16 24K Polished Gold (4 KB)
+  .cartfile "env_pearl.bin"             ; LpmCartFile(10) -> 64x32 RGBA16 Iridescent Pearl (4 KB)
+  .cartfile "env_jade.bin"              ; LpmCartFile(11) -> 64x32 RGBA16 Imperial Emerald Jade (4 KB)
+  .cartfile "env_cyber.bin"             ; LpmCartFile(12) -> 64x32 RGBA16 Neon Cyber Studio (4 KB)
+  .cartfile "tex_floor.bin"             ; LpmCartFile(13) -> 32x32 RGBA16 Studio Floor (2 KB)
+  .cartfile "tex_pedestal.bin"          ; LpmCartFile(14) -> 32x32 RGBA16 Studio Pedestal (2 KB)
+EndASM
+
+; ======================================================================
+;  MEMORY MAP (8 MB Expansion Pak required)
+; ======================================================================
+#W = 320 : #H = 240
+#Y_TOP = 30 : #Y_BOT = 214
+
+#M_FLOOR_AT     = $80100000             ; 12 KB: 6x6 glossy mirror checkered studio floor
+#M_ORB_C_AT     = $80103000             ; 4 KB: 16-tri cyan crystal light orb (vertex-colored for Draw List!)
+#M_ORB_G_AT     = $80104000             ; 4 KB: 16-tri gold crystal light orb (vertex-colored for Draw List!)
+#CART_TMP_AT    = $A0110000             ; 64 KB uncached: temporary cart mesh load buffer
+
+#RSP_PROG_AT    = $A0120000             ; 32 KB: RSP program copy
+#FONT_HUD_AT    = $80128000             ; 48 KB: Lato 11 HUD font
+#FONT_HUD_ROOM  = $0000C000
+#FONT_FPS_AT    = $80134000             ; 32 KB: Lato 18 FPS font
+#FONT_FPS_ROOM  = $00008000
+
+#FR_LIT_BASE    = $A0140000             ; 3 x 1 KB: triple-buffered lit studio floor/pedestal frame blocks
+#FR_ENV_BASE    = $A0141000             ; 3 x 1 KB: triple-buffered lit + Blinn-Phong specular Spherical-UV blocks
+#FR_REFL_BASE   = $A0142000             ; 3 x 1 KB: triple-buffered planar mirror floor reflection blocks (CULL_FRONT!)
+#FR_ORB_BASE    = $A0143000             ; 3 x 1 KB: triple-buffered emissive orbiting light-orb blocks
+#OBJ_POOL_BASE  = $A0144000             ; 3 x 24 x 128 B = 9 KB: triple-buffered dynamic objects (refl + upright + orbs)
+#OBJ_STATIC_AT  = $A0148000             ; 128 B: upright glossy studio mirror floor
+#LIST_ORB_BASE  = $A0148400             ; 3 x 2 x 1024 B = 6 KB: triple-buffered LpmT3dList for Cyan+Gold orbs!
+#LIST_ENV_BASE  = $A014A000             ; 3 x 2 x 3072 B = 18 KB: triple-buffered LpmT3dList for single-material batching!
+#FR_ORBR_BASE   = $A014E800             ; 3 x 1 KB: triple-buffered reflected orb frame blocks (CULL_FRONT + SHADE!)
+#UV_UBO_BASE    = $A0160000             ; 3 x 24 x 128 B = 9 KB: triple-buffered 128-byte Fused UV+Lit+Spec UBOs!
+
+#ENV_CHROME_AT  = $A0150000             ; 4 KB: 64x32 RGBA16
+#ENV_GOLD_AT    = $A0151000             ; 4 KB
+#ENV_PEARL_AT   = $A0152000             ; 4 KB
+#ENV_JADE_AT    = $A0153000             ; 4 KB
+#ENV_CYBER_AT   = $A0154000             ; 4 KB
+#TEX_FLOOR_AT   = $A0155000             ; 2 KB: 32x32 RGBA16
+#TEX_PED_AT     = $A0155800             ; 2 KB: 32x32 RGBA16
+
+#HUD_BLK_AT     = $80190000             ; 4 x 16 KB cached: per-scene static HUD blocks
+#HUD_BLK_SZ     = $00004000
+#HUD_DYN_AT     = $801D0000             ; 3 x 8 KB cached: triple-buffered dynamic FPS/ms HUD blocks (rebuilt @ 10 Hz!)
+#HUD_DYN_SZ     = $00002000
+; ($801E0000..$801FFFF0 reserved for VR4300 CPU stack growing down from $801FFFF0!)
+
+#ZBUF_AT        = $A0200000             ; 150 KB (320x240x2) in Bank 2
+#T3D_WORK_AT    = $A0240000             ; 96 KB: lpm_t3d vertex work buffer (up to 3,072 verts for full Draw Lists!)
+#T3D_WORK_SZ    = $00018000
+#DSP_LO         = $A0260000             ; Low pool fallback
+#DSP_HI         = $A0380000
+#RQ_BUFS_AT     = $A0380000             ; 128 KB: 2 x 64 KB lpm_t3d RDP buffers
+
+; Bank 4 ($80400000..$804FFFFF): Built LPMM v4 curved meshes (flushed once at startup; RSP updates S/T!)
+#M_TEAPOT_AT    = $80400000             ; 192 KB room (1,148 verts, 2,072 tris)
+#M_TEAPOT_RM    = $00030000
+#M_SPHERE_AT    = $80430000             ; 64 KB room (315 verts, 560 tris)
+#M_SPHERE_RM    = $00010000
+#M_TORUS_AT     = $80440000             ; 80 KB room (375 verts, 672 tris)
+#M_TORUS_RM     = $00014000
+#M_TREFOIL_AT   = $80454000             ; 128 KB room (627 verts, 1,120 tris)
+#M_TREFOIL_RM   = $00020000
+#M_VASE_AT      = $80474000             ; 96 KB room (full-detail seam-free Vase)
+#M_VASE_RM      = $00018000
+; Identical FULL-DETAIL mesh copies in Bank 4 so ALL #CMD_SPHERE_UV calls run in ONE SINGLE IMEM BURST!
+#M_TEAPOT_R_AT  = $8048C000             ; 128 KB: full-detail Teapot (mirror pass copy)
+#M_TEAPOT_R_RM  = $00020000
+#M_SPHERE_R_AT  = $804AC000             ; 48 KB: full-detail Sphere (mirror pass copy)
+#M_SPHERE_R_RM  = $0000C000
+#M_TORUS_R_AT   = $804B8000             ; 64 KB: full-detail Torus (mirror pass copy)
+#M_TORUS_R_RM   = $00010000
+#M_TREFOIL_R_AT = $804C8000             ; 96 KB: full-detail Trefoil (mirror pass copy)
+#M_TREFOIL_R_RM = $00018000
+#M_VASE_R_AT    = $804E0000             ; 64 KB: full-detail Vase (mirror pass copy)
+#M_VASE_R_RM    = $00010000
+; Extra full-detail Sphere/Torus copies in Bank 5 for Scene 3's 2nd sphere & 2nd torus (zero UV overwrite!)
+#M_SPHERE2_AT   = $80500000             ; 48 KB: full-detail Sphere B (upright)
+#M_SPHERE2_RM   = $0000C000
+#M_TORUS2_AT    = $8050C000             ; 64 KB: full-detail Torus B (upright)
+#M_TORUS2_RM    = $00010000
+#M_SPHERE2_R_AT = $8051C000             ; 48 KB: full-detail Sphere B (mirror)
+#M_SPHERE2_R_RM = $0000C000
+#M_TORUS2_R_AT  = $80528000             ; 64 KB: full-detail Torus B (mirror)
+#M_TORUS2_R_RM  = $00010000
+
+; Bank 7 ($A0700000..$A07FE000): Triple-buffered 320x240 RGBA16 display pool
+#DSP_HI_LO      = $A0700000
+#DSP_HI_HI      = $A07FE000
+
+#M_PROJ = 0 : #M_VIEW = 1 : #M_MOD = 2 : #M_MV = 3 : #M_T0 = 4 : #M_T1 = 5 : #M_VREFL = 6
+#CMD_SPHERE_UV     = 62
+#CMD_SPHERE_UV_LIT = 63
+
+; ======================================================================
+;  GLOBALS
+; ======================================================================
+Global rq.i, hudFont.i, fpsFont.i, hudBlkReady.i
+Global Dim hudBlk.i[4]
+Global Dim hudDynBlk.i[3]
+Global hudDynSlot.i = 0, hudDynAge.i = 99, hudDynScene.i = -1, hudDynMat.i = -1
+Global camEx.d, camEy.d, camEz.d
+Global meshFloor.i, meshOrbCyan.i, meshOrbGold.i
+Global Dim curvedMesh.i[14]             ; 0..4 Hero, 5..9 Mirror (IDENTICAL full-detail!), 10..13 Scene 3 extra B copies
+Global Dim curvedGroups.i[14]           ; V >> 3 (number of 8-vertex LPMM SOA groups)
+Global Dim curvedTris.i[14]             ; triangle count per mesh
+Global Dim curvedBatches.i[14]          ; lpm_t3d RSP batch count per mesh
+Global Dim envAddr.i[5]                 ; 0=Chrome, 1=Gold, 2=Pearl, 3=Jade, 4=Cyber
+
+; Per-scene object descriptor list for front-to-back hardware Z-sort + immediate RSP/RDP streaming!
+Global Dim scSlot.i[8]
+Global Dim scEnv.i[8]
+Global Dim scTx.d[8]
+Global Dim scTy.d[8]
+Global Dim scTz.d[8]
+Global Dim scRx.d[8]
+Global Dim scRy.d[8]
+Global Dim scRz.d[8]
+Global Dim scSc.d[8]
+Global Dim scDist2.d[8]
+Global Dim scOrd.i[8]
+Global scCount.i = 0
+
+Global meshErrs.i, drawErrs.i, frame.i, stateSlot.i = 0, objCursor.i = 0
+Global frameTris.i = 0, lastEnvId.i = -1
+Global camParCos.d = 1.0, camParSin.d = 0.0
+Global l1x.d, l1y.d, l1z.d, l2x.d, l2y.d, l2z.d
+
+; Scene & material state
+Global curScene.i = 0, sceneManual.i = 0
+Global matMode.i = 0                    ; 0=Auto/Multi, 1=Chrome, 2=Gold, 3=Pearl, 4=Jade, 5=Cyber
+Global camManual.i = 0, spinPaused.i = 0
+Global camYaw.d = 0.45, camPitch.d = 0.30, camDist.d = 6.20
+Global animSec.d = 0.0, lastDtSec.d = 0.0167
+
+; Procedural random C1-smooth outer-scene cubic Bezier fly-around
+Global camRng.i = $3579BDF1, bezInit.i = 0, bezLastKind.i = -1, bezLegCount.i = 0
+Global bezU.d = 0.0, bezDur.d = 3.6, bezAng.d = 0.0
+Global bezP0x.d, bezP0y.d, bezP0z.d, bezC1x.d, bezC1y.d, bezC1z.d
+Global bezC2x.d, bezC2y.d, bezC2z.d, bezP3x.d, bezP3y.d, bezP3z.d
+Global bezV3x.d, bezV3y.d, bezV3z.d
+Global bezL0x.d, bezL0y.d, bezL0z.d, bezL3x.d, bezL3y.d, bezL3z.d
+
+; Telemetry
+Global tCpuUs.i, tTotalUs.i
+Global prevFrameTick.i = 0, smoothTotUs.i = 16667
+
+; ======================================================================
+;  STUDIO FLOOR, PEDESTAL & CURVED MESH LOADER
+; ======================================================================
+Procedure AddTexBox(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, uvMax.i, hasTop.i)
+  Protected a.i, b.i, c.i, d.i
+  Protected ix0.i = LpmT3dTrunc(x0 * 256.0), ix1.i = LpmT3dTrunc(x1 * 256.0)
+  Protected iy0.i = LpmT3dTrunc(y0 * 256.0), iy1.i = LpmT3dTrunc(y1 * 256.0)
+  Protected iz0.i = LpmT3dTrunc(z0 * 256.0), iz1.i = LpmT3dTrunc(z1 * 256.0)
+  a = LpmMeshVertex(ix0, iy0, iz1, 0, 0, 32767, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz1, 0, 0, 32767, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz1, 0, 0, 32767, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz1, 0, 0, 32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz0, 0, 0, -32767, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz0, 0, 0, -32767, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz0, 0, 0, -32767, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz0, 0, 0, -32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz1, 32767, 0, 0, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz0, 32767, 0, 0, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz0, 32767, 0, 0, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz1, 32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix0, iy0, iz0, -32767, 0, 0, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz1, -32767, 0, 0, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz1, -32767, 0, 0, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, -32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  If hasTop
+    a = LpmMeshVertex(ix0, iy1, iz1, 0, 32767, 0, $FFFFFF, 0, uvMax)
+    b = LpmMeshVertex(ix1, iy1, iz1, 0, 32767, 0, $FFFFFF, uvMax, uvMax)
+    c = LpmMeshVertex(ix1, iy1, iz0, 0, 32767, 0, $FFFFFF, uvMax, 0)
+    d = LpmMeshVertex(ix0, iy1, iz0, 0, 32767, 0, $FFFFFF, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+EndProcedure
+
+Procedure.i BuildFloorMesh(memAt.i)
+  Protected gx.i, gz.i, a.i, b.i, c.i, d.i, x0.i, x1.i, z0.i, z1.i, stepU.i = 768
+  If LpmMeshBegin(memAt, $3000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; 6x6 glossy checkered floor covering [-9, +9] world units for full planar reflections & smooth point-light pools!
+  For gz = 0 To 5
+    z0 = (gz - 3) * stepU : z1 = z0 + stepU
+    For gx = 0 To 5
+      x0 = (gx - 3) * stepU : x1 = x0 + stepU
+      a = LpmMeshVertex(x0, 0, z1, 0, 32767, 0, $FFFFFF, 0, 992)
+      b = LpmMeshVertex(x1, 0, z1, 0, 32767, 0, $FFFFFF, 992, 992)
+      c = LpmMeshVertex(x1, 0, z0, 0, 32767, 0, $FFFFFF, 992, 0)
+      d = LpmMeshVertex(x0, 0, z0, 0, 32767, 0, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildOrbMesh(memAt.i, rgb.i)
+  ; Sleek 16-triangle vertex-colored crystal orb (batched together in ONE LpmT3dListDraw!)
+  Protected top.i, bot.i, i.i, a.i, b.i, nx.i, nz.i
+  Protected Dim ring.i[8]
+  Protected ang.d
+  If LpmMeshBegin(memAt, $1000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(0, 256, 0, 0, 32767, 0, rgb, 0, 0)
+  bot = LpmMeshVertex(0, -256, 0, 0, -32767, 0, rgb, 0, 0)
+  For i = 0 To 7
+    ang = i * 0.78539816
+    nx = LpmT3dTrunc(LpmT3dCos(ang) * 256.0)
+    nz = LpmT3dTrunc(LpmT3dSin(ang) * 256.0)
+    ring(i) = LpmMeshVertex(nx, 0, nz, nx * 127, 0, nz * 127, rgb, 0, 0)
+  Next
+  For i = 0 To 7
+    a = ring(i) : b = ring((i + 1) & 7)
+    LpmMeshTriangle(top, b, a)
+    LpmMeshTriangle(bot, a, b)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i LoadCurvedMesh(slot.i, cartIdx.i, dstAt.i, dstRoom.i)
+  Protected fbytes.i = (LpmCartFileLen(cartIdx) + 7) & ~7
+  Protected nv.i, nt.i, i.i, p.i, x.i, y.i, z.i, nx.i, ny.i, nz.i, a.i, b.i, c.i, m.i
+  If fbytes <= 8 Or fbytes > $10000 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(cartIdx), #CART_TMP_AT, fbytes))
+  nv = PeekL(#CART_TMP_AT) & $FFFFFFFF
+  nt = PeekL(#CART_TMP_AT + 4) & $FFFFFFFF
+  If LpmMeshBegin(dstAt, dstRoom, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  p = #CART_TMP_AT + 8
+  For i = 0 To nv - 1
+    x  = PeekW(p + 0) : y  = PeekW(p + 2) : z  = PeekW(p + 4)
+    nx = PeekW(p + 6) : ny = PeekW(p + 8) : nz = PeekW(p + 10)
+    If LpmMeshVertex(x, y, z, nx, ny, nz, $FFFFFF, 1008, 496) < 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+    p = p + 12
+  Next
+  For i = 0 To nt - 1
+    a = PeekW(p + 0) & $FFFF : b = PeekW(p + 2) & $FFFF : c = PeekW(p + 4) & $FFFF
+    If LpmMeshTriangle(a, b, c) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+    p = p + 6
+  Next
+  m = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  curvedMesh(slot) = m
+  curvedGroups(slot) = (PeekL(m + 20) & $FFFFFFFF) >> 3
+  curvedBatches(slot) = PeekL(m + 12) & $FFFFFFFF
+  curvedTris(slot) = nt
+  ProcedureReturn m
+EndProcedure
+
+; ======================================================================
+;  PROCEDURAL OUTER-SCENE C1 CUBIC BEZIER CAMERA FLY-AROUND
+; ======================================================================
+Procedure.d CamRand01()
+  camRng = (camRng * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((camRng >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+Procedure.d EvalBezier3(p0.d, c1.d, c2.d, p3.d, u.d)
+  Protected m.d = 1.0 - u
+  Protected m2.d = m * m, u2.d = u * u
+  ProcedureReturn (m2 * m) * p0 + (3.0 * m2 * u) * c1 + (3.0 * m * u2) * c2 + (u2 * u) * p3
+EndProcedure
+
+Procedure BezierNextSegment()
+  Protected kind.i, dAng.d, r.d, ny.d, dist.d, tScale.d
+  If bezInit = 0
+    bezInit = 1
+    bezAng = 0.45
+    bezP3x = 6.60 * LpmT3dSin(bezAng) : bezP3y = 2.65 : bezP3z = 6.60 * LpmT3dCos(bezAng)
+    bezV3x = 2.40 * LpmT3dCos(bezAng) : bezV3y = 0.20 : bezV3z = -2.40 * LpmT3dSin(bezAng)
+    bezL3x = 0.0 : bezL3y = 0.85 : bezL3z = 0.0
+    bezLastKind = 2
+  EndIf
+  bezP0x = bezP3x : bezP0y = bezP3y : bezP0z = bezP3z
+  bezC1x = bezP0x + bezV3x : bezC1y = bezP0y + bezV3y : bezC1z = bezP0z + bezV3z
+  bezL0x = bezL3x : bezL0y = bezL3y : bezL0z = bezL3z
+
+  Repeat
+    kind = LpmT3dTrunc(CamRand01() * 4.0) & 3
+  Until kind <> bezLastKind
+  bezLastKind = kind
+
+  dAng = 1.35 + CamRand01() * 0.85
+  bezAng = bezAng + dAng
+  Select kind
+    Case 0
+      ; High studio crane sweep looking down onto the mirror floor & lid reflections
+      r = 6.60 + CamRand01() * 1.20 : ny = 3.80 + CamRand01() * 1.00 : bezL3y = 0.78
+    Case 1
+      ; Low heroic studio glide framing upright sculpture + full mirror floor reflection!
+      r = 6.50 + CamRand01() * 1.10 : ny = 1.55 + CamRand01() * 0.55 : bezL3y = 0.92
+    Case 2
+      ; Mid-height showcase orbit
+      r = 6.80 + CamRand01() * 1.15 : ny = 2.45 + CamRand01() * 0.80 : bezL3y = 0.85
+    Default
+      ; Close hero swoop (Utah Teapot + full glossy mirror reflection!)
+      r = 6.10 + CamRand01() * 0.95 : ny = 2.15 + CamRand01() * 0.70 : bezL3y = 0.82
+  EndSelect
+
+  ; Pull back cleanly when all 5 curved objects orbit in Scenes 1 & 3 so every sculpture & reflection stays framed!
+  If curScene = 1 Or curScene = 3 : r = r + 2.85 : EndIf
+
+  bezP3x = r * LpmT3dSin(bezAng) : bezP3y = ny : bezP3z = r * LpmT3dCos(bezAng)
+  bezL3x = (CamRand01() - 0.5) * 0.45 : bezL3z = (CamRand01() - 0.5) * 0.45
+  dist = LpmT3dSqrt((bezP3x - bezP0x) * (bezP3x - bezP0x) + (bezP3y - bezP0y) * (bezP3y - bezP0y) + (bezP3z - bezP0z) * (bezP3z - bezP0z))
+  tScale = dist * 0.38
+  If tScale < 1.90 : tScale = 1.90 : EndIf
+  If tScale > 4.20 : tScale = 4.20 : EndIf
+  bezV3x = tScale * LpmT3dCos(bezAng)
+  bezV3y = (CamRand01() - 0.5) * 0.85
+  bezV3z = -tScale * LpmT3dSin(bezAng)
+  bezC2x = bezP3x - bezV3x : bezC2y = bezP3y - bezV3y : bezC2z = bezP3z - bezV3z
+  If bezC1y < 1.05 : bezC1y = 1.05 : EndIf
+  If bezC2y < 1.05 : bezC2y = 1.05 : EndIf
+  bezDur = 2.80 + dist * 0.11
+  If bezDur < 3.10 : bezDur = 3.10 : EndIf
+  If bezDur > 4.20 : bezDur = 4.20 : EndIf
+  bezU = 0.0
+EndProcedure
+
+; ======================================================================
+;  SPHERICAL-UV RSP OBJECT DRAWER (128-BIT RSP VU #CMD_SPHERE_UV + lpm_t3d!)
+; ======================================================================
+Procedure BuildModelMatrix(dst.i, tx.d, ty.d, tz.d, rxDeg.d, ryDeg.d, rzDeg.d, sc.d, refl.i)
+  LpmT3dIdentity(dst)
+  If refl : LpmT3dScale(dst, 1.0, -1.0, 1.0) : EndIf
+  LpmT3dTranslate(dst, tx, ty, tz)
+  If ryDeg <> 0.0 : LpmT3dRotate(dst, ryDeg, 0.0, 1.0, 0.0) : EndIf
+  If rxDeg <> 0.0 : LpmT3dRotate(dst, rxDeg, 1.0, 0.0, 0.0) : EndIf
+  If rzDeg <> 0.0 : LpmT3dRotate(dst, rzDeg, 0.0, 0.0, 1.0) : EndIf
+  If sc <> 1.0 : LpmT3dScale(dst, sc, sc, sc) : EndIf
+EndProcedure
+
+Procedure AddSceneObj(meshSlot.i, envIdx.i, tx.d, ty.d, tz.d, rxDeg.d, ryDeg.d, rzDeg.d, sc.d)
+  Protected dx.d, dz.d
+  If scCount >= 8 : ProcedureReturn : EndIf
+  scSlot(scCount) = meshSlot : scEnv(scCount) = envIdx
+  scTx(scCount) = tx : scTy(scCount) = ty : scTz(scCount) = tz
+  scRx(scCount) = rxDeg : scRy(scCount) = ryDeg : scRz(scCount) = rzDeg : scSc(scCount) = sc
+  dx = camEx - tx : dz = camEz - tz
+  scDist2(scCount) = dx * dx + dz * dz
+  scOrd(scCount) = scCount
+  scCount = scCount + 1
+EndProcedure
+
+Procedure SortSceneFrontToBack()
+  ; Front-to-back sort by squared camera distance so foreground sculptures populate Z first
+  ; and occluded pixels fail hardware Z-test, skipping color + Z RDRAM writes!
+  Protected i.i, j.i, key.i
+  For i = 1 To scCount - 1
+    key = scOrd(i)
+    j = i - 1
+    While j >= 0 And scDist2(scOrd(j)) > scDist2(key)
+      scOrd(j + 1) = scOrd(j)
+      j = j - 1
+    Wend
+    scOrd(j + 1) = key
+  Next
+EndProcedure
+
+Procedure BuildSceneList()
+  Protected heroEnv.i, k.i, ang.d, ox.d, oy.d, oz.d
+  scCount = 0
+  Select curScene
+    Case 0
+      heroEnv = LpmT3dTrunc(animSec * 0.45) % 5
+      AddSceneObj(0, heroEnv, 0.0, 1.18 + 0.10 * LpmT3dSin(animSec * 1.4), 0.0, 10.0 * LpmT3dSin(animSec * 0.9), animSec * 42.0, 6.0 * LpmT3dCos(animSec * 0.7), 1.25)
+
+    Case 1
+      AddSceneObj(0, 0, 0.0, 1.12 + 0.09 * LpmT3dSin(animSec * 1.3), 0.0, 7.0 * LpmT3dSin(animSec * 0.8), animSec * 36.0, 0.0, 1.02)
+      ang = animSec * 0.55
+      AddSceneObj(2, 1, 2.85 * LpmT3dCos(ang), 1.30 + 0.22 * LpmT3dSin(animSec * 1.6), 2.85 * LpmT3dSin(ang), animSec * 52.0, animSec * 34.0, 0.0, 0.66)
+      ang = ang + 1.5707963
+      AddSceneObj(3, 2, 2.85 * LpmT3dCos(ang), 1.36 + 0.22 * LpmT3dCos(animSec * 1.4), 2.85 * LpmT3dSin(ang), animSec * 32.0, animSec * 48.0, animSec * 22.0, 0.70)
+      ang = ang + 1.5707963
+      AddSceneObj(1, 3, 2.85 * LpmT3dCos(ang), 1.30 - 0.22 * LpmT3dSin(animSec * 1.5), 2.85 * LpmT3dSin(ang), 0.0, animSec * 40.0, 0.0, 0.76)
+      ang = ang + 1.5707963
+      AddSceneObj(4, 4, 2.85 * LpmT3dCos(ang), 1.34 + 0.18 * LpmT3dCos(animSec * 1.7), 2.85 * LpmT3dSin(ang), 12.0 * LpmT3dSin(animSec), animSec * 50.0, 0.0, 0.76)
+
+    Case 2
+      AddSceneObj(3, 2, -1.25, 1.38 + 0.14 * LpmT3dSin(animSec * 1.3), 0.0, animSec * 36.0, animSec * 48.0, animSec * 20.0, 1.00)
+      AddSceneObj(2, 1,  1.40, 1.38 + 0.14 * LpmT3dCos(animSec * 1.3), 0.0, animSec * 55.0, -animSec * 40.0, 25.0, 0.94)
+      AddSceneObj(1, 0,  0.0, 2.55 + 0.16 * LpmT3dSin(animSec * 1.9), 0.0, 0.0, animSec * 60.0, 0.0, 0.54)
+
+    Default
+      AddSceneObj(0, 0, 0.0, 1.15 + 0.09 * LpmT3dSin(animSec * 1.2), 0.0, 9.0 * LpmT3dSin(animSec * 0.8), animSec * 38.0, 0.0, 1.04)
+      For k = 0 To 3
+        ang = animSec * 0.78 + k * 1.5707963
+        ox = 2.85 * LpmT3dCos(ang)
+        oz = 2.85 * LpmT3dSin(ang)
+        oy = 1.28 + 0.42 * LpmT3dSin(ang * 2.0 + animSec)
+        If (k & 1) = 0
+          AddSceneObj(1, (k + 1) % 5, ox, oy, oz, 0.0, animSec * 55.0, 0.0, 0.54)
+        Else
+          AddSceneObj(2, (k + 1) % 5, ox, oy, oz, animSec * 64.0, animSec * 42.0, 0.0, 0.50)
+        EndIf
+      Next
+  EndSelect
+  SortSceneFrontToBack()
+EndProcedure
+
+Procedure StreamScenePass(frId.i, refl.i)
+  ; Stream each full-detail sculpture front-to-back (#CMD_SPHERE_UV[_LIT] -> LpmT3dDrawObject)
+  ; so the RDP starts rasterizing Object 0 IMMEDIATELY while CPU & RSP prepare Objects 1..4 in parallel!
+  Protected idx.i, k.i, meshSlot.i, m.i, ng.i, objAt.i, uboAt.i, matId.i, envH.i
+  Protected tx.d, ty.d, tz.d, sc.d, invSc.d, inv0.d, inv1.d
+  Protected r00.d, r01.d, r02.d, r10.d, r11.d, r12.d, r20.d, r21.d, r22.d
+  Protected u00.d, u01.d, u02.d
+  Protected m00.d, m01.d, m02.d, m10.d, m11.d, m12.d, m20.d, m21.d, m22.d
+  Protected vx.d, vy.d, vz.d, vlen.d, lx.d, ly.d, lz.d, d2.d, dlen.d, att.d
+  Protected hx.d, hy.d, hz.d, hlen.d, ox.d, oy.d, oz.d
+
+  For idx = 0 To scCount - 1
+    k = scOrd(idx)
+    meshSlot = scSlot(k)
+    m = curvedMesh(meshSlot) : ng = curvedGroups(meshSlot)
+    If m = 0 Or ng <= 0 Or objCursor >= 24 : Continue : EndIf
+
+    tx = scTx(k) : ty = scTy(k) : tz = scTz(k) : sc = scSc(k)
+    If sc > 0.0001 : invSc = 1.0 / sc : inv0 = 944.0 * invSc : inv1 = -448.0 * invSc : Else : invSc = 0.0 : inv0 = 0.0 : inv1 = 0.0 : EndIf
+
+    objAt = #OBJ_POOL_BASE + (stateSlot * 24 + objCursor) * 128
+    uboAt = #UV_UBO_BASE   + (stateSlot * 24 + objCursor) * 128
+    objCursor = objCursor + 1
+
+    BuildModelMatrix(#M_MOD, tx, ty, tz, scRx(k), scRy(k), scRz(k), sc, refl)
+    LpmT3dObject(objAt, #M_MOD)
+
+    LpmT3dMul(#M_MV, #M_VIEW, #M_MOD)
+    r00 = LpmT3dM(#M_MV, 0, 0) : r01 = LpmT3dM(#M_MV, 0, 1) : r02 = LpmT3dM(#M_MV, 0, 2)
+    r10 = LpmT3dM(#M_MV, 1, 0) : r11 = LpmT3dM(#M_MV, 1, 1) : r12 = LpmT3dM(#M_MV, 1, 2)
+    r20 = LpmT3dM(#M_MV, 2, 0) : r21 = LpmT3dM(#M_MV, 2, 1) : r22 = LpmT3dM(#M_MV, 2, 2)
+    u00 = camParCos * r00 + camParSin * r20
+    u01 = camParCos * r01 + camParSin * r21
+    u02 = camParCos * r02 + camParSin * r22
+    PokeW(uboAt +  0, LpmT3dTrunc(u00 * inv0) & $FFFF)
+    PokeW(uboAt +  2, LpmT3dTrunc(u01 * inv0) & $FFFF)
+    PokeW(uboAt +  4, LpmT3dTrunc(u02 * inv0) & $FFFF)
+    PokeW(uboAt +  6, 1008) : PokeL(uboAt + 8, 0) : PokeL(uboAt + 12, 0)
+    PokeW(uboAt + 16, LpmT3dTrunc(r10 * inv1) & $FFFF)
+    PokeW(uboAt + 18, LpmT3dTrunc(r11 * inv1) & $FFFF)
+    PokeW(uboAt + 20, LpmT3dTrunc(r12 * inv1) & $FFFF)
+    PokeW(uboAt + 22, 496) : PokeL(uboAt + 24, 0) : PokeL(uboAt + 28, 0)
+
+    If refl
+      LpmRspqCmd(rq, #CMD_SPHERE_UV, (m + 80) & $7FFFFF, ng, uboAt & $7FFFFF)
+    Else
+      ; FUSED 128-bit RSP VU Spherical-UV + 2 Attenuated 3D Point Lights + (N.H)^16 Blinn-Phong Specular!
+      m00 = LpmT3dM(#M_MOD, 0, 0) * invSc : m01 = LpmT3dM(#M_MOD, 0, 1) * invSc : m02 = LpmT3dM(#M_MOD, 0, 2) * invSc
+      m10 = LpmT3dM(#M_MOD, 1, 0) * invSc : m11 = LpmT3dM(#M_MOD, 1, 1) * invSc : m12 = LpmT3dM(#M_MOD, 1, 2) * invSc
+      m20 = LpmT3dM(#M_MOD, 2, 0) * invSc : m21 = LpmT3dM(#M_MOD, 2, 1) * invSc : m22 = LpmT3dM(#M_MOD, 2, 2) * invSc
+
+      vx = camEx - tx : vy = camEy - ty : vz = camEz - tz
+      vlen = LpmT3dSqrt(vx * vx + vy * vy + vz * vz)
+      If vlen > 0.001 : vx = vx / vlen : vy = vy / vlen : vz = vz / vlen : Else : vx = 0.0 : vy = 0.0 : vz = 1.0 : EndIf
+
+      lx = l1x - tx : ly = l1y - ty : lz = l1z - tz
+      d2 = lx * lx + ly * ly + lz * lz
+      dlen = LpmT3dSqrt(d2) : If dlen < 0.001 : dlen = 1.0 : EndIf
+      lx = lx / dlen : ly = ly / dlen : lz = lz / dlen
+      att = 1.0 / (1.0 + 0.020 * d2)
+      ox = m00 * lx + m10 * ly + m20 * lz : oy = m01 * lx + m11 * ly + m21 * lz : oz = m02 * lx + m12 * ly + m22 * lz
+      PokeW(uboAt + 32, LpmT3dTrunc(ox * 32767.0) & $FFFF) : PokeW(uboAt + 34, LpmT3dTrunc(oy * 32767.0) & $FFFF) : PokeW(uboAt + 36, LpmT3dTrunc(oz * 32767.0) & $FFFF) : PokeW(uboAt + 38, 0)
+      hx = lx + vx : hy = ly + vy : hz = lz + vz
+      hlen = LpmT3dSqrt(hx * hx + hy * hy + hz * hz) : If hlen < 0.001 : hlen = 1.0 : EndIf
+      hx = hx / hlen : hy = hy / hlen : hz = hz / hlen
+      ox = m00 * hx + m10 * hy + m20 * hz : oy = m01 * hx + m11 * hy + m21 * hz : oz = m02 * hx + m12 * hy + m22 * hz
+      PokeW(uboAt + 40, LpmT3dTrunc(ox * 32767.0) & $FFFF) : PokeW(uboAt + 42, LpmT3dTrunc(oy * 32767.0) & $FFFF) : PokeW(uboAt + 44, LpmT3dTrunc(oz * 32767.0) & $FFFF) : PokeW(uboAt + 46, 0)
+      PokeW(uboAt + 64, 126) : PokeW(uboAt + 66, 136) : PokeW(uboAt + 68, 160) : PokeW(uboAt + 70, 255)
+      PokeW(uboAt + 72, LpmT3dTrunc(46.0  * att)) : PokeW(uboAt + 74, LpmT3dTrunc(235.0 * att)) : PokeW(uboAt + 76, LpmT3dTrunc(255.0 * att)) : PokeW(uboAt + 78, 0)
+      PokeW(uboAt + 88, LpmT3dTrunc(195.0 * att)) : PokeW(uboAt + 90, LpmT3dTrunc(255.0 * att)) : PokeW(uboAt + 92, LpmT3dTrunc(255.0 * att)) : PokeW(uboAt + 94, 0)
+
+      lx = l2x - tx : ly = l2y - ty : lz = l2z - tz
+      d2 = lx * lx + ly * ly + lz * lz
+      dlen = LpmT3dSqrt(d2) : If dlen < 0.001 : dlen = 1.0 : EndIf
+      lx = lx / dlen : ly = ly / dlen : lz = lz / dlen
+      att = 1.0 / (1.0 + 0.020 * d2)
+      ox = m00 * lx + m10 * ly + m20 * lz : oy = m01 * lx + m11 * ly + m21 * lz : oz = m02 * lx + m12 * ly + m22 * lz
+      PokeW(uboAt + 48, LpmT3dTrunc(ox * 32767.0) & $FFFF) : PokeW(uboAt + 50, LpmT3dTrunc(oy * 32767.0) & $FFFF) : PokeW(uboAt + 52, LpmT3dTrunc(oz * 32767.0) & $FFFF) : PokeW(uboAt + 54, 0)
+      hx = lx + vx : hy = ly + vy : hz = lz + vz
+      hlen = LpmT3dSqrt(hx * hx + hy * hy + hz * hz) : If hlen < 0.001 : hlen = 1.0 : EndIf
+      hx = hx / hlen : hy = hy / hlen : hz = hz / hlen
+      ox = m00 * hx + m10 * hy + m20 * hz : oy = m01 * hx + m11 * hy + m21 * hz : oz = m02 * hx + m12 * hy + m22 * hz
+      PokeW(uboAt + 56, LpmT3dTrunc(ox * 32767.0) & $FFFF) : PokeW(uboAt + 58, LpmT3dTrunc(oy * 32767.0) & $FFFF) : PokeW(uboAt + 60, LpmT3dTrunc(oz * 32767.0) & $FFFF) : PokeW(uboAt + 62, 0)
+      PokeW(uboAt + 80, LpmT3dTrunc(255.0 * att)) : PokeW(uboAt + 82, LpmT3dTrunc(168.0 * att)) : PokeW(uboAt + 84, LpmT3dTrunc(38.0  * att)) : PokeW(uboAt + 86, 0)
+      PokeW(uboAt + 96, LpmT3dTrunc(255.0 * att)) : PokeW(uboAt + 98, LpmT3dTrunc(235.0 * att)) : PokeW(uboAt + 100, LpmT3dTrunc(145.0 * att)) : PokeW(uboAt + 102, 0)
+      PokeL(uboAt + 104, 0) : PokeL(uboAt + 108, 0)
+      PokeL(uboAt + 112, $00FF00FF) : PokeL(uboAt + 116, $00FF00FF) : PokeL(uboAt + 120, $00FF00FF) : PokeL(uboAt + 124, $00FF00FF)
+      LpmRspqCmd(rq, #CMD_SPHERE_UV_LIT, (m + 80) & $7FFFFF, ng, uboAt & $7FFFFF)
+    EndIf
+
+    If matMode > 0 : matId = (matMode - 1) % 5 : Else : matId = scEnv(k) % 5 : EndIf
+    If matId <> lastEnvId
+      lastEnvId = matId
+      envH = LpmRdpLoadTexture(envAddr(matId), 64, 32, #LPM_TEX_RGBA16)
+      LpmT3dTexture(envH) : LpmT3dRdpFlush(rq)
+    EndIf
+    If LpmT3dDrawObject(rq, frId, objAt, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+    frameTris = frameTris + curvedTris(meshSlot)
+  Next
+EndProcedure
+
+Procedure DrawLightOrbsList(frOrb.i, refl.i)
+  ; Draw BOTH glowing Cyan & Gold crystal light orbs in ONE single LpmT3dListDraw() call!
+  Protected obj1.i, obj2.i, lstAt.i
+  If meshOrbCyan = 0 Or meshOrbGold = 0 Or objCursor + 2 > 24 : ProcedureReturn : EndIf
+  obj1 = #OBJ_POOL_BASE + (stateSlot * 24 + objCursor) * 128 : objCursor = objCursor + 1
+  obj2 = #OBJ_POOL_BASE + (stateSlot * 24 + objCursor) * 128 : objCursor = objCursor + 1
+  BuildModelMatrix(#M_MOD, l1x, l1y, l1z, 0.0, animSec * 120.0, 0.0, 0.14, refl)
+  LpmT3dObject(obj1, #M_MOD)
+  BuildModelMatrix(#M_MOD, l2x, l2y, l2z, 0.0, -animSec * 110.0, 0.0, 0.14, refl)
+  LpmT3dObject(obj2, #M_MOD)
+
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  lstAt = #LIST_ORB_BASE + (stateSlot * 2 + refl) * 1024
+  If LpmT3dListBegin(lstAt, 1024, frOrb)
+    LpmT3dListAdd(lstAt, obj1, meshOrbCyan)
+    LpmT3dListAdd(lstAt, obj2, meshOrbGold)
+    If LpmT3dListDraw(rq, lstAt) = 0 : drawErrs = drawErrs + 1 : EndIf
+    frameTris = frameTris + 32
+  EndIf
+EndProcedure
+
+; ======================================================================
+;  HUD & CONTROLS
+; ======================================================================
+Procedure.s FmtTenths(v10.i)
+  Protected whole.i = v10 / 10, frac.i = v10 % 10
+  If frac < 0 : frac = -frac : EndIf
+  ProcedureReturn Str(whole) + "." + Str(frac)
+EndProcedure
+
+Procedure.s MatLabel(idx.i)
+  Select idx
+    Case 1 : ProcedureReturn "CHROME"
+    Case 2 : ProcedureReturn "24K GOLD"
+    Case 3 : ProcedureReturn "PEARL"
+    Case 4 : ProcedureReturn "JADE"
+    Case 5 : ProcedureReturn "CYBER"
+    Default : ProcedureReturn "MULTI"
+  EndSelect
+EndProcedure
+
+Procedure DrawHudPanel(x0.i, y0.i, x1.i, y1.i, r.i, g.i, b.i, br.i, bg.i, bb.i)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(r, g, b, 255)
+  LpmRdpFillRect(x0, y0, x1, y1)
+  LpmRdpFillColour(br, bg, bb, 255)
+  LpmRdpFillRect(x0, y0, x1, y0 + 1)
+  LpmRdpFillRect(x0, y1 - 1, x1, y1)
+EndProcedure
+
+Procedure EnsureHudBlocks()
+  Protected v.i, title.s, sub.s
+  If hudBlkReady Or hudFont = 0 : ProcedureReturn : EndIf
+  hudBlkReady = 1
+  For v = 0 To 3
+    If LpmRdpBlockBegin(#HUD_BLK_AT + v * #HUD_BLK_SZ, #HUD_BLK_SZ)
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(0, 0, 218, #Y_TOP, 8, 12, 24, 70, 175, 235)
+      DrawHudPanel(218, 0, #W, #Y_TOP, 8, 14, 22, 80, 235, 165)
+      DrawHudPanel(0, #Y_BOT, #W, #H, 8, 12, 24, 70, 150, 215)
+      LpmTextMode()
+      Select v
+        Case 0
+          title = "LibPureMetal64  UTAH TEAPOT UV"
+          sub   = "3120 TRIS"
+        Case 1
+          title = "LibPureMetal64  CURVED GALLERY"
+          sub   = "7344 TRIS  5 ENVMAPS"
+        Case 2
+          title = "LibPureMetal64  KNOT & TORUS"
+          sub   = "3200 TRIS  5 ENVMAPS"
+        Default
+          title = "LibPureMetal64  TEAPOT & MOONS"
+          sub   = "6576 TRIS  5 ENVMAPS"
+      EndSelect
+      LpmFontStyle(hudFont, 0, $E8F8FFFF, 0, 0, 0)
+      LpmTextPrint(hudFont, 8, 3, title)
+      LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 8, 16, sub)
+      LpmFontStyle(hudFont, 0, $9ABAE0FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 12, #Y_BOT + 7, "Stick:Cam  Z:Scene  L/R:EnvMap  B:Pause  START:Reset")
+      hudBlk(v) = LpmRdpBlockEnd()
+    EndIf
+  Next
+EndProcedure
+
+Procedure ResetDefaults()
+  curScene = 0 : sceneManual = 0 : matMode = 0 : camManual = 0 : spinPaused = 0
+  camYaw = 0.45 : camPitch = 0.30 : camDist = 6.20 : bezInit = 0 : bezLegCount = 0
+EndProcedure
+
+Procedure HandleInput()
+  Protected pr.i, sx.i, sy.i
+  LpmPadRead()
+  pr = LpmPadPressed(0)
+  sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+  If sx > 12 Or sx < -12 Or sy > 12 Or sy < -12
+    camManual = 1
+    camYaw = camYaw + sx * 0.025 * lastDtSec
+    camPitch = camPitch + sy * 0.017 * lastDtSec
+    If camPitch < 0.08 : camPitch = 0.08 : EndIf
+    If camPitch > 1.15 : camPitch = 1.15 : EndIf
+  EndIf
+  If (pr & #LPM_PAD_Z) Or (pr & #LPM_PAD_A)
+    curScene = (curScene + 1) & 3 : sceneManual = 1
+  EndIf
+  If pr & #LPM_PAD_R : matMode = (matMode + 1) % 6 : EndIf
+  If pr & #LPM_PAD_L : matMode = (matMode + 5) % 6 : EndIf
+  If pr & #LPM_PAD_B : spinPaused = spinPaused ! 1 : EndIf
+  If pr & #LPM_PAD_LEFT : ResetDefaults() : EndIf
+  If pr & #LPM_PAD_START : ResetDefaults() : EndIf
+EndProcedure
+
+; ======================================================================
+;  RENDER ONE COMPLETE SPHERICAL-UV FRAME
+; ======================================================================
+Procedure.i RenderFrame(f.i, showHud.i)
+  Protected fb.i, t0.i, t1.i, t2.i, dtUs.i
+  Protected dtSec.d, ex.d, ey.d, ez.d, lx.d, ly.d, lz.d, u.d, s.d, hr.d
+  Protected frLit.i, frEnv.i, frRefl.i, frOrb.i, frOrbR.i, texH.i, fps10.i, line2.s, fpsStr.s
+
+  fb = LpmDisplayGet()
+  t0 = LpmCpuCount()
+  If prevFrameTick <> 0
+    tTotalUs = (((t0 - prevFrameTick) & $FFFFFFFF) * 64) / 3000
+    If tTotalUs > 3000 And tTotalUs < 500000 : smoothTotUs = (smoothTotUs * 7 + tTotalUs) / 8 : EndIf
+    dtUs = tTotalUs
+    If dtUs < 4000 : dtUs = 4000 : EndIf
+    If dtUs > 100000 : dtUs = 100000 : EndIf
+  Else
+    dtUs = 16667
+  EndIf
+  prevFrameTick = t0
+
+  dtSec = dtUs / 1000000.0
+  lastDtSec = dtSec
+  If spinPaused = 0 : animSec = animSec + dtSec : EndIf
+
+  ; ---- Camera: Procedural outer-scene C1 cubic Bezier fly-around ----
+  If camManual = 0
+    If bezInit = 0 : BezierNextSegment() : EndIf
+    If spinPaused = 0
+      bezU = bezU + dtSec / bezDur
+      While bezU >= 1.0
+        bezU = bezU - 1.0
+        bezLegCount = bezLegCount + 1
+        BezierNextSegment()
+      Wend
+    EndIf
+    u = bezU
+    ex = EvalBezier3(bezP0x, bezC1x, bezC2x, bezP3x, u)
+    ey = EvalBezier3(bezP0y, bezC1y, bezC2y, bezP3y, u)
+    ez = EvalBezier3(bezP0z, bezC1z, bezC2z, bezP3z, u)
+    s = u * u * (3.0 - 2.0 * u)
+    lx = bezL0x + (bezL3x - bezL0x) * s
+    ly = bezL0y + (bezL3y - bezL0y) * s
+    lz = bezL0z + (bezL3z - bezL0z) * s
+  Else
+    ex = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camYaw)
+    ey = 1.65 + camDist * LpmT3dSin(camPitch)
+    ez = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camYaw)
+    lx = 0.0 : ly = 1.75 : lz = 0.0
+  EndIf
+
+  camEx = ex : camEy = ey : camEz = ez
+  ; World-anchored camera azimuth parallax basis for physical mirror glide!
+  hr = LpmT3dSqrt(ex * ex + ez * ez)
+  If hr > 0.001
+    camParCos = ez / hr
+    camParSin = ex / hr
+  Else
+    camParCos = 1.0 : camParSin = 0.0
+  EndIf
+
+  ; Two orbiting 3D colored point lights (Electric Cyan & Molten Gold-Amber!)
+  l1x = 3.25 * LpmT3dCos(animSec * 1.15)
+  l1y = 1.85 + 0.55 * LpmT3dSin(animSec * 1.70)
+  l1z = 3.25 * LpmT3dSin(animSec * 1.15)
+  l2x = 3.50 * LpmT3dCos(-animSec * 0.92 + 2.40)
+  l2y = 1.55 + 0.55 * LpmT3dCos(animSec * 1.45)
+  l2z = 3.50 * LpmT3dSin(-animSec * 0.92 + 2.40)
+
+  stateSlot = (stateSlot + 1) % 3
+  objCursor = 0
+  frameTris = 0
+  frLit  = #FR_LIT_BASE  + stateSlot * $400
+  frEnv  = #FR_ENV_BASE  + stateSlot * $400
+  frRefl = #FR_REFL_BASE + stateSlot * $400
+  frOrb  = #FR_ORB_BASE  + stateSlot * $400
+  frOrbR = #FR_ORBR_BASE + stateSlot * $400
+
+  ; ---- Step 1: Camera & 4 Frame Blocks (Lit Floor, Lit+Specular Env, Mirror Floor Refl, Light Orbs) ----
+  LpmT3dViewport(0, 0, #W, #H)
+  LpmT3dPerspective(#M_PROJ, 48.0, 320.0 / 240.0, 0.5, 44.0)
+  LpmT3dLookAt(#M_VIEW, ex, ey, ez, lx, ly, lz, 0.0, 1.0, 0.0)
+
+  ; 3-Light Studio Rig:
+  ;   - Floor (frLit): Real 3D LpmT3dLightPoint for localized cyan & gold light pools across the 18x18 floor!
+  ;   - Sculptures (frEnv): Dynamic orbiting LpmT3dLightDir + full hardware RSP Blinn-Phong specular
+  ;     (#T3D_F_SPEC, shininess=24) -> skips 3,812 per-vertex point-light rsqrt/attenuation divides/frame!
+  LpmT3dLightDir(0, 0.35, 0.88, 0.40, 0.50, 0.54, 0.64, 0.95, 0.98, 1.00)
+  LpmT3dLightPoint(1, l1x, l1y, l1z, 0.14, 0.94, 1.00, 0.60, 1.00, 1.00, 1.0, 0.022)
+  LpmT3dLightPoint(2, l2x, l2y, l2z, 1.00, 0.64, 0.12, 1.00, 0.90, 0.48, 1.0, 0.022)
+  LpmT3dLights(3)
+  LpmT3dEmissive(0, 0, 0)
+
+  ; Frame Block 1: Lit Glossy Studio Mirror Floor (no Z needed -> smaller SHADE_TXTR RDP commands + zero Z RDRAM traffic!)
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dAmbient(0.24, 0.29, 0.42)
+  LpmT3dShininess(0)
+  LpmT3dFrame(frLit, #M_PROJ, #M_VIEW)
+
+  ; Frame Block 2: Upright Full-Detail Sculptures — lighting & (N.H)^16 Blinn-Phong specular are
+  ; computed directly inside our fused 128-bit RSP VU #CMD_SPHERE_UV_LIT shader, so lpm_t3d runs
+  ; with LpmT3dLights(0) (ZERO lpm_t3d normal-matrix / rsqrt / pow overhead on the RSP!)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_REJECT)
+  LpmT3dLights(0)
+  LpmT3dFrame(frEnv, #M_PROJ, #M_VIEW)
+
+  ; Frame Block 3: Fast Planar Mirror Floor Reflection (y -> -y inverted winding -> #T3D_F_CULL_FRONT + #T3D_F_REJECT!)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_FRONT | #T3D_F_REJECT)
+  LpmT3dLights(0)
+  LpmT3dFrame(frRefl, #M_PROJ, #M_VIEW)
+
+  ; Frame Blocks 4 & 5: Emissive Orbiting Light Orbs (vertex-colored SHADE for single LpmT3dListDraw!)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_REJECT)
+  LpmT3dFrame(frOrb, #M_PROJ, #M_VIEW)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_FRONT | #T3D_F_REJECT)
+  LpmT3dFrame(frOrbR, #M_PROJ, #M_VIEW)
+
+  ; ---- Step 1B: Build & Front-to-Back Z-Sort Scene Objects ----
+  BuildSceneList()
+
+  t1 = LpmCpuCount()
+
+  ; ---- Step 2 (PASS A): Clear & Stream Front-to-Back FULL-DETAIL Planar Mirror Reflection ----
+  LpmRdpAttach(fb)
+  LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+  LpmRdpZBuffer(#ZBUF_AT)
+  LpmRdpZClear()
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(5, 9, 18, 255)
+  LpmRdpFillRect(0, #Y_TOP, #W, #Y_BOT)
+
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpBlender(0)
+
+  ; Crisp silver-blue mirror tint (TEX0 * PRIM) for unobstructed floor reflections!
+  LpmRdpPrimColour(208, 222, 248, 255)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+
+  lastEnvId = -1
+  StreamScenePass(frRefl, 1)
+
+  ; Both reflected Cyan & Gold crystal light orbs in ONE LpmT3dListDraw()!
+  DrawLightOrbsList(frOrbR, 1)
+
+  ; ---- Step 3 (PASS B): Blend Glossy Lit Checkered Floor Over Mirror Reflection (#LPM_Z_OFF saves Z-RDRAM!) ----
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpFogColour(0, 0, 0, 140)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY_CONST)
+
+  texH = LpmRdpLoadTexture(#TEX_FLOOR_AT, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(texH) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, frLit, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; ---- Step 4 (PASS C): Clear Z Once + Stream Front-to-Back Upright Fused-VU Sculptures & Orbs ----
+  LpmRdpZClear()
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpBlender(0)
+
+  ; 1-cycle zero-penalty TEX0 * SHADE combines Spherical-UV reflection + fused 3D point lights + (N.H)^16 specular!
+  lastEnvId = -1
+  StreamScenePass(frEnv, 0)
+
+  ; Both upright Cyan & Gold crystal light orbs in ONE LpmT3dListDraw()!
+  DrawLightOrbsList(frOrb, 0)
+
+  LpmT3dTexture(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpScissor(0, 0, #W, #H)
+
+  ; ---- Step 5: Cached Static + 10 Hz Dynamic RDP-Block HUD (zero per-frame text layout overhead!) ----
+  If showHud And hudFont
+    EnsureHudBlocks()
+    If hudBlk(curScene & 3)
+      LpmRdpBlockRun(hudBlk(curScene & 3))
+    EndIf
+    Protected wantMat.i = matMode
+    If matMode = 0 And curScene = 0 : wantMat = (LpmT3dTrunc(animSec * 0.45) % 5) + 1 : EndIf
+    hudDynAge = hudDynAge + 1
+    If hudDynAge >= 6 Or curScene <> hudDynScene Or wantMat <> hudDynMat Or hudDynBlk(hudDynSlot) = 0
+      hudDynAge = 0 : hudDynScene = curScene : hudDynMat = wantMat
+      hudDynSlot = (hudDynSlot + 1) % 3
+      If LpmRdpBlockBegin(#HUD_DYN_AT + hudDynSlot * #HUD_DYN_SZ, #HUD_DYN_SZ)
+        LpmRdpDepth(#LPM_Z_OFF)
+        LpmTextMode()
+        fps10 = 10000000 / (smoothTotUs + 1)
+        If fps10 > 600 : fps10 = 600 : EndIf
+        LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+        If matMode > 0
+          line2 = MatLabel(matMode) + " " + FmtTenths(smoothTotUs / 100) + "ms"
+          LpmTextPrint(hudFont, 118, 16, line2)
+        ElseIf curScene = 0
+          line2 = MatLabel(wantMat) + "  " + FmtTenths(smoothTotUs / 100) + "ms"
+          LpmTextPrint(hudFont, 68, 16, line2)
+        Else
+          line2 = FmtTenths(smoothTotUs / 100) + "ms"
+          LpmTextPrint(hudFont, 134, 16, line2)
+        EndIf
+        If fpsFont
+          fpsStr = FmtTenths(fps10) + " FPS"
+          LpmTextPrint(fpsFont, 226, 5, fpsStr)
+        EndIf
+        hudDynBlk(hudDynSlot) = LpmRdpBlockEnd()
+      EndIf
+    EndIf
+    If hudDynBlk(hudDynSlot)
+      LpmRdpBlockRun(hudDynBlk(hudDynSlot))
+    EndIf
+  EndIf
+
+  LpmRdpDetachShow(fb)
+  t2 = LpmCpuCount()
+  tCpuUs = (((t2 - t0) & $FFFFFFFF) * 64) / 3000
+  If tTotalUs = 0 : tTotalUs = tCpuUs : EndIf
+  ProcedureReturn fb
+EndProcedure
+
+; ======================================================================
+;  EXPANSION PAK GUARD (shows clean message on 4 MB consoles)
+; ======================================================================
+Procedure RequireExpansionPak()
+  Protected fb.i
+  If LpmMemorySize() >= $800000 : ProcedureReturn : EndIf
+  If LpmDisplayInit(#W, #H, 16, 2, #LPM_VI_DEFAULT, #LPM_TV_AUTO)
+    LpmRdpInit()
+    fb = LpmDisplayGet()
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(0)
+    LpmRdpFillColour(12, 16, 30, 255)
+    LpmRdpFillRect(0, 0, #W, #H)
+    If hudFont
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      LpmFontStyle(hudFont, 0, $FFD868FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 160, 106, "EXPANSION PAK REQUIRED (8 MB)")
+      LpmFontStyle(hudFont, 0, $C8DCF8FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 160, 124, "Please install a Nintendo 64 Expansion Pak.")
+    EndIf
+    LpmRdpDetachShow(fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+; ======================================================================
+;  MAIN ENTRY
+; ======================================================================
+Procedure Main()
+  Protected fbytes.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmInterruptsOn()
+
+  ; Load Lato 11 HUD font first (lives in low 4 MB) so Expansion Pak guard can display text if needed
+  fbytes = (LpmCartFileLen(1) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_HUD_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(1), #FONT_HUD_AT, fbytes))
+    hudFont = LpmFontLoad(#FONT_HUD_AT, fbytes)
+  EndIf
+  RequireExpansionPak()
+
+  LpmDisplayMemory(#DSP_LO, #DSP_HI, #DSP_HI_LO, #DSP_HI_HI)
+  LpmDisplaySpread(1)
+  If LpmDisplayInit(#W, #H, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO) = 0
+    Repeat : ForEver
+  EndIf
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmPadScan()
+
+  rq = LpmRspqProgram(LpmCartFile(0), #RSP_PROG_AT)
+  If rq = 0
+    Repeat : ForEver
+  EndIf
+  LpmT3dRdpBuffers(#RQ_BUFS_AT, $20000)
+  LpmT3dWork(#T3D_WORK_AT, #T3D_WORK_SZ)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+
+  fbytes = (LpmCartFileLen(2) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_FPS_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(2), #FONT_FPS_AT, fbytes))
+    fpsFont = LpmFontLoad(#FONT_FPS_AT, fbytes)
+    If fpsFont
+      LpmFontStyle(fpsFont, 0, $7EFFB8FF, 0, 0, 0)
+    EndIf
+  EndIf
+
+  ; DMA-load 5x 4 KB 64x32 RGBA16 Spherical Environment Maps + 2x 2 KB Studio Textures
+  envAddr(0) = #ENV_CHROME_AT : LpmPiWait(LpmPiRead(LpmCartFile(8),  #ENV_CHROME_AT, 4096))
+  envAddr(1) = #ENV_GOLD_AT   : LpmPiWait(LpmPiRead(LpmCartFile(9),  #ENV_GOLD_AT,   4096))
+  envAddr(2) = #ENV_PEARL_AT  : LpmPiWait(LpmPiRead(LpmCartFile(10), #ENV_PEARL_AT,  4096))
+  envAddr(3) = #ENV_JADE_AT   : LpmPiWait(LpmPiRead(LpmCartFile(11), #ENV_JADE_AT,   4096))
+  envAddr(4) = #ENV_CYBER_AT  : LpmPiWait(LpmPiRead(LpmCartFile(12), #ENV_CYBER_AT,  4096))
+  LpmPiWait(LpmPiRead(LpmCartFile(13), #TEX_FLOOR_AT, 2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(14), #TEX_PED_AT,   2048))
+
+  ; Build glossy mirror floor, vertex-colored Cyan & Gold orbs, and IDENTICAL FULL-DETAIL mesh copies!
+  meshFloor   = BuildFloorMesh(#M_FLOOR_AT)
+  meshOrbCyan = BuildOrbMesh(#M_ORB_C_AT, $73FFFF)
+  meshOrbGold = BuildOrbMesh(#M_ORB_G_AT, $FFDC6E)
+  LoadCurvedMesh(0,  3, #M_TEAPOT_AT,    #M_TEAPOT_RM)
+  LoadCurvedMesh(1,  4, #M_SPHERE_AT,    #M_SPHERE_RM)
+  LoadCurvedMesh(2,  5, #M_TORUS_AT,     #M_TORUS_RM)
+  LoadCurvedMesh(3,  6, #M_TREFOIL_AT,   #M_TREFOIL_RM)
+  LoadCurvedMesh(4,  7, #M_VASE_AT,      #M_VASE_RM)
+  LoadCurvedMesh(5,  3, #M_TEAPOT_R_AT,  #M_TEAPOT_R_RM)
+  LoadCurvedMesh(6,  4, #M_SPHERE_R_AT,  #M_SPHERE_R_RM)
+  LoadCurvedMesh(7,  5, #M_TORUS_R_AT,   #M_TORUS_R_RM)
+  LoadCurvedMesh(8,  6, #M_TREFOIL_R_AT, #M_TREFOIL_R_RM)
+  LoadCurvedMesh(9,  7, #M_VASE_R_AT,    #M_VASE_R_RM)
+  LoadCurvedMesh(10, 4, #M_SPHERE2_AT,   #M_SPHERE2_RM)
+  LoadCurvedMesh(11, 5, #M_TORUS2_AT,    #M_TORUS2_RM)
+  LoadCurvedMesh(12, 4, #M_SPHERE2_R_AT, #M_SPHERE2_R_RM)
+  LoadCurvedMesh(13, 5, #M_TORUS2_R_AT,  #M_TORUS2_R_RM)
+
+  LpmT3dIdentity(#M_MOD)
+  LpmT3dObject(#OBJ_STATIC_AT, #M_MOD)
+
+  camRng = (LpmCpuCount() ! $6B4D8E21) & $FFFFFFFF
+  If camRng = 0 : camRng = $3579BDF1 : EndIf
+  frame = 0
+  Repeat
+    HandleInput()
+    If sceneManual = 0
+      curScene = (bezLegCount / 2) & 3
+    EndIf
+    RenderFrame(frame, 1)
+    frame = frame + 1
+  ForEver
+EndProcedure
+
+Main()

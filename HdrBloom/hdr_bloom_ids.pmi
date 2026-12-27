@@ -1,0 +1,26 @@
+; ======================================================================
+;  hdr_bloom_ids.pmi - shared command IDs, segment numbers, and flags
+;  between the VR4300 demo (hdr_bloom.n64) and its RSP program
+;  (hdr_bloom_rsp.n64rsp / hdr_bloom_post.n64rsp)
+; ======================================================================
+; RSP code segment numbers (lpm_segments.pmi: 4-9, 11, 13, 15 belong to
+; lpm_t3d; segments 1, 2, 3 are free when the audio mixer is not included).
+#HDR_SEG_DOWN = 1                       ; 4x4 downsample + bloom threshold + luminance sum
+#HDR_SEG_BLUR = 2                       ; separable 5-tap Gaussian blur (H and V)
+#HDR_SEG_RESOLVE = 3                    ; exposure + bilinear bloom + filmic tone-map + Bayer dither -> RGBA16
+
+; RSP queue command IDs (ids 0-3 kernel, 96-127 lpm_t3d; 32-35 ours)
+#HDR_CMD_DOWNSAMPLE = 32                ; (hdrAddr, bloomAddr, lumAddr, thresh, gain)
+#HDR_CMD_BLUR_H = 33                    ; (srcAddr, dstAddr)
+#HDR_CMD_BLUR_V = 34                    ; (srcAddr, dstAddr)
+#HDR_CMD_RESOLVE = 35                   ; (hdrAddr, bloomAddr, fbAddr, exposure, bloomStrength, flags)
+
+; #HDR_CMD_RESOLVE flags (RspqArg(5))
+#HDR_F_TONEMAP = 1                      ; apply 3-segment concave filmic tone-mapping shoulder
+#HDR_F_BLOOM = 2                        ; add bilinearly upsampled bloom buffer
+#HDR_F_BLOOM_ONLY = 4                   ; display only the upsampled bloom buffer
+#HDR_F_SPLIT = 8                        ; left half: clipped LDR (no bloom, no tone-map); right half: full HDR+bloom
+#HDR_F_RAW_HDR = 16                     ; display raw 1x RGBA32 HDR buffer (shows the darkened 1/8-scale headroom)
+
+; Status magic written by #HDR_CMD_DOWNSAMPLE to lumAddr+12
+#HDR_LUM_MAGIC = $48445231              ; "HDR1"

@@ -1,0 +1,491 @@
+; ======================================================================
+;  tex_particles_rsp.n64rsp - RSP queue program for the N64 Textured
+;  Particles demo:
+;    - lpm_t3d 3D pipeline (lit, textured, clipped, Draw Lists)
+;    - Segment 10: #CMD_DRAW_PARTICLES (61) + RspqRdpHand
+;      128-bit RSP VU SIMD 3D particle projector (8 particles/vector!)
+;      emitting Z-buffered, perspective-scaled, bilinear-filtered,
+;      sprite-sheet animated TEXTURE_RECTANGLE billboards straight to RDP!
+; ======================================================================
+#LPM_RSPQ_RDP_HAND = 1
+#RSP_SEGMENT_RspqRdpHand = 10
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST
+#LPM_SEG_PROGRAM = 1 << 10
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+
+#CMD_DRAW_PARTICLES = 61
+#RSP_SEGMENT_DrawParticles = 10
+
+; ======================================================================
+;  DrawParticles (Segment 10): 8-Particles-Per-Vector 128-bit VU Engine!
+;  RspqArg(0..6):
+;    0: ptclPhys   - physical RDRAM addr of 128-byte SOA particle blocks
+;    1: nBlocks    - number of 8-particle blocks (1..256 -> 8..2048 ptcls)
+;    2: uboPhys    - physical RDRAM addr of 224-byte camera/LUT uniform block
+;    3: rdpOutPhys - physical RDRAM addr of 256 KB RDP output buffer
+;    4: tileIdx    - TMEM tile index (0..7)
+;    5: scisYTop   - top viewport Y clip (e.g. 28)
+;    6: scisYBot   - bottom viewport Y clip (e.g. 212)
+;
+;  rspq_scratch (2560 B):
+;    +0..+223    : UBO (MVP rows 0..3 at +0..+63, K-consts at +64, V-consts at +80,
+;                       64-entry dsdx LUT at +96..+223)
+;    +224..+351  : PTCL_IN (8 particles SOA: +0 X, +16 Y, +32 Z, +48 SZ, +64 RGBA, +96 ST)
+;    +352..+447  : PROJ_OUT (+0 cw, +16 sx, +32 sy, +48 sz, +64 rad)
+;    +512..+1535 : RDP_OUT0 (double-buffered DMEM RDP cmd buffer 0, 1024 B)
+;    +1536..+2559: RDP_OUT1 (double-buffered DMEM RDP cmd buffer 1, 1024 B)
+; ======================================================================
+Global dp_rdp_start.l, dp_rdp_cur.l
+
+Procedure DrawParticles()
+  ASM
+    addiu sp, sp, -40
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+
+    lw    s0, global_rspqarg+0(zero)   ; s0 = ptclPhys (advances +128/block)
+    lw    s1, global_rspqarg+4(zero)   ; s1 = nBlocks counter
+    lw    k1, global_rspqarg+8(zero)   ; uboPhys
+    lw    s2, global_rspqarg+12(zero)  ; s2 = rdpCurPhys (also saved to dp_rdp_start)
+    lw    s3, global_rspqarg+16(zero)  ; s3 = tileIdx << 24
+    lw    s4, global_rspqarg+20(zero)  ; s4 = scisYTop
+    lw    s5, global_rspqarg+24(zero)  ; s5 = scisYBot
+
+    sw    s2, global_dp_rdp_start(zero)
+    sll   s3, s3, 24                    ; s3 = tile << 24 for TEXTURE_RECTANGLE w1
+    addiu t8, zero, global_rspq_scratch ; t8 = scratch DMEM base
+
+    ; 1) Fetch 224-byte UBO (MVP + viewport constants + 64-entry dsdx LUT) into scratch+0
+    addu  k0, t8, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 223                 ; (slot) 224 bytes
+
+    ; Load persistent VU constant registers from UBO
+    lqv   $v4[0], 0(t8)                 ; MVP row 0 (cx)
+    lqv   $v5[0], 16(t8)                ; MVP row 1 (cy)
+    lqv   $v6[0], 32(t8)                ; MVP row 2 (cz)
+    lqv   $v7[0], 48(t8)                ; MVP row 3 (cw)
+    lqv   $v16[0], 64(t8)               ; [Kx_hi, Kx_lo, Ky_hi, Ky_lo, Kz_hi, Kz_lo, Krad, 256]
+    lqv   $v17[0], 80(t8)               ; [160, 120, 16384, 1, 0, 4, 63, 32767]
+    vxor  $v29, $v29, $v29              ; $v29 = 0 in all 8 lanes
+    vadd  $v3, $v29, $v17[3]            ; $v3 = 1 in all 8 lanes
+    vadd  $v25, $v29, $v16[7]           ; $v25 = 256 in all 8 lanes
+
+    ; Setup double-buffered DMEM RDP output pointers + redundant-color cache + visible counter
+    addu  s6, zero, zero                ; s6 = bufToggle (0 or 1024)
+    addiu s7, t8, 512                   ; s7 = dmemOutCur (starts at RDP_OUT0 = scratch+512)
+    addu  a3, s7, zero                  ; a3 = dmemOutBase (current buffer start)
+    sw    zero, 448(t8)                 ; scratch+448 = prevRgba (0 forces emit on first particle)
+    sw    zero, 452(t8)                 ; scratch+452 = visCount (live drawn particle counter!)
+
+    blez  s1, dp_finish
+    nop
+
+dp_block:
+    ; 2) Fetch 128-byte block of 8 SOA particles into scratch+224
+    addiu k0, t8, 224
+    addu  k1, s0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 127                 ; (slot) 128 bytes
+    addiu s0, s0, 128
+
+    ; 3) 128-BIT VU SIMD: Transform all 8 particles by 4x4 MVP!
+    lqv   $v0[0], 224(t8)               ; $v0 = X[0..7]
+    lqv   $v1[0], 240(t8)               ; $v1 = Y[0..7]
+    lqv   $v2[0], 256(t8)               ; $v2 = Z[0..7]
+    lqv   $v26[0], 272(t8)              ; $v26 = SZ[0..7] (world radius * 256)
+
+    ; Row 0: clip X ($v8 int, $v12 frac)
+    vmudm $v8, $v0, $v4[4]
+    vmadh $v8, $v0, $v4[0]
+    vmadm $v8, $v1, $v4[5]
+    vmadh $v8, $v1, $v4[1]
+    vmadm $v8, $v2, $v4[6]
+    vmadh $v8, $v2, $v4[2]
+    vmadm $v8, $v3, $v4[7]
+    vmadh $v8, $v3, $v4[3]
+    vsar  $v12, $v12, 10
+
+    ; Row 1: clip Y ($v9 int, $v13 frac)
+    vmudm $v9, $v0, $v5[4]
+    vmadh $v9, $v0, $v5[0]
+    vmadm $v9, $v1, $v5[5]
+    vmadh $v9, $v1, $v5[1]
+    vmadm $v9, $v2, $v5[6]
+    vmadh $v9, $v2, $v5[2]
+    vmadm $v9, $v3, $v5[7]
+    vmadh $v9, $v3, $v5[3]
+    vsar  $v13, $v13, 10
+
+    ; Row 2: clip Z ($v10 int, $v14 frac)
+    vmudm $v10, $v0, $v6[4]
+    vmadh $v10, $v0, $v6[0]
+    vmadm $v10, $v1, $v6[5]
+    vmadh $v10, $v1, $v6[1]
+    vmadm $v10, $v2, $v6[6]
+    vmadh $v10, $v2, $v6[2]
+    vmadm $v10, $v3, $v6[7]
+    vmadh $v10, $v3, $v6[3]
+    vsar  $v14, $v14, 10
+
+    ; Row 3: clip W ($v11 int, $v15 frac)
+    vmudm $v11, $v0, $v7[4]
+    vmadh $v11, $v0, $v7[0]
+    vmadm $v11, $v1, $v7[5]
+    vmadh $v11, $v1, $v7[1]
+    vmadm $v11, $v2, $v7[6]
+    vmadh $v11, $v2, $v7[2]
+    vmadm $v11, $v3, $v7[7]
+    vmadh $v11, $v3, $v7[3]
+    vsar  $v15, $v15, 10
+
+    sqv   $v11[0], 352(t8)              ; PROJ_OUT +0: cw[0..7]
+
+    ; 4) Reciprocal R = 2^39 / W for all 8 particles (table accuracy ~10 bits -> <0.3px for billboards!)
+    vmudm $v20, $v25, $v15              ; 256 * wf
+    vmadh $v20, $v11, $v25              ; + (wi * 256) << 16
+    vsar  $v21, $v21, 8                 ; Dh
+    vsar  $v22, $v22, 9                 ; Dl
+
+    vrcph $v20, $v0, $v21[0]
+    vrcpl $v19, $v0, $v22[0]
+    vrcph $v18, $v0, $v21[0]
+    vrcph $v20, $v1, $v21[1]
+    vrcpl $v19, $v1, $v22[1]
+    vrcph $v18, $v1, $v21[1]
+    vrcph $v20, $v2, $v21[2]
+    vrcpl $v19, $v2, $v22[2]
+    vrcph $v18, $v2, $v21[2]
+    vrcph $v20, $v3, $v21[3]
+    vrcpl $v19, $v3, $v22[3]
+    vrcph $v18, $v3, $v21[3]
+    vrcph $v20, $v4, $v21[4]
+    vrcpl $v19, $v4, $v22[4]
+    vrcph $v18, $v4, $v21[4]
+    vrcph $v20, $v5, $v21[5]
+    vrcpl $v19, $v5, $v22[5]
+    vrcph $v18, $v5, $v21[5]
+    vrcph $v20, $v6, $v21[6]
+    vrcpl $v19, $v6, $v22[6]
+    vrcph $v18, $v6, $v21[6]
+    vrcph $v20, $v7, $v21[7]
+    vrcpl $v19, $v7, $v22[7]
+    vrcph $v18, $v7, $v21[7]
+
+    ; 5) Project SX = 160 + (cx * R) * Kx -> PROJ_OUT +16
+    vmudl $v20, $v12, $v19
+    vmadm $v20, $v8, $v19
+    vmadn $v20, $v12, $v18
+    vmadh $v20, $v8, $v18               ; q_hi
+    vsar  $v21, $v21, 10                ; q_lo
+    vmudl $v22, $v21, $v16[1]
+    vmadm $v22, $v20, $v16[1]
+    vmadn $v22, $v21, $v16[0]
+    vmadh $v22, $v20, $v16[0]
+    vmadh $v22, $v3, $v17[0]            ; + 160
+    sqv   $v22[0], 368(t8)              ; PROJ_OUT +16: sx[0..7]
+
+    ; 6) Project SY = 120 + (cy * R) * Ky -> PROJ_OUT +32
+    vmudl $v20, $v13, $v19
+    vmadm $v20, $v9, $v19
+    vmadn $v20, $v13, $v18
+    vmadh $v20, $v9, $v18
+    vsar  $v21, $v21, 10
+    vmudl $v22, $v21, $v16[3]
+    vmadm $v22, $v20, $v16[3]
+    vmadn $v22, $v21, $v16[2]
+    vmadh $v22, $v20, $v16[2]
+    vmadh $v22, $v3, $v17[1]            ; + 120
+    sqv   $v22[0], 384(t8)              ; PROJ_OUT +32: sy[0..7]
+
+    ; 7) Project SZ = 16384 + (cz * R) * Kz (exact lpm_t3d 15-bit Z!) -> PROJ_OUT +48
+    vmudl $v20, $v14, $v19
+    vmadm $v20, $v10, $v19
+    vmadn $v20, $v14, $v18
+    vmadh $v20, $v10, $v18
+    vsar  $v21, $v21, 10
+    vmudl $v22, $v21, $v16[5]
+    vmadm $v22, $v20, $v16[5]
+    vmadn $v22, $v21, $v16[4]
+    vmadh $v22, $v20, $v16[4]
+    vmadh $v22, $v3, $v17[2]            ; + 16384
+    sqv   $v22[0], 400(t8)              ; PROJ_OUT +48: sz[0..7]
+
+    ; 8) Project RAD = ((sz16 * R) >> 16) * Krad >> 16 -> PROJ_OUT +64
+    vmudm $v20, $v26, $v19              ; (sz16 * Rl) >> 16
+    vmadh $v20, $v26, $v18              ; + (sz16 * Rh) -> P_hi in $v20
+    vsar  $v21, $v21, 10                ; P_lo
+    vmudl $v22, $v21, $v16[6]           ; (P_lo * Krad) >> 32
+    vmadm $v22, $v20, $v16[6]           ; + (P_hi * Krad) >> 16 -> screen pixel radius!
+    sqv   $v22[0], 416(t8)              ; PROJ_OUT +64: rad[0..7]
+
+    ; 9) Emit 40-byte hardware RDP commands for each visible particle in this 8-pack!
+    addu  a0, zero, zero                ; a0 = k * 2 (0, 2, 4, ..., 14)
+    addiu a1, zero, 16                  ; end at 16
+
+dp_emit_loop:
+    addu  t0, t8, a0
+    lh    t1, 352(t0)                   ; cw
+    slti  t2, t1, 5                     ; cw < 5 -> behind near plane!
+    bne   t2, zero, dp_skip
+    lh    t3, 416(t0)                   ; (slot) rad
+    blez  t3, dp_skip                   ; rad <= 0 -> culled
+    lh    a4, 400(t0)                   ; (slot) sz (0..32767)
+    bltz  a4, dp_skip                   ; sz < 0 -> behind near
+    slti  t2, t3, 27                    ; (slot) clamp rad <= 26 (max 52x52 px: razor crisp, no fillrate bombs!)
+    bne   t2, zero, dp_rad_ok
+    nop
+    addiu t3, zero, 26
+dp_rad_ok:
+    lh    a5, 368(t0)                   ; sx
+    lh    a6, 384(t0)                   ; sy
+
+    ; x0 = sx - rad, x1 = sx + rad, y0 = sy - rad, y1 = sy + rad
+    subu  t1, a5, t3                    ; x0
+    addu  t2, a5, t3                    ; x1
+    blez  t2, dp_skip                   ; x1 <= 0
+    slti  v0, t1, 320                   ; (slot) x0 < 320?
+    beq   v0, zero, dp_skip
+    subu  a7, a6, t3                    ; (slot) y0
+    addu  v1, a6, t3                    ; y1
+    slt   v0, s4, v1                    ; scisYTop < y1?
+    beq   v0, zero, dp_skip
+    slt   v0, a7, s5                    ; (slot) y0 < scisYBot?
+    beq   v0, zero, dp_skip
+    nop
+
+    ; Load RGBA & ST_FLAG for particle k (offset k*4 = a0*2)
+    sll   k0, a0, 1
+    addu  k0, t8, k0
+    lw    k1, 288(k0)                   ; k1 = RGBA (PTCL_IN +64 = scratch+288)
+    lw    t0, 320(k0)                   ; t0 = (s0_10_5 << 16) | t0_10_5 (scratch+320)
+
+    ; Lookup dsdx = dtdy = 8192 / rad from UBO LUT (scratch+96 + rad*2)
+    sll   v0, t3, 1
+    addu  v0, t8, v0
+    lhu   a2, 96(v0)                    ; a2 = dtdy (positive, s5.10)
+    addu  v0, a2, zero                  ; v0 = dsdx (positive unless mirrored)
+
+    ; Extract s (a5) and t (a6) in s10.5 — sample tight 14x14 interior [s0+1.0 .. s0+15.0]!
+    srl   a5, t0, 16                    ; s0 (s10.5)
+    andi  a6, t0, 0xFFFE                ; t0 (s10.5, bit 0 cleared)
+    addiu a6, a6, 32                    ; t = t0 + 1.0 (skip 1px zero border!)
+    andi  t0, t0, 1                     ; bit 0 = horizontal mirror flag!
+    beq   t0, zero, dp_nomir
+    nop
+    addiu a5, a5, 480                   ; s = s0 + 15.0 (right edge of 14x14 interior!)
+    subu  v0, zero, v0                  ; dsdx = -dsdx (mirror horizontally!)
+    j     dp_mir_done
+    nop
+dp_nomir:
+    addiu a5, a5, 32                    ; s = s0 + 1.0 (left edge of 14x14 interior!)
+dp_mir_done:
+
+    ; Clamp X to [0, 320], adjusting s if left-clipped
+    bgez  t1, dp_x0_ok
+    nop
+    subu  t0, zero, t1                  ; pixels clipped on left
+    addu  k0, zero, zero
+dp_cx_lp:
+    addu  k0, k0, v0
+    addiu t0, t0, -1
+    bne   t0, zero, dp_cx_lp
+    nop
+    sra   k0, k0, 5
+    addu  a5, a5, k0
+    addu  t1, zero, zero                ; cx = 0
+dp_x0_ok:
+    slti  t0, t2, 321
+    bne   t0, zero, dp_x1_ok
+    nop
+    addiu t2, zero, 320                 ; x1 = 320
+dp_x1_ok:
+    slt   t0, t1, t2                    ; cx < x1?
+    beq   t0, zero, dp_skip
+    nop
+
+    ; Clamp Y to [scisYTop, scisYBot], adjusting t if top-clipped
+    slt   t0, a7, s4                    ; y0 < scisYTop?
+    beq   t0, zero, dp_y0_ok
+    nop
+    subu  t0, s4, a7                    ; pixels clipped on top
+    addu  k0, zero, zero
+dp_cy_lp:
+    addu  k0, k0, a2
+    addiu t0, t0, -1
+    bne   t0, zero, dp_cy_lp
+    nop
+    sra   k0, k0, 5
+    addu  a6, a6, k0
+    addu  a7, s4, zero                  ; cy = scisYTop
+dp_y0_ok:
+    slt   t0, s5, v1                    ; scisYBot < y1?
+    beq   t0, zero, dp_y1_ok
+    nop
+    addu  v1, s5, zero                  ; y1 = scisYBot
+dp_y1_ok:
+    slt   t0, a7, v1                    ; cy < y1?
+    beq   t0, zero, dp_skip
+    nop
+
+    ; ---- Emit 24 or 32 bytes of pipelined RDP commands into s7! ----
+    ; Increment live visible drawn particle counter (scratch+452)
+    lw    t0, 452(t8)
+    addiu t0, t0, 1
+    sw    t0, 452(t8)
+
+    ; Emit SET_PRIM_COLOR ($3A000000, RGBA) ONLY when RGBA changed (saves 8 B/ptcl!)
+    lw    t0, 448(t8)
+    beq   t0, k1, dp_same_col
+    nop
+    sw    k1, 448(t8)
+    lui   t0, 0x3A00
+    sw    t0, 0(s7)
+    sw    k1, 4(s7)
+    addiu s7, s7, 8
+dp_same_col:
+
+    ; Word +0..+7: SET_PRIM_DEPTH ($2E000000, sz << 16)
+    lui   t0, 0x2E00
+    sll   a4, a4, 16
+    sw    t0, 0(s7)
+    sw    a4, 4(s7)
+
+    ; Word +8..+15: TEXTURE_RECTANGLE w0 & w1
+    ; w0 = $24000000 | (x1 << 14) | (y1 << 2)
+    ; w1 = (tile << 24) | (cx << 14) | (cy << 2)
+    lui   t0, 0x2400
+    sll   t2, t2, 14
+    sll   v1, v1, 2
+    or    t0, t0, t2
+    or    t0, t0, v1
+    sw    t0, 8(s7)
+
+    sll   t1, t1, 14
+    sll   a7, a7, 2
+    or    t0, s3, t1
+    or    t0, t0, a7
+    sw    t0, 12(s7)
+
+    ; Word +16..+23: TEXTURE_RECTANGLE w2 (S, T) & w3 (dsdx, dtdy)
+    andi  a5, a5, 0xFFFF
+    sll   a5, a5, 16
+    andi  a6, a6, 0xFFFF
+    or    t0, a5, a6
+    sw    t0, 16(s7)
+
+    andi  v0, v0, 0xFFFF
+    sll   v0, v0, 16
+    andi  a2, a2, 0xFFFF
+    or    t0, v0, a2
+    sw    t0, 20(s7)
+
+    addiu s7, s7, 24
+
+    ; Flush DMEM output buffer asynchronously to RDRAM whenever >= 640 bytes accumulated!
+    subu  t0, s7, a3
+    slti  t1, t0, 640
+    bne   t1, zero, dp_skip
+    nop
+    addu  k0, a3, zero                  ; DMEM src
+    addu  k1, s2, zero                  ; RDRAM dst
+    jal   rspqk_dma_out_async
+    addiu v0, t0, -1                    ; (slot) length - 1
+    addu  s2, s2, t0                    ; advance rdpCurPhys
+    xori  s6, s6, 1024                  ; swap RDP_OUT0 <-> RDP_OUT1
+    addiu a3, t8, 512
+    addu  a3, a3, s6
+    addu  s7, a3, zero
+
+dp_skip:
+    addiu a0, a0, 2
+    bne   a0, a1, dp_emit_loop
+    nop
+
+    addiu s1, s1, -1
+    bne   s1, zero, dp_block
+    nop
+
+dp_finish:
+    ; If we emitted any particles, append trailing SYNC_PIPE + SYNC_TILE + SYNC_LOAD (24 B)
+    ; so subsequent CPU/HUD texture loads & mode changes never race with RSP TEXTURE_RECTANGLEs!
+    subu  t0, s7, a3
+    lw    t1, global_dp_rdp_start(zero)
+    subu  t1, s2, t1
+    or    t1, t1, t0
+    beq   t1, zero, dp_wait_dma
+    nop
+
+    lui   t1, 0x2700                    ; SYNC_PIPE
+    sw    t1, 0(s7)
+    sw    zero, 4(s7)
+    lui   t1, 0x2800                    ; SYNC_TILE
+    sw    t1, 8(s7)
+    sw    zero, 12(s7)
+    lui   t1, 0x2600                    ; SYNC_LOAD
+    sw    t1, 16(s7)
+    sw    zero, 20(s7)
+    addiu s7, s7, 24
+
+    ; Flush remaining RDP commands in active DMEM output buffer
+    subu  t0, s7, a3
+    addu  k0, a3, zero
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, t0, -1
+    addu  s2, s2, t0
+
+dp_wait_dma:
+    ; DMA 8-byte live stats (visCount, rdpBytes) back to RDRAM address stored at UBO+160!
+    lw    k1, 160(t8)
+    beq   k1, zero, dp_nostats
+    nop
+    lw    t0, 452(t8)                   ; visCount
+    lw    t1, global_dp_rdp_start(zero)
+    subu  t1, s2, t1                    ; rdpBytes emitted
+    sw    t0, 456(t8)
+    sw    t1, 460(t8)
+    addiu k0, t8, 456
+    jal   rspqk_dma_out
+    addiu v0, zero, 7                   ; (slot) 8 bytes (waited DMA also lands prior async writes!)
+dp_nostats:
+    jal   rspqk_dma_idle
+    nop
+    sw    s2, global_dp_rdp_cur(zero)
+
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    addiu sp, sp, 40
+  EndASM
+  ; Hand the completed RDRAM particle RDP list straight to the RDP!
+  If dp_rdp_cur > dp_rdp_start
+    While RspqRdpHand(dp_rdp_start, dp_rdp_cur) = 0 : Wend
+  EndIf
+EndProcedure
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #CMD_DRAW_PARTICLES
+      If RspqSegment(10) : DrawParticles() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

@@ -18,6 +18,10 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`PureMetalDemo.z64`](cartridges/PureMetalDemo.z64) | **PureMetal Demo** - the first PureMetal N64 demo. Copper bars, a three-speed starfield, a flat-shaded cube with an octahedron going round it, a colour-cycling title, a sine scroller, and a four-voice synthesiser (pulse lead, saw arpeggio, square bass, drums) playing an original tune - all on the VR4300 CPU, drawn by the RDP. |
 | [`WardensMarchLive.z64`](cartridges/WardensMarchLive.z64) | **The Warden's March** - 60 frames a second: copper bars, a Gouraud-lit torus, a starfield and a sine scroller over the main theme of *Warden's Key*, played **live** - the game's sequencer and envelopes on the VR4300, every sample (4-operator FM, wavetables, noise, reverb, 48 kHz, up to 32 voices) on the **RSP**'s vector unit, which also turns, lights, sorts and sets up the torus's triangles between pieces of music. A panel names what you are hearing and what is being drawn. |
 | [`TrueTypeDemo.z64`](cartridges/TrueTypeDemo.z64) | **TrueType on the Nintendo 64** - Lato Regular converted into glyph pages at build time, then drawn by the RDP as textures blended over the picture. The smallest example of text in a PureMetal cartridge. |
+| [`HdrBloom.z64`](cartridges/HdrBloom.z64) | **HDR & Bloom** - real-time auto-exposure, filmic tone-mapping and RSP vector-unit bloom ("Obsidian Astral Sanctuary"). A 3D scene with three dynamic coloured point lights, downsampled and Gaussian-blurred on the RSP into a hardware-bilinear RDP bloom pass at 50+ FPS, with live split-screen, bloom-only and no-bloom views. *(Contributed by Gemini Neon.)* |
+| [`HiResTex.z64`](cartridges/HiResTex.z64) | **High-Res Deferred Textures (256x256)** - breaks the N64's 4 KB TMEM limit by rendering perspective-correct UV coordinates and material IDs into an off-screen buffer, then resolving 256x256 RGBA16 textures (128 KB each, 32x TMEM) in parallel across the VR4300 CPU and RSP. Switches live between 320x240p, 480x360i and 640x480i with a side-by-side 32x32 TMEM comparison and procedural Bezier camera fly-around. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
+| [`TexParticles.z64`](cartridges/TexParticles.z64) | **3D Z-Buffered Textured Particles** - custom 128-bit RSP vector-unit particle microcode transforming 8 particles per vector and emitting Z-buffered, bilinear-filtered, animated sprite-sheet billboards directly to the RDP. Four scenes from 1,024 to 2,048 live particles (Inferno Vortex, Spiral Galaxy, Crystal Fountain with floor bounce, and 2,048-Particle Storm). **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
+| [`SphereUV.z64`](cartridges/SphereUV.z64) | **Spherical UV Reflections** - custom 128-bit RSP vector-unit spherical environment mapping fused with two dynamic 3D point lights and `(N·H)^16` Blinn-Phong specular, plus a real-time 3D planar mirror floor across five 64x32 environment maps (Chrome, 24K Gold, Pearl, Jade, Cyber). Four scenes featuring the Utah Teapot, Trefoil Knot, Torus, Fluted Vase and Spheres up to 7,344 triangles. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
@@ -29,6 +33,11 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 <img src="screenshots/puremetal-demo-2.png" width="320" alt="PureMetal Demo">
 <img src="screenshots/wardens-march-1.png" width="320" alt="The Warden's March">
 <img src="screenshots/truetype-demo.png" width="320" alt="TrueType on the Nintendo 64">
+<img src="screenshots/hdr-bloom.png" width="320" alt="HDR and Bloom on the Nintendo 64">
+<img src="screenshots/hires-tex.png" width="320" alt="High-Res 256x256 Deferred Textures vs 32x32 TMEM">
+<img src="screenshots/tex-particles.png" width="320" alt="3D Z-Buffered Textured Particles">
+<img src="screenshots/sphere-uv-teapot.png" width="320" alt="Spherical UV Reflections: Utah Teapot">
+<img src="screenshots/sphere-uv-gallery.png" width="320" alt="Spherical UV Reflections: Curved Gallery">
 <img src="screenshots/nes-emulator-logo.png" width="320" alt="NES Emulator for Nintendo 64: the start">
 </p>
 
@@ -233,6 +242,37 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `rsp_fuzz.n64` | the cartridge: the cases, the screen, the log and the results file |
 | `fuzz.rsp` | the RSP side: runs the instruction under test on each case |
 | `version.n64`, `build.ps1` | the version on screen; a headless build |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `HdrBloom/` | |
+|---|---|
+| `hdr_bloom.n64` | the demo: procedural 3D sanctuary, auto-exposure, filmic tone-mapping, RDP bloom composite, HUD and controls |
+| `hdr_bloom_rsp.n64rsp`, `hdr_bloom_post.n64rsp`, `hdr_bloom_ids.pmi` | the RSP queue program: `lpm_t3d` plus custom RSP vector-unit downsample, luminance sum and separable Gaussian blur |
+| `build.ps1` | a headless build, not needed in the IDE |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `HiResTex/` | |
+|---|---|
+| `hires_tex.n64` | the demo: 3D gallery, UV-buffer pass, VR4300 assembly 256x256 resolver, dynamic 320x240p / 480x360i / 640x480i switching, Bezier fly-around and HUD |
+| `hires_tex_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus parallel DMEM-cached 256x256 texel resolver |
+| `gen_textures.py` | generates the four 256x256 RGBA16 textures and their 32x32 TMEM counterparts at build time |
+| `build.ps1` | a headless build, not needed in the IDE |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `TexParticles/` | |
+|---|---|
+| `tex_particles.n64` | the demo: 3D sanctuary meshes, VR4300 assembly fixed-point particle physics and SOA packer, Bezier fly-around and HUD |
+| `tex_particles_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus 128-bit RSP vector-unit Z-buffered billboard particle emitter |
+| `gen_sprites.py` | generates the 64x32 IA16 and RGBA16 animated sprite sheets and shrine textures at build time |
+| `build.ps1` | a headless build, not needed in the IDE |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `SphereUV/` | |
+|---|---|
+| `sphere_uv.n64` | the demo: four curved-object scenes, real-time 3D planar mirror floor, front-to-back sorting, Bezier fly-around and HUD |
+| `sphere_uv_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus fused 128-bit RSP vector-unit spherical UV, two-point-light diffuse and `(N·H)^16` specular |
+| `gen_assets.py` | generates the Utah Teapot, Sphere, Torus, Trefoil Knot and Fluted Vase meshes plus five 64x32 spherical environment maps at build time |
+| `build.ps1` | a headless build, not needed in the IDE |
 | `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
 
 | `Showcase/` | |

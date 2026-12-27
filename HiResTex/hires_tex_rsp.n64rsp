@@ -1,0 +1,223 @@
+; ======================================================================
+;  hires_tex_rsp.n64rsp - RSP queue program for the N64 High-Res
+;  Deferred Textures demo (v11):
+;    - lpm_t3d 3D pipeline (lit, textured, clipped, Draw Lists)
+;    - Segment 10: #CMD_RESOLVE_BAND (60) - 128 x 16 B (2 KB) Direct-Mapped
+;      DMEM Texture Cache + fast sky skip + inlined SP DMA running IN
+;      PARALLEL with VR4300 CPU & RDP!
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST
+#LPM_SEG_PROGRAM = 1 << 10
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+
+#CMD_RESOLVE_BAND = 60
+#RSP_SEGMENT_ResolveBand = 10
+
+; ======================================================================
+;  ResolveBand (Segment 10): 128 x 16-byte (2 KB) Direct-Mapped DMEM
+;  Texture Cache for 256x256 RGBA16 Deferred Texel Resolution!
+;  RspqArg(0..6): uvBandPhys, fbBandPhys, nGroups16, yStart, yEnd,
+;                 uvStride, fbStride
+;  rspq_scratch (2560 B):
+;    +0..+63     : UV_BUF (16 UV words = 64 B)
+;    +128..+159  : FB_BUF0 (16 RGBA5551 px = 32 B)
+;    +160..+191  : FB_BUF1 (16 RGBA5551 px = 32 B, double-buffered async!)
+;    +192..+447  : TAG_TAB (128 x 2 B = 256 B: bits 19..4 of phys addr; 0=empty!)
+;    +448..+2495 : DATA_TAB (128 x 16 B = 2048 B = 1024 cached texels!)
+; ======================================================================
+Procedure ResolveBand()
+  ASM
+    addiu sp, sp, -40
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+
+    lw    s0, global_rspqarg+0(zero)   ; uvRowPhys
+    lw    s1, global_rspqarg+4(zero)   ; fbRowPhys
+    lw    s4, global_rspqarg+8(zero)   ; nGroups16
+    lw    s2, global_rspqarg+12(zero)  ; yStart
+    lw    s3, global_rspqarg+16(zero)  ; yEnd
+    lw    s5, global_rspqarg+20(zero)  ; uvStride
+    lw    s6, global_rspqarg+24(zero)  ; fbStride
+
+    addiu t8, zero, global_rspq_scratch ; t8 = scratch base in DMEM
+    lui   t9, 0x0040                    ; t9 = $00400000 physical texture base (Bank 4!)
+
+    ; Clear all 128 halfword cache tags (64 words) to 0 (valid matID=1..7 tags are $2000..$FFFF!)
+    addiu t0, t8, 192
+    addiu t1, zero, 64
+rb_clr_tag:
+    sw    zero, 0(t0)
+    addiu t1, t1, -1
+    bne   t1, zero, rb_clr_tag
+    addiu t0, t0, 4
+
+    addu  a3, zero, zero                ; a3 = FB double-buffer offset (0 or 32)
+    slt   t0, s2, s3
+    beq   t0, zero, rb_done
+    nop
+
+rb_row:
+    ; Exact matching midnight-indigo vertical sky gradient for row y (s2)
+    srl   t0, s2, 7
+    addiu t0, t0, 1
+    sll   t0, t0, 11
+    srl   t1, s2, 6
+    addiu t1, t1, 2
+    sll   t1, t1, 6
+    srl   t2, s2, 5
+    addiu t2, t2, 5
+    sll   t2, t2, 1
+    or    s7, t0, t1
+    or    s7, s7, t2
+    ori   s7, s7, 1                     ; s7 low16 = row sky RGBA5551
+    sll   t0, s7, 16
+    or    s7, s7, t0                    ; s7 = packed 2-pixel sky word for fast sw!
+
+    addu  a0, s0, zero                  ; uvCurPhys
+    addu  a1, s1, zero                  ; fbCurPhys
+    addu  a2, s4, zero                  ; nGroups16 counter
+
+rb_chunk:
+    ; Fetch 16 UV words (64 B) into UV_BUF (+0) -- waited DMA also covers prev async FB out!
+    addu  k0, t8, zero
+    addu  k1, a0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 63                  ; (slot) 64 bytes
+
+    addu  a6, t8, zero                  ; a6 = UV ptr in DMEM
+    addu  a5, t8, a3
+    addiu a5, a5, 128                   ; a5 = FB ptr in DMEM (+128 or +160)
+    addiu a7, zero, 4                   ; 4 groups of 4 pixels = 16 pixels
+
+rb_grp4:
+    lw    t0, 0(a6)
+    lw    t1, 4(a6)
+    lw    t2, 8(a6)
+    lw    t3, 12(a6)
+    or    a4, t0, t1
+    or    v1, t2, t3
+    or    a4, a4, v1
+    bne   a4, zero, rb_tex4             ; any textured pixel in this 4-px group?
+    nop
+    ; FAST ALL-SKY 4-PIXEL SKIP (only 5 cycles for 4 pixels = 20 ns/px!)
+    sw    s7, 0(a5)
+    sw    s7, 4(a5)
+    addiu a6, a6, 16
+    addiu a7, a7, -1
+    bne   a7, zero, rb_grp4
+    addiu a5, a5, 8
+    j     rb_chunk_out
+    nop
+
+rb_tex4:
+    addiu v0, zero, 4                   ; 4 pixels in this group
+rb_px:
+    lw    t0, 0(a6)
+    beq   t0, zero, rb_sky1
+    addiu a6, a6, 4                     ; (slot) advance UV ptr
+    srl   t3, t0, 11                    ; 16-bit unique tag: (M<<13)|(V<<5)|(U>>3) ($2000..$FFFF, never 0!)
+    andi  a4, t3, 127                   ; cache line index (0..127)
+    sll   k0, a4, 1                     ; tag byte offset (0..254)
+    addu  k0, k0, t8
+    lhu   v1, 192(k0)                   ; cached tag at TAG_TAB (+192)
+    sll   a4, a4, 4                     ; data byte offset (0..2032)
+    addu  a4, a4, t8
+    beq   v1, t3, rb_hit
+    addiu a4, a4, 448                   ; (slot) DATA_TAB (+448) + idx*16
+    ; CACHE MISS: inlined 16-byte SP DMA directly into DMEM line a4!
+    sh    t3, 192(k0)                   ; store new 16-bit tag
+    sll   k1, t3, 4
+    addu  k1, k1, t9                    ; 16-byte aligned physical RDRAM address!
+    addiu t1, zero, 15                  ; 16 bytes - 1
+rb_dfull:
+    mfc0  gp, $5                        ; SP_DMA_FULL
+    bne   gp, zero, rb_dfull
+    nop
+    mtc0  a4, $0                        ; SP_MEM_ADDR = DMEM cache line
+    mtc0  k1, $1                        ; SP_DRAM_ADDR = aligned RDRAM line
+    mtc0  t1, $2                        ; SP_RD_LEN = 15 (16 bytes!)
+rb_dwait:
+    mfc0  gp, $4                        ; SP_STATUS
+    andi  gp, gp, 12                    ; busy or full
+    bne   gp, zero, rb_dwait
+    nop
+rb_hit:
+    srl   t2, t0, 7
+    andi  t2, t2, 14                    ; exact byte offset inside 16-byte line: (U & 7) << 1
+    addu  t2, a4, t2
+    lhu   v1, 0(t2)
+    sh    v1, 0(a5)
+    addiu v0, v0, -1
+    bne   v0, zero, rb_px
+    addiu a5, a5, 2                     ; (slot)
+    addiu a7, a7, -1
+    bne   a7, zero, rb_grp4
+    nop
+    j     rb_chunk_out
+    nop
+
+rb_sky1:
+    sh    s7, 0(a5)
+    addiu v0, v0, -1
+    bne   v0, zero, rb_px
+    addiu a5, a5, 2                     ; (slot)
+    addiu a7, a7, -1
+    bne   a7, zero, rb_grp4
+    nop
+
+rb_chunk_out:
+    ; Push 16 resolved RGBA5551 pixels (32 B) asynchronously to RDRAM framebuffer!
+    addu  k0, t8, a3
+    addiu k0, k0, 128
+    addu  k1, a1, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 31                  ; (slot) 32 bytes
+    xori  a3, a3, 32                    ; toggle FB_BUF0 <-> FB_BUF1
+    addiu a0, a0, 64
+    addiu a1, a1, 32
+    addiu a2, a2, -1
+    bne   a2, zero, rb_chunk
+    nop
+
+    addu  s0, s0, s5                    ; uvRowPhys += uvStride
+    addu  s1, s1, s6                    ; fbRowPhys += fbStride
+    addiu s2, s2, 1
+    slt   t0, s2, s3
+    bne   t0, zero, rb_row
+    nop
+
+rb_done:
+    jal   rspqk_dma_idle
+    nop
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    addiu sp, sp, 40
+  EndASM
+EndProcedure
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #CMD_RESOLVE_BAND
+      If RspqSegment(10) : ResolveBand() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

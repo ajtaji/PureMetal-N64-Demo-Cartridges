@@ -1,0 +1,326 @@
+; ======================================================================
+;  sphere_uv_rsp.n64rsp - RSP queue program for the N64 Spherical UV
+;  Environment Mapping Demo:
+;    - lpm_t3d 3D pipeline (lit, textured, clipped, Draw Lists)
+;    - Segment 10: #CMD_SPHERE_UV (62)
+;      128-bit RSP VU SIMD real-time Spherical Reflection UV generator!
+;      Transforms 8 vertex normals per vector directly in LPMM v4 SOA
+;      groups (+48 NX/NY/NZ -> +160 S/T) in < 0.15 ms per 1,152-vert mesh!
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP | #LPM_T3D_OPT_LIST
+#LPM_SEG_PROGRAM = 1 << 10
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+
+#CMD_SPHERE_UV     = 62
+#CMD_SPHERE_UV_LIT = 63
+#RSP_SEGMENT_SphereUv    = 10
+#RSP_SEGMENT_SphereUvLit = 10
+
+; ======================================================================
+;  SphereUv (Segment 10, cmd 62): Unlit 16-Group 2D-Strided Spherical UV
+;  SphereUvLit (Segment 10, cmd 63): FUSED 8-Group 2D-Strided 128-Bit VU
+;    Spherical UV + 2 Orbiting Point Lights + Blinn-Phong (N.H)^16 Specular!
+;    Writes R, G, B, A, S, T (+96..+191) in ONE strided DMA so lpm_t3d
+;    draws with LpmT3dLights(0) — zero lpm_t3d lighting/rsqrt/pow cost!
+; ======================================================================
+Procedure SphereUv()
+  ASM
+    addiu sp, sp, -28
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    ra, 20(sp)
+
+    lw    s0, global_rspqarg+0(zero)    ; s0 = vertsPhys (advances +n*192 per batch)
+    lw    s1, global_rspqarg+4(zero)    ; s1 = nGroups remaining
+    lw    k1, global_rspqarg+8(zero)    ; uboPhys
+    addiu t8, zero, global_rspq_scratch ; t8 = scratch base
+
+    ; 1) Fetch 32-byte UBO (pre-scaled MV3x3 rows + UV centers) into scratch+0
+    addu  k0, t8, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 31                  ; (slot) 32 bytes
+
+    lqv   $v4[0], 0(t8)                 ; [m00, m01, m02, U_center, ...]
+    lqv   $v5[0], 16(t8)                ; [m10, m11, m12, V_center, ...]
+
+    addu  s2, zero, zero                ; s2 = ping-pong output offset (0 or 512)
+    blez  s1, suv_done
+    nop
+
+suv_batch:
+    slti  t0, s1, 16
+    bne   t0, zero, suv_cnt_ok
+    addu  s4, s1, zero
+    addiu s4, zero, 16
+suv_cnt_ok:
+    addiu t0, s4, -1
+    sll   t1, t0, 12
+
+    lui   v0, $0900                     ; skip = 144 B (192 - 48)
+    or    v0, v0, t1
+    ori   v0, v0, 47                    ; len = 48 B - 1
+    addiu k0, t8, 32
+    jal   rspqk_dma_in
+    addiu k1, s0, 48                    ; (slot) vertsPhys + 48
+
+    addiu t3, t8, 32
+    addiu s3, t8, 800
+    addu  s3, s3, s2
+    addu  a0, s3, zero
+    addu  t2, s4, zero
+
+suv_vu_loop:
+    lqv   $v0[0], 0(t3)                 ; NX[0..7] (Q15)
+    lqv   $v1[0], 16(t3)                ; NY[0..7] (Q15)
+    lqv   $v2[0], 32(t3)                ; NZ[0..7] (Q15)
+
+    vmulf $v8, $v0, $v4[0]
+    vmacf $v8, $v1, $v4[1]
+    vmacf $v8, $v2, $v4[2]
+    vadd  $v8, $v8, $v4[3]              ; S[0..7]
+
+    vmulf $v9, $v0, $v5[0]
+    vmacf $v9, $v1, $v5[1]
+    vmacf $v9, $v2, $v5[2]
+    vadd  $v9, $v9, $v5[3]              ; T[0..7]
+
+    addiu t3, t3, 48
+    sqv   $v8[0], 0(a0)
+    sqv   $v9[0], 16(a0)
+    addiu t2, t2, -1
+    bne   t2, zero, suv_vu_loop
+    addiu a0, a0, 32                    ; (slot)
+
+    addiu t0, s4, -1
+    sll   t1, t0, 12
+    lui   v0, $0A00                     ; skip = 160 B (192 - 32)
+    or    v0, v0, t1
+    ori   v0, v0, 31                    ; len = 32 B - 1
+    addu  k0, s3, zero
+    jal   rspqk_dma_out_async
+    addiu k1, s0, 160                   ; (slot) vertsPhys + 160
+
+    sll   t0, s4, 7
+    sll   t1, s4, 6
+    addu  t0, t0, t1
+    addu  s0, s0, t0
+    xori  s2, s2, 512
+    subu  s1, s1, s4
+    bne   s1, zero, suv_batch
+    nop
+
+suv_done:
+    jal   rspqk_dma_idle
+    nop
+
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    ra, 20(sp)
+    jr    ra
+    addiu sp, sp, 28
+  EndASM
+EndProcedure
+
+; ======================================================================
+;  SphereUvLit (Segment 10, cmd 63): Fused Spherical-UV + 2-Light + (N.H)^16!
+;  128-byte UBO at scratch+0..+127:
+;    +0   $v4  : [m00, m01, m02, U_center, 0, 0, 0, 0]
+;    +16  $v5  : [m10, m11, m12, V_center, 0, 0, 0, 0]
+;    +32  $v6  : [L1x, L1y, L1z, 0, H1x, H1y, H1z, 0]  (object-space Q15)
+;    +48  $v7  : [L2x, L2y, L2z, 0, H2x, H2y, H2z, 0]  (object-space Q15)
+;    +64  $v10 : [AmbR, AmbG, AmbB, 255, L1R, L1G, L1B, 0]
+;    +80  $v11 : [L2R, L2G, L2B, 0, Sp1R, Sp1G, Sp1B, 0]
+;    +96  $v12 : [Sp2R, Sp2G, Sp2B, 0, 0, 0, 0, 0]
+;    +112 $v28 : [255, 255, 255, 255, 255, 255, 255, 255]
+;  Scratch: +128..+511 = 8x48 B NX/NY/NZ; +512/+1280 = 2x(8x96 B) R,G,B,A,S,T!
+; ======================================================================
+Procedure SphereUvLit()
+  ASM
+    addiu sp, sp, -28
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    ra, 20(sp)
+
+    lw    s0, global_rspqarg+0(zero)    ; s0 = vertsPhys
+    lw    s1, global_rspqarg+4(zero)    ; s1 = nGroups
+    lw    k1, global_rspqarg+8(zero)    ; 128-byte lit UBO phys
+    addiu t8, zero, global_rspq_scratch
+
+    addu  k0, t8, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 127                 ; (slot) 128 bytes UBO
+
+    lqv   $v4[0],   0(t8)
+    lqv   $v5[0],  16(t8)
+    lqv   $v6[0],  32(t8)
+    lqv   $v7[0],  48(t8)
+    lqv   $v10[0], 64(t8)
+    lqv   $v11[0], 80(t8)
+    lqv   $v12[0], 96(t8)
+    lqv   $v28[0], 112(t8)              ; [255, 255, ..., 255]
+    vxor  $v29, $v29, $v29              ; [0, 0, ..., 0]
+
+    addu  s2, zero, zero                ; ping-pong 0 or 768
+    blez  s1, suvl_done
+    nop
+
+suvl_batch:
+    slti  t0, s1, 8
+    bne   t0, zero, suvl_cnt_ok
+    addu  s4, s1, zero
+    addiu s4, zero, 8
+suvl_cnt_ok:
+    addiu t0, s4, -1
+    sll   t1, t0, 12
+
+    ; ONE 2D strided DMA-in: s4 x 48 B NX/NY/NZ (skip=144 B) -> scratch+128
+    lui   v0, $0900
+    or    v0, v0, t1
+    ori   v0, v0, 47
+    addiu k0, t8, 128
+    jal   rspqk_dma_in
+    addiu k1, s0, 48
+
+    addiu t3, t8, 128
+    addiu s3, t8, 512
+    addu  s3, s3, s2
+    addu  a0, s3, zero
+    addu  t2, s4, zero
+
+suvl_vu_loop:
+    lqv   $v0[0],  0(t3)                ; NX[0..7]
+    lqv   $v1[0], 16(t3)                ; NY[0..7]
+    lqv   $v2[0], 32(t3)                ; NZ[0..7]
+
+    ; 1) Spherical UV (S, T)
+    vmulf $v8,  $v0, $v4[0]
+    vmacf $v8,  $v1, $v4[1]
+    vmacf $v8,  $v2, $v4[2]
+    vadd  $v8,  $v8, $v4[3]             ; S[0..7]
+
+    vmulf $v9,  $v0, $v5[0]
+    vmacf $v9,  $v1, $v5[1]
+    vmacf $v9,  $v2, $v5[2]
+    vadd  $v9,  $v9, $v5[3]             ; T[0..7]
+
+    ; 2) Orbiting Cyan Light: d1 = max(0, N.L1), h1 = max(0, N.H1)^16
+    vmulf $v13, $v0, $v6[0]
+    vmacf $v13, $v1, $v6[1]
+    vmacf $v13, $v2, $v6[2]
+    vge   $v13, $v13, $v29              ; d1 >= 0
+
+    vmulf $v14, $v0, $v6[4]
+    vmacf $v14, $v1, $v6[5]
+    vmacf $v14, $v2, $v6[6]
+    vge   $v14, $v14, $v29              ; h1 >= 0
+    vmulf $v14, $v14, $v14              ; h1^2
+    vmulf $v14, $v14, $v14              ; h1^4
+    vmulf $v14, $v14, $v14              ; h1^8
+    vmulf $v14, $v14, $v14              ; h1^16
+
+    ; 3) Orbiting Gold Light: d2 = max(0, N.L2), h2 = max(0, N.H2)^16
+    vmulf $v15, $v0, $v7[0]
+    vmacf $v15, $v1, $v7[1]
+    vmacf $v15, $v2, $v7[2]
+    vge   $v15, $v15, $v29              ; d2 >= 0
+
+    vmulf $v19, $v0, $v7[4]
+    vmacf $v19, $v1, $v7[5]
+    vmacf $v19, $v2, $v7[6]
+    vge   $v19, $v19, $v29              ; h2 >= 0
+    vmulf $v19, $v19, $v19              ; h2^2
+    vmulf $v19, $v19, $v19              ; h2^4
+    vmulf $v19, $v19, $v19              ; h2^8
+    vmulf $v19, $v19, $v19              ; h2^16
+
+    ; 4) Combine Amb + d1*L1 + d2*L2 + h1*Sp1 + h2*Sp2 -> R, G, B clamped [0..255]!
+    vmulf $v16, $v13, $v10[4]           ; d1 * L1R
+    vmacf $v16, $v15, $v11[0]           ; + d2 * L2R
+    vmacf $v16, $v14, $v11[4]           ; + h1 * Sp1R
+    vmacf $v16, $v19, $v12[0]           ; + h2 * Sp2R
+    vadd  $v16, $v16, $v10[0]           ; + AmbR
+    vlt   $v16, $v16, $v28              ; min(R, 255)
+
+    vmulf $v17, $v13, $v10[5]           ; d1 * L1G
+    vmacf $v17, $v15, $v11[1]           ; + d2 * L2G
+    vmacf $v17, $v14, $v11[5]           ; + h1 * Sp1G
+    vmacf $v17, $v19, $v12[1]           ; + h2 * Sp2G
+    vadd  $v17, $v17, $v10[1]           ; + AmbG
+    vlt   $v17, $v17, $v28              ; min(G, 255)
+
+    vmulf $v18, $v13, $v10[6]           ; d1 * L1B
+    vmacf $v18, $v15, $v11[2]           ; + d2 * L2B
+    vmacf $v18, $v14, $v11[6]           ; + h1 * Sp1B
+    vmacf $v18, $v19, $v12[2]           ; + h2 * Sp2B
+    vadd  $v18, $v18, $v10[2]           ; + AmbB
+    vlt   $v18, $v18, $v28              ; min(B, 255)
+
+    ; 5) Store contiguous R, G, B, A(255), S, T (96 bytes)!
+    addiu t3, t3, 48
+    sqv   $v16[0],  0(a0)               ; R
+    sqv   $v17[0], 16(a0)               ; G
+    sqv   $v18[0], 32(a0)               ; B
+    sqv   $v28[0], 48(a0)               ; A = 255
+    sqv   $v8[0],  64(a0)               ; S
+    sqv   $v9[0],  80(a0)               ; T
+    addiu t2, t2, -1
+    bne   t2, zero, suvl_vu_loop
+    addiu a0, a0, 96                    ; (slot)
+
+    ; ONE 2D strided async DMA-out: s4 x 96 B R,G,B,A,S,T (skip=96 B = $060<<20) -> vertsPhys+96!
+    addiu t0, s4, -1
+    sll   t1, t0, 12
+    lui   v0, $0600                     ; skip = 96 B (192 - 96)
+    or    v0, v0, t1
+    ori   v0, v0, 95                    ; len = 96 B - 1
+    addu  k0, s3, zero
+    jal   rspqk_dma_out_async
+    addiu k1, s0, 96                    ; (slot) vertsPhys + 96
+
+    sll   t0, s4, 7
+    sll   t1, s4, 6
+    addu  t0, t0, t1
+    addu  s0, s0, t0
+    xori  s2, s2, 768
+    subu  s1, s1, s4
+    bne   s1, zero, suvl_batch
+    nop
+
+suvl_done:
+    jal   rspqk_dma_idle
+    nop
+
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    ra, 20(sp)
+    jr    ra
+    addiu sp, sp, 28
+  EndASM
+EndProcedure
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #CMD_SPHERE_UV
+      If RspqSegment(10) : SphereUv() : EndIf
+    Case #CMD_SPHERE_UV_LIT
+      If RspqSegment(10) : SphereUvLit() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

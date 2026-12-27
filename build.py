@@ -31,6 +31,23 @@ CARTS = {
         ("fuzz_title", 16, ["FFD250FF"]),
         ("fuzz_table", 12, ["C8C8DCFF", "78C8FFFF", "DCDCDCFF", "78FF8CFF",
                             "FF5050FF", "8C8CA0FF", "FFD250FF"]))),
+    "HdrBloom": ("hdr_bloom.n64", "HdrBloom", (
+        ("hdr_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("hdr_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+    "HiResTex": ("hires_tex.n64", "HiResTex", (
+        ("hires_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("hires_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+    "TexParticles": ("tex_particles.n64", "TexParticles", (
+        ("ptcl_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("ptcl_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+    "SphereUV": ("sphere_uv.n64", "SphereUV", (
+        ("suv_hud", 11, ["FFFFFFFF"], {"outline": 1}),
+        ("suv_fps", 18, ["88FFB8FF"], {"outline": 1, "chars": "0123456789.FPS "}))),
+}
+ASSET_SCRIPTS = {
+    "HiResTex": "gen_textures.py",
+    "TexParticles": "gen_sprites.py",
+    "SphereUV": "gen_assets.py",
 }
 SAVE_TYPES = {"RspFuzz": 0x30}         # SRAM 256 Kbit
 
@@ -51,14 +68,24 @@ def main():
     for name in selected:
         source, image, fonts = CARTS[name]
         cwd = ROOT / name
-        for font, size, colours in fonts:
+        if name in ASSET_SCRIPTS:
+            subprocess.run([sys.executable, ASSET_SCRIPTS[name]], cwd=cwd, check=True)
+        for spec in fonts:
+            font, size, colours = spec[:3]
+            opts = spec[3] if len(spec) > 3 else {}
             styles = []
             for number, colour in enumerate(colours):
                 styles += ["--style", f"{number}={colour}"]
-            subprocess.run(
-                [sys.executable, "-I", str(font_tool), "Lato-Regular.ttf",
-                 f"{font}.pmft", "--size", str(size), "--range", "0x20-0x7E", *styles],
-                cwd=cwd, check=True)
+            cmd = [sys.executable, "-I", str(font_tool), "Lato-Regular.ttf",
+                   f"{font}.pmft", "--size", str(size)]
+            if "outline" in opts:
+                cmd += ["--outline", str(opts["outline"])]
+            if "chars" in opts:
+                cmd += ["--chars", opts["chars"]]
+            else:
+                cmd += ["--range", "0x20-0x7E"]
+            cmd += styles
+            subprocess.run(cmd, cwd=cwd, check=True)
         subprocess.run(
             [str(forge), "--compile", source, "-o", f"{image}.bin"],
             cwd=cwd, env=env, check=True)

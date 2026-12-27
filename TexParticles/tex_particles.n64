@@ -1,0 +1,1566 @@
+; ======================================================================
+;  tex_particles.n64 - Real-Time 3D Z-Buffered Textured Particles Demo
+;  for the Nintendo 64 (LibPureMetal64 + PureMetal Forge)
+; ======================================================================
+;  Custom 128-bit RSP VU SIMD Particle Microcode (#CMD_DRAW_PARTICLES,
+;  Segment 10 + RspqRdpHand) transforming 8 particles per vector and
+;  emitting Z-buffered, bilinear-filtered, animated sprite-sheet
+;  TEXTURE_RECTANGLE billboards directly to the RDP!
+;
+;  SHOWCASE SCENES (curve-synced auto-cycle or press Z/A):
+;    0 : INFERNO BRAZIER VORTEX   (1,024 IA16 additive fire + sparks)
+;    1 : COSMIC SPIRAL GALAXY     (1,408 IA16 additive nebula + stars)
+;    2 : CRYSTAL SPARK FOUNTAIN   (1,024 RGBA16 gravity + floor bounce!)
+;    3 : 2,048-PARTICLE STORM     (2,048 IA16 dual-helix stress test!)
+;
+;  CONTROLS:
+;    Stick        : Manual orbit camera
+;    Z / A        : Cycle showcase scene
+;    L / R        : Decrease / Increase live particle count (256..3072)
+;    B            : Pause / resume simulation
+;    D-Left/START : Reset camera & auto-cycle
+; ======================================================================
+EnableFloatingPoint
+
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_pad.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+
+ASM
+  .rspfile  "tex_particles_rsp.n64rsp"  ; LpmCartFile(0)
+  .cartfile "ptcl_hud.pmft"             ; LpmCartFile(1)
+  .cartfile "ptcl_fps.pmft"             ; LpmCartFile(2)
+  .cartfile "sprites_ia16.bin"          ; LpmCartFile(3) -> 4 KB (64x32 IA16, 8 sprites)
+  .cartfile "sprites_rgba16.bin"        ; LpmCartFile(4) -> 4 KB (64x32 RGBA16, 8 sprites)
+  .cartfile "tex_floor.bin"             ; LpmCartFile(5) -> 2 KB (32x32 RGBA16)
+  .cartfile "tex_stone.bin"             ; LpmCartFile(6) -> 2 KB (32x32 RGBA16)
+  .cartfile "tex_crystal.bin"           ; LpmCartFile(7) -> 2 KB (32x32 RGBA16)
+EndASM
+
+; ======================================================================
+;  MEMORY MAP (8 MB Expansion Pak required)
+; ======================================================================
+#W = 320 : #H = 240
+#Y_TOP = 30 : #Y_BOT = 214
+
+#M_FLOOR_AT     = $80100000             ; 8 KB: 4x4 temple floor
+#M_BRAZIER_AT   = $80102000             ; 8 KB: stepped central altar brazier
+#M_PILLARS_AT   = $80104000             ; 12 KB: 4 corner carved columns
+#M_CRYSTAL_AT   = $80107000             ; 4 KB: levitating crystal obelisk
+
+#RSP_PROG_AT    = $A0120000             ; 32 KB: RSP program copy
+#FONT_HUD_AT    = $80128000             ; 48 KB: Lato 11 HUD font
+#FONT_HUD_ROOM  = $0000C000
+#FONT_FPS_AT    = $80134000             ; 32 KB: Lato 18 FPS font
+#FONT_FPS_ROOM  = $00008000
+
+#FR_LIT_BASE    = $A0140000             ; 3 x 1 KB ($A0140000..$A0140BFF): triple-buffered frame blocks
+#OBJ_STATIC_AT  = $A0141000             ; 128B: static shrine object
+#OBJ_DYN_BASE   = $A0141400             ; 3 x 256B: triple-buffered levitating crystal object
+#UBO_BASE_AT    = $A0142000             ; 3 x 256B: triple-buffered RSP particle camera/LUT uniforms!
+#PTCL_STATS_AT  = $A0142400             ; 8B uncached: RSP live drawn particle count (+0) & RDP bytes (+4)
+#SPR_IA16_AT    = $A0144000             ; 4 KB: 64x32 IA16 8-sprite sheet
+#SPR_RGBA16_AT  = $A0145000             ; 4 KB: 64x32 RGBA16 8-sprite sheet
+#TEX_FLOOR_AT   = $A0146000             ; 2 KB: 32x32 RGBA16 temple floor
+#TEX_STONE_AT   = $A0146800             ; 2 KB: 32x32 RGBA16 carved masonry
+#TEX_CRYSTAL_AT = $A0147000             ; 2 KB: 32x32 RGBA16 crystal obelisk
+
+#T3D_WORK_AT    = $A0180000             ; 64 KB: lpm_t3d vertex work buffer
+#T3D_WORK_SZ    = $00010000
+#HUD_BLK_AT     = $80190000             ; 4 x 16 KB cached: per-scene static HUD blocks
+#HUD_BLK_SZ     = $00004000
+; ($801E0000..$801FFFF0 reserved for VR4300 CPU stack growing down from $801FFFF0!)
+
+#ZBUF_AT        = $A0200000             ; 150 KB (320x240x2) in Bank 2
+#DSP_LO         = $A0240000             ; Low pool fallback
+#DSP_HI         = $A0380000
+#RQ_BUFS_AT     = $A0380000             ; 128 KB: 2 x 64 KB lpm_t3d RDP buffers
+
+; Bank 4 ($80400000..$804BFFFF): Cached fixed-point particle state + LUTs + triple-buffered RSP SOA blocks!
+#PTCL_STATE_AT  = $80400000             ; 96 KB cached: 3,072 x 32-byte fixed-point particle state
+#PTCL_LUT_AT    = $80420000             ; 8 KB cached: +0 2KB sin/cos Q15 LUT, +2048 4KB RGBA LUT, +6144 PRNG
+#PTCL_SOA_BASE  = $80480000
+#PTCL_SOA_STRIDE = $0000C000            ; 48 KB per frame slot (384 blocks x 128 B = 3,072 particles!)
+
+; Bank 5 ($A0500000..$A05BFFFF): Triple-buffered RSP-to-RDP particle command buffers (3 x 128 KB -> up to 3,276 visible!)
+#PTCL_RDP_BASE  = $A0500000
+#PTCL_RDP_STRIDE = $00020000            ; 128 KB per frame slot
+
+; Bank 7 ($A0700000..$A07FE000): Triple-buffered 320x240 RGBA16 display pool
+#DSP_HI_LO      = $A0700000
+#DSP_HI_HI      = $A07FE000
+
+#M_PROJ = 0 : #M_VIEW = 1 : #M_MOD = 2 : #M_VP = 3
+#CMD_DRAW_PARTICLES = 61
+#MAX_PTCLS = 3072
+
+; ======================================================================
+;  GLOBALS & CACHED PARTICLE PHYSICS ARRAYS
+; ======================================================================
+Global rq.i, hudFont.i, fpsFont.i, hudBlkReady.i
+Global Dim hudBlk.i[4]
+Global meshFloor.i, meshBrazier.i, meshPillars.i, meshCrystal.i
+Global Dim srtBuf.f[9]
+Global meshErrs.i, drawErrs.i, frame.i, stateSlot.i = 0
+
+; Scene & count state (particle state lives in cached #PTCL_STATE_AT for VR4300 asm!)
+Global curScene.i = 0, sceneInited.i = -1, sceneManual.i = 0
+Global ptclCount.i = 1024, countManual.i = 0
+Global camManual.i = 0, simPaused.i = 0
+Global camYaw.d = 0.35, camPitch.d = 0.28, camDist.d = 7.20
+Global animSec.d = 0.0, lastDtSec.d = 0.0167
+
+; Procedural random C1-smooth outer-scene cubic Bezier fly-around
+Global camRng.i = $2468ACE1, ptclRng.i = $13579BDF, bezInit.i = 0, bezLastKind.i = -1, bezLegCount.i = 0
+Global bezU.d = 0.0, bezDur.d = 3.5, bezAng.d = 0.0
+Global bezP0x.d, bezP0y.d, bezP0z.d, bezC1x.d, bezC1y.d, bezC1z.d
+Global bezC2x.d, bezC2y.d, bezC2z.d, bezP3x.d, bezP3y.d, bezP3z.d
+Global bezV3x.d, bezV3y.d, bezV3z.d
+Global bezL0x.d, bezL0y.d, bezL0z.d, bezL3x.d, bezL3y.d, bezL3z.d
+
+; Live telemetry
+Global tPhysUs.i, tDrawUs.i, tTotalUs.i
+Global prevFrameTick.i = 0, smoothTotUs.i = 16667
+
+; ======================================================================
+;  PROCEDURAL 3D SANCTUARY MESHES (Z-Buffer Occlusion Showcase!)
+; ======================================================================
+Procedure AddTexBox(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, uvMax.i, hasTop.i, hasBot.i)
+  Protected a.i, b.i, c.i, d.i
+  Protected ix0.i = LpmT3dTrunc(x0 * 256.0), ix1.i = LpmT3dTrunc(x1 * 256.0)
+  Protected iy0.i = LpmT3dTrunc(y0 * 256.0), iy1.i = LpmT3dTrunc(y1 * 256.0)
+  Protected iz0.i = LpmT3dTrunc(z0 * 256.0), iz1.i = LpmT3dTrunc(z1 * 256.0)
+  a = LpmMeshVertex(ix0, iy0, iz1, 0, 0, 32767, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz1, 0, 0, 32767, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz1, 0, 0, 32767, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz1, 0, 0, 32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz0, 0, 0, -32767, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz0, 0, 0, -32767, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz0, 0, 0, -32767, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz0, 0, 0, -32767, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix1, iy0, iz1, 32767, 0, 0, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix1, iy0, iz0, 32767, 0, 0, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix1, iy1, iz0, 32767, 0, 0, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix1, iy1, iz1, 32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  a = LpmMeshVertex(ix0, iy0, iz0, -32767, 0, 0, $FFFFFF, 0, uvMax)
+  b = LpmMeshVertex(ix0, iy0, iz1, -32767, 0, 0, $FFFFFF, uvMax, uvMax)
+  c = LpmMeshVertex(ix0, iy1, iz1, -32767, 0, 0, $FFFFFF, uvMax, 0)
+  d = LpmMeshVertex(ix0, iy1, iz0, -32767, 0, 0, $FFFFFF, 0, 0)
+  LpmMeshQuad(a, b, c, d)
+  If hasTop
+    a = LpmMeshVertex(ix0, iy1, iz1, 0, 32767, 0, $FFFFFF, 0, uvMax)
+    b = LpmMeshVertex(ix1, iy1, iz1, 0, 32767, 0, $FFFFFF, uvMax, uvMax)
+    c = LpmMeshVertex(ix1, iy1, iz0, 0, 32767, 0, $FFFFFF, uvMax, 0)
+    d = LpmMeshVertex(ix0, iy1, iz0, 0, 32767, 0, $FFFFFF, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+  If hasBot
+    a = LpmMeshVertex(ix0, iy0, iz0, 0, -32767, 0, $FFFFFF, 0, uvMax)
+    b = LpmMeshVertex(ix1, iy0, iz0, 0, -32767, 0, $FFFFFF, uvMax, uvMax)
+    c = LpmMeshVertex(ix1, iy0, iz1, 0, -32767, 0, $FFFFFF, uvMax, 0)
+    d = LpmMeshVertex(ix0, iy0, iz1, 0, -32767, 0, $FFFFFF, 0, 0)
+    LpmMeshQuad(a, b, c, d)
+  EndIf
+EndProcedure
+
+Procedure.i BuildFloorMesh(memAt.i)
+  Protected gx.i, gz.i, a.i, b.i, c.i, d.i, x0.i, x1.i, z0.i, z1.i, stepU.i = 768
+  If LpmMeshBegin(memAt, $2000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For gz = 0 To 3
+    z0 = (gz - 2) * stepU : z1 = z0 + stepU
+    For gx = 0 To 3
+      x0 = (gx - 2) * stepU : x1 = x0 + stepU
+      a = LpmMeshVertex(x0, 0, z1, 0, 32767, 0, $FFFFFF, 0, 992)
+      b = LpmMeshVertex(x1, 0, z1, 0, 32767, 0, $FFFFFF, 992, 992)
+      c = LpmMeshVertex(x1, 0, z0, 0, 32767, 0, $FFFFFF, 992, 0)
+      d = LpmMeshVertex(x0, 0, z0, 0, 32767, 0, $FFFFFF, 0, 0)
+      LpmMeshQuad(a, b, c, d)
+    Next
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildBrazierMesh(memAt.i)
+  If LpmMeshBegin(memAt, $2000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  ; Stepped altar base + carved fire brazier bowl
+  AddTexBox(-1.65, 0.00, -1.65, 1.65, 0.28, 1.65, 992, 1, 0)
+  AddTexBox(-1.05, 0.28, -1.05, 1.05, 0.62, 1.05, 992, 1, 0)
+  AddTexBox(-0.72, 0.62, -0.72, 0.72, 0.92, 0.72, 992, 1, 0)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildPillarsMesh(memAt.i)
+  Protected i.i, px.d, pz.d
+  If LpmMeshBegin(memAt, $3000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 3
+    If i & 1 : px = 4.75 : Else : px = -4.75 : EndIf
+    If i & 2 : pz = 4.75 : Else : pz = -4.75 : EndIf
+    AddTexBox(px - 0.38, 0.0, pz - 0.38, px + 0.38, 3.45, pz + 0.38, 992, 1, 0)
+    AddTexBox(px - 0.52, 3.45, pz - 0.52, px + 0.52, 3.78, pz + 0.52, 992, 1, 1)
+  Next
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i BuildCrystalMesh(memAt.i)
+  ; Faceted floating octahedron crystal above the brazier (particles swirl around & behind it!)
+  Protected top.i, bot.i, e0.i, e1.i, e2.i, e3.i
+  If LpmMeshBegin(memAt, $1000, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(   0,  320,    0,  0,  32767,  0, $FFFFFF, 496,   0)
+  bot = LpmMeshVertex(   0, -320,    0,  0, -32767,  0, $FFFFFF, 496, 992)
+  e0  = LpmMeshVertex(   0,    0,  192,  0,      0,  32767, $FFFFFF,   0, 496)
+  e1  = LpmMeshVertex( 192,    0,    0,  32767,  0,      0, $FFFFFF, 992, 496)
+  e2  = LpmMeshVertex(   0,    0, -192,  0,      0, -32767, $FFFFFF,   0, 496)
+  e3  = LpmMeshVertex(-192,    0,    0, -32767,  0,      0, $FFFFFF, 992, 496)
+  LpmMeshTriangle(e0, e1, top) : LpmMeshTriangle(e1, e2, top) : LpmMeshTriangle(e2, e3, top) : LpmMeshTriangle(e3, e0, top)
+  LpmMeshTriangle(e1, e0, bot) : LpmMeshTriangle(e2, e1, bot) : LpmMeshTriangle(e3, e2, bot) : LpmMeshTriangle(e0, e3, bot)
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; ======================================================================
+;  RANDOM GENERATORS, CAMERA BEZIER & RSP UNIFORM BUILDER
+; ======================================================================
+Procedure.f PtclRand01()
+  ptclRng = (ptclRng * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((ptclRng >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+Procedure.d CamRand01()
+  camRng = (camRng * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((camRng >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+Procedure.d EvalBezier3(p0.d, c1.d, c2.d, p3.d, u.d)
+  Protected m.d = 1.0 - u
+  Protected m2.d = m * m, u2.d = u * u
+  ProcedureReturn (m2 * m) * p0 + (3.0 * m2 * u) * c1 + (3.0 * m * u2) * c2 + (u2 * u) * p3
+EndProcedure
+
+Procedure DeflectFromPillars(which.i)
+  Protected x.d, y.d, z.d, ax.d, az.d, dx.d, dz.d, r.d, sc.d
+  If which = 1 : x = bezC1x : y = bezC1y : z = bezC1z : Else : x = bezC2x : y = bezC2y : z = bezC2z : EndIf
+  If y >= 5.10 : ProcedureReturn : EndIf
+  ax = x : az = z
+  If ax < 0.0 : ax = -ax : EndIf
+  If az < 0.0 : az = -az : EndIf
+  dx = ax - 4.20 : dz = az - 4.20
+  If dx < 0.0 : dx = -dx : EndIf
+  If dz < 0.0 : dz = -dz : EndIf
+  If dx < 2.25 And dz < 2.25
+    r = LpmT3dSqrt(x * x + z * z)
+    If r > 0.1
+      sc = 8.45 / r
+      If which = 1 : bezC1x = x * sc : bezC1z = z * sc : Else : bezC2x = x * sc : bezC2z = z * sc : EndIf
+    EndIf
+  EndIf
+EndProcedure
+
+Procedure BezierNextSegment()
+  Protected kind.i, dAng.d, r.d, ny.d, card.d, dist.d, tScale.d
+  If bezInit = 0
+    bezInit = 1
+    bezAng = 0.25
+    bezP3x = 8.10 * LpmT3dSin(bezAng) : bezP3y = 3.20 : bezP3z = 8.10 * LpmT3dCos(bezAng)
+    bezV3x = 3.00 * LpmT3dCos(bezAng) : bezV3y = 0.35 : bezV3z = -3.00 * LpmT3dSin(bezAng)
+    bezL3x = 0.0 : bezL3y = 2.15 : bezL3z = 0.0
+    bezLastKind = 2
+  EndIf
+  bezP0x = bezP3x : bezP0y = bezP3y : bezP0z = bezP3z
+  bezC1x = bezP0x + bezV3x : bezC1y = bezP0y + bezV3y : bezC1z = bezP0z + bezV3z
+  bezL0x = bezL3x : bezL0y = bezL3y : bezL0z = bezL3z
+
+  Repeat
+    kind = LpmT3dTrunc(CamRand01() * 4.0) & 3
+  Until kind <> bezLastKind
+  bezLastKind = kind
+
+  dAng = 1.25 + CamRand01() * 0.85
+  bezAng = bezAng + dAng
+  Select kind
+    Case 0
+      ; High heroic bird's-eye sweep above the pillars
+      r = 7.90 + CamRand01() * 1.60 : ny = 5.30 + CamRand01() * 1.40 : bezL3y = 1.95
+    Case 1
+      ; Low dramatic outer courtyard glide (clear of pillars!)
+      r = 8.40 + CamRand01() * 1.40 : ny = 1.80 + CamRand01() * 0.75 : bezL3y = 2.25
+    Case 2
+      ; Mid-height showcase orbit framing pillars + sanctuary
+      r = 8.30 + CamRand01() * 1.40 : ny = 3.15 + CamRand01() * 1.20 : bezL3y = 2.10
+    Default
+      ; Cardinal alley showcase (between two pillars, crystal centered!)
+      card = LpmT3dTrunc((bezAng / 1.5707963) + 0.5) * 1.5707963
+      bezAng = card + (CamRand01() - 0.5) * 0.22
+      r = 7.60 + CamRand01() * 0.90 : ny = 2.40 + CamRand01() * 1.10 : bezL3y = 2.15
+  EndSelect
+
+  bezP3x = r * LpmT3dSin(bezAng) : bezP3y = ny : bezP3z = r * LpmT3dCos(bezAng)
+  bezL3x = (CamRand01() - 0.5) * 0.70 : bezL3z = (CamRand01() - 0.5) * 0.70
+  dist = LpmT3dSqrt((bezP3x - bezP0x) * (bezP3x - bezP0x) + (bezP3y - bezP0y) * (bezP3y - bezP0y) + (bezP3z - bezP0z) * (bezP3z - bezP0z))
+  tScale = dist * 0.38
+  If tScale < 2.20 : tScale = 2.20 : EndIf
+  If tScale > 4.80 : tScale = 4.80 : EndIf
+  bezV3x = tScale * LpmT3dCos(bezAng)
+  bezV3y = (CamRand01() - 0.5) * 1.00
+  bezV3z = -tScale * LpmT3dSin(bezAng)
+  bezC2x = bezP3x - bezV3x : bezC2y = bezP3y - bezV3y : bezC2z = bezP3z - bezV3z
+  DeflectFromPillars(1) : DeflectFromPillars(2)
+  If bezC1y < 1.30 : bezC1y = 1.30 : EndIf
+  If bezC2y < 1.30 : bezC2y = 1.30 : EndIf
+  bezDur = 2.70 + dist * 0.10
+  If bezDur < 3.10 : bezDur = 3.10 : EndIf
+  If bezDur > 4.20 : bezDur = 4.20 : EndIf
+  bezU = 0.0
+EndProcedure
+
+; Write 224-byte RSP Particle Uniform Block (exact lpm_t3d MVP scaling + 64-entry dsdx LUT!)
+Procedure WriteParticleUbo(uboAt.i)
+  Protected r.i, c.i, fx.i, v.d, krad.i, rad.i, dsdx.i
+  Protected wscale.d = 8.0              ; 4.0 / near (near = 0.5 -> identical to lpm_t3d!)
+  LpmT3dMul(#M_VP, #M_PROJ, #M_VIEW)
+  For r = 0 To 3
+    For c = 0 To 3
+      v = LpmT3dM(#M_VP, r, c) * wscale
+      If c < 3 : v = v / 256.0 : EndIf  ; particle XYZ are in s7.8 (world * 256)!
+      fx = LpmT3dTrunc(v * 65536.0)
+      PokeW(uboAt + r * 16 + c * 2, (fx >> 16) & $FFFF)
+      PokeW(uboAt + r * 16 + 8 + c * 2, fx & $FFFF)
+    Next
+  Next
+  ; $v16 (+64): [Kx_hi=1, Kx_lo=$4000, Ky_hi=-1, Ky_lo=$1000, Kz_hi=$007F, Kz_lo=$FE00, Krad, 256]
+  krad = LpmT3dTrunc(120.0 * LpmT3dM(#M_PROJ, 1, 1) * wscale * 2.0)
+  PokeW(uboAt + 64 + 0,  1)     : PokeW(uboAt + 64 + 2,  $4000)
+  PokeW(uboAt + 64 + 4,  -1)    : PokeW(uboAt + 64 + 6,  $1000)
+  PokeW(uboAt + 64 + 8,  $007F) : PokeW(uboAt + 64 + 10, $FE00)
+  PokeW(uboAt + 64 + 12, krad)  : PokeW(uboAt + 64 + 14, 256)
+  ; $v17 (+80): [160, 120, 16384, 1, 0, 4, 63, 32767]
+  PokeW(uboAt + 80 + 0,  160)   : PokeW(uboAt + 80 + 2,  120)
+  PokeW(uboAt + 80 + 4,  16384) : PokeW(uboAt + 80 + 6,  1)
+  PokeW(uboAt + 80 + 8,  0)     : PokeW(uboAt + 80 + 10, 4)
+  PokeW(uboAt + 80 + 12, 63)    : PokeW(uboAt + 80 + 14, 32767)
+  ; 27-entry dsdx = 7168 / rad LUT (+96..+149, s5.10 for tight 14x14 interior of 16x16 sprites!)
+  PokeW(uboAt + 96, 7168)
+  For rad = 1 To 26
+    dsdx = 7168 / rad
+    PokeW(uboAt + 96 + rad * 2, dsdx)
+  Next
+  ; UBO +160: RDRAM physical address for live RSP visible-particle stats writeback!
+  PokeL(uboAt + 160, #PTCL_STATS_AT & $7FFFFF)
+EndProcedure
+
+; ======================================================================
+;  VR4300 FIXED-POINT LUTS + MIPS64 ASSEMBLY PARTICLE ENGINE & SOA PACKER
+; ======================================================================
+Procedure InitSinCosLut()
+  Protected k.i, sv.i
+  For k = 0 To 1023
+    sv = LpmT3dTrunc(LpmT3dSin(k * 0.00613592315) * 32767.0)
+    If sv > 32767 : sv = 32767 : EndIf
+    If sv < -32767 : sv = -32767 : EndIf
+    PokeW(#PTCL_LUT_AT + k * 2, sv & $FFFF)
+  Next
+  PokeL(#PTCL_LUT_AT + 6144, $2468ACE1)
+EndProcedure
+
+Procedure BuildSceneColorLut(scene.i)
+  Protected h.i, f.i, r.i, g.i, b.i, a.i
+  Protected frac.f, invF.f, t.f, off.i
+  For h = 0 To 3
+    For f = 0 To 255
+      frac = f / 255.0 : invF = 1.0 - frac
+      Select scene
+        Case 0
+          ; INFERNO BRAZIER: blazing white-gold core -> amber -> crimson -> ember + dark smoke wisps!
+          If h = 0
+            If frac < 0.22
+              t = frac / 0.22
+              r = 255 : g = 248 - LpmT3dTrunc(28.0 * t) : b = 205 - LpmT3dTrunc(135.0 * t)
+              a = LpmT3dTrunc(225.0 * (0.35 + 0.65 * t))
+            ElseIf frac < 0.62
+              t = (frac - 0.22) / 0.40
+              r = 255 - LpmT3dTrunc(25.0 * t) : g = 220 - LpmT3dTrunc(160.0 * t) : b = 70 - LpmT3dTrunc(58.0 * t)
+              a = 220 - LpmT3dTrunc(65.0 * t)
+            Else
+              t = (frac - 0.62) / 0.38
+              r = 230 - LpmT3dTrunc(145.0 * t) : g = 60 - LpmT3dTrunc(42.0 * t) : b = 12
+              a = LpmT3dTrunc(155.0 * (1.0 - t))
+            EndIf
+          ElseIf h = 1
+            ; Rising incandescent golden sparks
+            r = 255 : g = 245 - LpmT3dTrunc(75.0 * frac) : b = 175 - LpmT3dTrunc(135.0 * frac)
+            a = LpmT3dTrunc(248.0 * invF)
+          Else
+            ; Soft rising dark charcoal-amber smoke wisps
+            r = 52 - LpmT3dTrunc(24.0 * frac) : g = 36 - LpmT3dTrunc(14.0 * frac) : b = 38 - LpmT3dTrunc(12.0 * frac)
+            If frac < 0.25 : a = LpmT3dTrunc(115.0 * (frac / 0.25)) : Else : a = LpmT3dTrunc(115.0 * ((1.0 - frac) / 0.75)) : EndIf
+          EndIf
+
+        Case 1
+          ; COSMIC SPIRAL GALAXY: warm golden core, ice-cyan Arm A, magenta-violet Arm B, white star sparks!
+          If h = 0
+            r = 255 : g = 236 : b = 175 : a = 200
+          ElseIf h = 1
+            r = 75 : g = 220 : b = 255 : a = 175
+          ElseIf h = 2
+            r = 235 : g = 92 : b = 255 : a = 175
+          Else
+            r = 245 : g = 250 : b = 255 : a = 245
+          EndIf
+
+        Case 2
+          ; CRYSTAL SPARK FOUNTAIN: crisp full-color RGBA16 gems (white tint + smooth fade-out!)
+          r = 255 : g = 255 : b = 255 : a = 255
+          If frac > 0.75 : a = LpmT3dTrunc(255.0 * ((1.0 - frac) / 0.25)) : EndIf
+
+        Default
+          ; 2,048 HYPER-VORTEX STORM: electric cyan + solar amber + white-gold sparks + violet rings!
+          If h = 0
+            r = 68 : g = 230 : b = 255 : a = 195
+          ElseIf h = 1
+            r = 255 : g = 165 : b = 48 : a = 195
+          ElseIf h = 2
+            r = 255 : g = 252 : b = 225 : a = 245
+          Else
+            r = 165 : g = 135 : b = 255 : a = 175
+          EndIf
+      EndSelect
+      If r < 0 : r = 0 : EndIf : If r > 255 : r = 255 : EndIf
+      If g < 0 : g = 0 : EndIf : If g > 255 : g = 255 : EndIf
+      If b < 0 : b = 0 : EndIf : If b > 255 : b = 255 : EndIf
+      If a < 0 : a = 0 : EndIf : If a > 255 : a = 255 : EndIf
+      off = #PTCL_LUT_AT + 2048 + (h << 10) + (f << 2)
+      PokeL(off, ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255))
+    Next
+  Next
+EndProcedure
+
+Procedure InitSceneParticles(scene.i)
+  Protected i.i, p.i, arm.i, tile.i, hue.i
+  Protected a.d, rad.f, spd.f, r0.f, r1.f, maxL.f, px.f, py.f, pz.f, vx.f, vy.f, vz.f, pSz.f
+  Protected life01.i, lifeStep.i, rad8.i
+  sceneInited = scene
+  BuildSceneColorLut(scene)
+  If countManual = 0
+    Select scene
+      Case 0 : ptclCount = 1024
+      Case 1 : ptclCount = 1408
+      Case 2 : ptclCount = 1024
+      Default : ptclCount = 2048
+    EndSelect
+  EndIf
+
+  For i = 0 To #MAX_PTCLS - 1
+    p = #PTCL_STATE_AT + (i << 5)
+    Select scene
+      Case 0
+        a = PtclRand01() * 6.2831853
+        r0 = PtclRand01()
+        If r0 < 0.70
+          rad = 0.14 + PtclRand01() * 0.56
+          px = rad * LpmT3dCos(a) : pz = rad * LpmT3dSin(a) : py = 0.85 + PtclRand01() * 0.25
+          vx = -LpmT3dSin(a) * (1.2 + PtclRand01() * 1.2) : vz = LpmT3dCos(a) * (1.2 + PtclRand01() * 1.2)
+          vy = 1.7 + PtclRand01() * 1.6 : maxL = 1.25 + PtclRand01() * 1.25
+          pSz = 0.15 + PtclRand01() * 0.12 : tile = i & 3 : hue = 0
+        ElseIf r0 < 0.90
+          rad = 0.65 + PtclRand01() * 3.40
+          px = rad * LpmT3dCos(a) : pz = rad * LpmT3dSin(a) : py = 0.35 + PtclRand01() * 0.85
+          vx = -LpmT3dSin(a) * (1.6 + PtclRand01() * 1.5) : vz = LpmT3dCos(a) * (1.6 + PtclRand01() * 1.5)
+          vy = 0.85 + PtclRand01() * 1.35 : maxL = 1.9 + PtclRand01() * 2.0
+          pSz = 0.08 + PtclRand01() * 0.06 : tile = 4 : hue = 1
+        Else
+          rad = 0.20 + PtclRand01() * 0.75
+          px = rad * LpmT3dCos(a) : pz = rad * LpmT3dSin(a) : py = 1.70 + PtclRand01() * 0.55
+          vx = (PtclRand01() - 0.5) * 0.8 : vz = (PtclRand01() - 0.5) * 0.8
+          vy = 1.0 + PtclRand01() * 0.8 : maxL = 1.7 + PtclRand01() * 1.4
+          pSz = 0.18 + PtclRand01() * 0.12 : tile = 5 : hue = 2
+        EndIf
+        life01 = LpmT3dTrunc(PtclRand01() * 65535.0)
+        lifeStep = LpmT3dTrunc(65535.0 / maxL)
+        PokeL(p + 0,  LpmT3dTrunc(px * 65536.0))
+        PokeL(p + 4,  LpmT3dTrunc(py * 65536.0))
+        PokeL(p + 8,  LpmT3dTrunc(pz * 65536.0))
+        PokeL(p + 12, LpmT3dTrunc(vx * 65536.0))
+        PokeL(p + 16, LpmT3dTrunc(vy * 65536.0))
+        PokeL(p + 20, LpmT3dTrunc(vz * 65536.0))
+
+      Case 1
+        arm = i & 1
+        r0 = PtclRand01()
+        rad = 0.25 + r0 * r0 * 4.35
+        a = arm * 3.1415926 + rad * 1.35 + (PtclRand01() - 0.5) * (0.42 + 0.14 * rad)
+        px = rad * LpmT3dCos(a) : pz = rad * LpmT3dSin(a)
+        py = 2.45 + px * 0.25 + pz * 0.125
+        r1 = PtclRand01()
+        If r1 < 0.32
+          tile = 5 : pSz = 0.15 + PtclRand01() * 0.11
+        ElseIf r1 < 0.72
+          tile = 4 : pSz = 0.08 + PtclRand01() * 0.06
+        ElseIf r1 < 0.92
+          tile = 6 : pSz = 0.11 + PtclRand01() * 0.08
+        Else
+          tile = 7 : pSz = 0.13 + PtclRand01() * 0.08
+        EndIf
+        If tile = 4 And r0 > 0.35
+          hue = 3                       ; glittering starlight white-blue!
+        ElseIf rad < 1.35
+          hue = 0                       ; warm golden galactic core
+        ElseIf arm = 0
+          hue = 1                       ; electric ice-cyan arm
+        Else
+          hue = 2                       ; cosmic violet-magenta arm
+        EndIf
+        maxL = 4.0 + PtclRand01() * 3.0
+        life01 = LpmT3dTrunc(PtclRand01() * 65535.0)
+        lifeStep = LpmT3dTrunc(65535.0 / maxL)
+        PokeL(p + 0,  LpmT3dTrunc(px * 65536.0))
+        PokeL(p + 4,  LpmT3dTrunc(py * 65536.0))
+        PokeL(p + 8,  LpmT3dTrunc(pz * 65536.0))
+        ; vx = dAng (turns/sec * 65536), vy = rad (Q16.16), vz = ang (0..65535)
+        PokeL(p + 12, LpmT3dTrunc(((0.45 + 1.40 / (rad + 0.55)) / 6.2831853) * 65536.0))
+        PokeL(p + 16, LpmT3dTrunc(rad * 65536.0))
+        PokeL(p + 20, LpmT3dTrunc((a / 6.2831853) * 65536.0) & $FFFF)
+
+      Case 2
+        a = PtclRand01() * 6.2831853
+        spd = 1.1 + PtclRand01() * 2.5
+        px = (PtclRand01() - 0.5) * 0.45 : py = 0.95 : pz = (PtclRand01() - 0.5) * 0.45
+        vx = spd * LpmT3dCos(a) : vz = spd * LpmT3dSin(a) : vy = 5.4 + PtclRand01() * 3.1
+        maxL = 2.6 + PtclRand01() * 2.0
+        pSz = 0.13 + PtclRand01() * 0.09 : tile = i & 7 : hue = 0
+        life01 = LpmT3dTrunc(PtclRand01() * 65535.0)
+        lifeStep = LpmT3dTrunc(65535.0 / maxL)
+        PokeL(p + 0,  LpmT3dTrunc(px * 65536.0))
+        PokeL(p + 4,  LpmT3dTrunc(py * 65536.0))
+        PokeL(p + 8,  LpmT3dTrunc(pz * 65536.0))
+        PokeL(p + 12, LpmT3dTrunc(vx * 65536.0))
+        PokeL(p + 16, LpmT3dTrunc(vy * 65536.0))
+        PokeL(p + 20, LpmT3dTrunc(vz * 65536.0))
+
+      Default
+        arm = i & 1
+        a = PtclRand01() * 6.2831853
+        rad = 0.45 + PtclRand01() * 4.10
+        px = rad * LpmT3dCos(a) : pz = rad * LpmT3dSin(a) : py = 0.30 + PtclRand01() * 4.60
+        If (i & 3) = 0
+          tile = 4 : hue = 2 : pSz = 0.08 + PtclRand01() * 0.05
+        ElseIf (i & 3) = 3
+          tile = 7 : hue = 3 : pSz = 0.11 + PtclRand01() * 0.07
+        Else
+          If (i & 3) = 1 : tile = 6 : Else : tile = i & 3 : EndIf
+          hue = arm : pSz = 0.10 + PtclRand01() * 0.07
+        EndIf
+        maxL = 2.5 + PtclRand01() * 2.5
+        life01 = LpmT3dTrunc(PtclRand01() * 65535.0)
+        lifeStep = LpmT3dTrunc(65535.0 / maxL)
+        PokeL(p + 0,  LpmT3dTrunc(px * 65536.0))
+        PokeL(p + 4,  LpmT3dTrunc(py * 65536.0))
+        PokeL(p + 8,  LpmT3dTrunc(pz * 65536.0))
+        If arm = 0
+          PokeL(p + 12,  17200)         ; +1.65 rad/s clockwise
+        Else
+          PokeL(p + 12, -17200)         ; -1.65 rad/s counter-clockwise
+        EndIf
+        PokeL(p + 16, LpmT3dTrunc(rad * 65536.0))
+        PokeL(p + 20, LpmT3dTrunc((a / 6.2831853) * 65536.0) & $FFFF)
+    EndSelect
+
+    rad8 = LpmT3dTrunc(pSz * 256.0)
+    If rad8 < 8 : rad8 = 8 : EndIf
+    PokeW(p + 24, life01 & $FFFF)
+    PokeW(p + 26, lifeStep & $FFFF)
+    PokeW(p + 28, rad8 & $FFFF)
+    PokeB(p + 30, tile & 7)
+    PokeB(p + 31, hue & 3)
+  Next
+EndProcedure
+
+; ======================================================================
+;  VR4300 MIPS64 FIXED-POINT ASSEMBLY PARTICLE PHYSICS + 128B SOA PACKER
+;  a0=stateAt, a1=soaAt, a2=n, a3=scene, a4=dtQ16, a5=animF, a6=lutAt, a7=paused
+; ======================================================================
+ProcedureNaked StepAndPackParticlesAsm(stateAt.i, soaAt.i, n.i, scene.i, dtQ16.i, animF.i, lutAt.i, paused.i)
+  ASM
+    daddiu sp, sp, -72
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sd    ra, 64(sp)
+
+    sll   s0, a0, 0                     ; s0 = sign-extended KSEG0 statePtr (+32/particle)
+    sll   s1, a1, 0                     ; s1 = sign-extended KSEG0 soaBlockBase (+128/8 particles)
+    daddu s2, zero, zero                ; s2 = i
+    daddu s3, a2, zero                  ; s3 = n
+    daddu s4, a3, zero                  ; s4 = scene (0..3)
+    daddu s5, a4, zero                  ; s5 = dtQ16
+    sll   s7, a6, 0                     ; s7 = sign-extended KSEG0 lutAt (+0 sinLUT, +2048 colorLUT, +6144 rng)
+    lw    s6, 6144(s7)                  ; s6 = persistent Xorshift32 RNG
+
+    blez  s3, sp_done
+    nop
+
+sp_loop:
+    lw    t0, 0(s0)                     ; t0 = x (Q16.16)
+    lw    t1, 4(s0)                     ; t1 = y (Q16.16)
+    lw    t2, 8(s0)                     ; t2 = z (Q16.16)
+    lhu   t3, 24(s0)                    ; t3 = life01 (0..65535)
+
+    bne   a7, zero, sp_pack             ; paused -> skip physics!
+    nop
+
+    ; Advance life01 += (lifeStep * dtQ16) >> 16
+    lhu   v0, 26(s0)
+    mult  v0, s5
+    mflo  v0
+    srl   v0, v0, 16
+    addu  t3, t3, v0
+
+    ; Dispatch by scene (0, 1, 2, 3)
+    beq   s4, zero, sp_s0
+    ori   v0, zero, 1
+    beq   s4, v0, sp_s1
+    ori   v0, zero, 2
+    beq   s4, v0, sp_s2
+    nop
+    j     sp_s3
+    nop
+
+    ; ---------------- SCENE 0: INFERNO BRAZIER VORTEX ----------------
+sp_s0:
+    srl   v0, t3, 16
+    bne   v0, zero, sp_s0_respawn
+    nop
+    ; Swirl acceleration: ax = -1.25*z - 0.25*x, az = +1.25*x - 0.25*z
+    lw    a0, 12(s0)                    ; vx
+    lw    a1, 16(s0)                    ; vy
+    lw    a2, 20(s0)                    ; vz
+
+    subu  v0, zero, t2
+    sra   v1, t2, 2
+    subu  v0, v0, v1
+    sra   v1, t0, 2
+    subu  v0, v0, v1                    ; v0 = ax
+    sra   v0, v0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a0, a0, v0                    ; vx += ax * dt
+
+    sra   v1, t0, 2
+    addu  v0, t0, v1
+    sra   v1, t2, 2
+    subu  v0, v0, v1                    ; v0 = az
+    sra   v0, v0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0                    ; vz += az * dt
+
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t0, t0, v0                    ; x += vx * dt
+
+    sra   v0, a1, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0                    ; y += vy * dt
+
+    sra   v0, a2, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t2, t2, v0                    ; z += vz * dt
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a2, 20(s0)
+    sh    t3, 24(s0)
+    j     sp_pack
+    nop
+
+sp_s0_respawn:
+    ; Inline Xorshift32 PRNG -> s6
+    sll   v0, s6, 13
+    xor   s6, s6, v0
+    srl   v0, s6, 17
+    xor   s6, s6, v0
+    sll   v0, s6, 5
+    xor   s6, s6, v0
+
+    andi  a0, s6, 1023                  ; angIdx
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a1, 0(v0)                     ; a1 = sinA (Q15)
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a2, 0(v0)                     ; a2 = cosA (Q15)
+
+    lbu   a3, 31(s0)                    ; hue (0=flame, 1=spark, 2=smoke)
+    addu  t3, zero, zero                ; life01 = 0
+    bne   a3, zero, sp_s0_r_other
+    nop
+    ; Hue 0: swirling flame at brazier
+    srl   v0, s6, 10
+    andi  v0, v0, 0x7FFF                ; 0..0.50 (Q16.16)
+    addiu a0, v0, 9175                  ; rad = 0.14..0.64
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11                    ; x = rad * cosA
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11                    ; z = rad * sinA
+    srl   v0, s6, 18
+    andi  v0, v0, 0x3FFF                ; 0..0.25
+    lui   t1, 1                         ; 65536 (1.0)
+    addiu t1, t1, -9830                 ; 0.85
+    addu  t1, t1, v0                    ; y = 0.85..1.10
+    subu  v0, zero, a1
+    sll   v0, v0, 2                     ; vx = -sinA * 2.0
+    sll   v1, a2, 2                     ; vz =  cosA * 2.0
+    srl   a4, s6, 12
+    andi  a4, a4, 0xFFFF                ; 0..1.0
+    lui   a0, 2                         ; 2.0
+    addu  a0, a0, a4                    ; vy = 2.0..3.0
+    j     sp_s0_r_store
+    nop
+
+sp_s0_r_other:
+    ori   v0, zero, 1
+    bne   a3, v0, sp_s0_r_smoke
+    nop
+    ; Hue 1: golden embers orbiting wider around sanctuary
+    srl   v0, s6, 10
+    andi  v0, v0, 0xFFFF
+    sll   v0, v0, 2                     ; 0..4.0
+    lui   a0, 1
+    addiu a0, a0, -22938                ; 0.65
+    addu  a0, a0, v0                    ; rad = 0.65..4.65
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11
+    srl   v0, s6, 16
+    andi  v0, v0, 0xFFFF                ; 0..1.0
+    addiu t1, v0, 22938                 ; y = 0.35..1.35
+    subu  v0, zero, a1
+    sll   v0, v0, 2                     ; vx
+    sll   v1, a2, 2                     ; vz
+    srl   a4, s6, 14
+    andi  a4, a4, 0xFFFF
+    lui   a0, 1
+    addu  a0, a0, a4                    ; vy = 1.0..2.0
+    j     sp_s0_r_store
+    nop
+
+sp_s0_r_smoke:
+    ; Hue 2: rising smoke wisps
+    srl   v0, s6, 10
+    andi  v0, v0, 0xBFFF                ; 0..0.75
+    addiu a0, v0, 13107                 ; rad = 0.20..0.95
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11
+    srl   v0, s6, 16
+    andi  v0, v0, 0x7FFF                ; 0..0.5
+    lui   t1, 2
+    addiu t1, t1, -19660                ; 1.70
+    addu  t1, t1, v0
+    sra   v0, a2, 1                     ; gentle drift vx
+    sra   v1, a1, 1                     ; gentle drift vz
+    lui   a0, 1
+    addiu a0, a0, 19660                 ; vy = 1.3
+
+sp_s0_r_store:
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    v0, 12(s0)
+    sw    a0, 16(s0)
+    sw    v1, 20(s0)
+    sh    zero, 24(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 1: COSMIC SPIRAL GALAXY ----------------
+sp_s1:
+    andi  t3, t3, 0xFFFF
+    sh    t3, 24(s0)
+    lw    a0, 12(s0)                    ; dAng
+    lw    a1, 16(s0)                    ; rad (Q16.16)
+    lw    a2, 20(s0)                    ; ang (0..65535)
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0
+    andi  a2, a2, 0xFFFF
+    sw    a2, 20(s0)
+
+    srl   a0, a2, 6                     ; idx (0..1023)
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a3, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a4, 0(v0)                     ; cosA
+
+    sra   v1, a1, 4
+    mult  v1, a4
+    mflo  t0
+    sra   t0, t0, 11                    ; x = rad * cosA
+    mult  v1, a3
+    mflo  t2
+    sra   t2, t2, 11                    ; z = rad * sinA
+
+    ; Tilted 3D galactic disk: y = 2.45 + 0.25*x + 0.125*z + thickness
+    lui   t1, 2
+    ori   t1, t1, 29491                 ; 2.45 * 65536 = 160563
+    sra   v0, t0, 2
+    addu  t1, t1, v0
+    sra   v0, t2, 3
+    addu  t1, t1, v0
+    andi  v0, s2, 15
+    addiu v0, v0, -8
+    sll   v0, v0, 11                    ; +-0.25 galactic disk thickness
+    addu  t1, t1, v0
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 2: CRYSTAL SPARK FOUNTAIN (GRAVITY + BOUNCE!) ----------------
+sp_s2:
+    srl   v0, t3, 16
+    bne   v0, zero, sp_s2_respawn
+    nop
+    lw    a0, 12(s0)                    ; vx
+    lw    a1, 16(s0)                    ; vy
+    lw    a2, 20(s0)                    ; vz
+
+    ; vy -= 9.8 * dt (9.8 * 65536 >> 4 = 40141)
+    ori   v0, zero, 40141
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    subu  a1, a1, v0
+
+    sra   v0, a1, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0                    ; y += vy * dt
+
+    ; Elastic floor bounce at y < 0.10 (6554)
+    slti  v0, t1, 6554
+    beq   v0, zero, sp_s2_nobounce
+    nop
+    ori   t1, zero, 6554
+    ; vy = -(vy * 42 >> 6), vx = vx * 54 >> 6, vz = vz * 54 >> 6
+    sra   v0, a1, 6
+    ori   v1, zero, 42
+    mult  v0, v1
+    mflo  v0
+    subu  a1, zero, v0
+    sra   v0, a0, 6
+    ori   v1, zero, 54
+    mult  v0, v1
+    mflo  a0
+    sra   v0, a2, 6
+    mult  v0, v1
+    mflo  a2
+
+sp_s2_nobounce:
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t0, t0, v0                    ; x += vx * dt
+
+    sra   v0, a2, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t2, t2, v0                    ; z += vz * dt
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a1, 16(s0)
+    sw    a2, 20(s0)
+    sh    t3, 24(s0)
+    j     sp_pack
+    nop
+
+sp_s2_respawn:
+    sll   v0, s6, 13
+    xor   s6, s6, v0
+    srl   v0, s6, 17
+    xor   s6, s6, v0
+    sll   v0, s6, 5
+    xor   s6, s6, v0
+
+    andi  a0, s6, 1023
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a1, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a2, 0(v0)                     ; cosA
+
+    ; Launch speed spd = 1.1..3.5 (Q16.16)
+    srl   v0, s6, 10
+    andi  v0, v0, 0xFFFF
+    sll   v0, v0, 1                     ; 0..2.0
+    lui   a3, 1
+    addiu a3, a3, 6554                  ; 1.1
+    addu  a3, a3, v0                    ; spd = 1.1..3.1
+    sra   v1, a3, 4
+    mult  v1, a2
+    mflo  a0
+    sra   a0, a0, 11                    ; vx = spd * cosA
+    mult  v1, a1
+    mflo  a2
+    sra   a2, a2, 11                    ; vz = spd * sinA
+
+    ; vy = 5.4..8.4
+    srl   v0, s6, 14
+    andi  v0, v0, 0xFFFF
+    sll   v1, v0, 1
+    addu  v0, v0, v1                    ; 0..3.0
+    lui   a1, 5
+    ori   a1, a1, 26214                 ; 5.4
+    addu  a1, a1, v0
+
+    ; x, z in +-0.22, y = 0.95
+    sra   t0, a0, 4
+    sra   t2, a2, 4
+    lui   t1, 1
+    addiu t1, t1, -3277                 ; 0.95
+    addu  t3, zero, zero
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a1, 16(s0)
+    sw    a2, 20(s0)
+    sh    zero, 24(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 3: 2,048 HYPER-VORTEX STORM ----------------
+sp_s3:
+    andi  t3, t3, 0xFFFF
+    sh    t3, 24(s0)
+    lw    a0, 12(s0)                    ; dAng (+-17200)
+    lw    a1, 16(s0)                    ; rad
+    lw    a2, 20(s0)                    ; ang
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0
+    andi  a2, a2, 0xFFFF
+    sw    a2, 20(s0)
+
+    srl   a0, a2, 6
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a3, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a4, 0(v0)                     ; cosA
+
+    sra   v1, a1, 4
+    mult  v1, a4
+    mflo  t0
+    sra   t0, t0, 11                    ; x
+    mult  v1, a3
+    mflo  t2
+    sra   t2, t2, 11                    ; z
+
+    ; y += 0.95 * dt (0.95 * 65536 >> 4 = 3891); wrap > 5.0 (327680) by -4.7 (308019)
+    ori   v0, zero, 3891
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0
+    lui   v1, 5                         ; 327680
+    slt   v0, v1, t1
+    beq   v0, zero, sp_s3_yok
+    nop
+    lui   v1, 4
+    ori   v1, v1, 45875                 ; 308019 (4.7)
+    subu  t1, t1, v1
+sp_s3_yok:
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+
+    ; ---------------- PACK DIRECTLY INTO 128-BYTE RSP SOA BLOCK! ----------------
+sp_pack:
+    andi  v0, s2, 7                     ; lane = i & 7
+    bne   v0, zero, sp_no_cde
+    nop
+    ; Lane 0: Create Dirty Exclusive for all 8 lines (128 B) — ZERO RDRAM read-allocate fills!
+    cache 0xD, 0(s1)
+    cache 0xD, 16(s1)
+    cache 0xD, 32(s1)
+    cache 0xD, 48(s1)
+    cache 0xD, 64(s1)
+    cache 0xD, 80(s1)
+    cache 0xD, 96(s1)
+    cache 0xD, 112(s1)
+sp_no_cde:
+    sll   t8, v0, 1                     ; lane * 2
+    sll   t9, v0, 2                     ; lane * 4
+    daddu a0, s1, t8                    ; a0 = soaBlockBase + lane*2
+    daddu a1, s1, t9                    ; a1 = soaBlockBase + lane*4
+
+    sra   v0, t0, 8
+    sh    v0, 0(a0)                     ; SOA +0: X (s7.8)
+    sra   v0, t1, 8
+    sh    v0, 16(a0)                    ; SOA +16: Y (s7.8)
+    sra   v0, t2, 8
+    sh    v0, 32(a0)                    ; SOA +32: Z (s7.8)
+
+    lh    v1, 28(s0)                    ; base rad (Q8.8)
+    lbu   a2, 31(s0)                    ; hue (0..3)
+    srl   a3, t3, 8
+    andi  a3, a3, 255                   ; frac8 (0..255)
+
+    ; Scene 0 flame grows gently as it rises: rad * (192 + frac8/2) >> 8
+    bne   s4, zero, sp_sz_ok
+    nop
+    bne   a2, zero, sp_sz_ok
+    nop
+    srl   v0, a3, 1
+    addiu v0, v0, 192
+    mult  v1, v0
+    mflo  v1
+    sra   v1, v1, 8
+sp_sz_ok:
+    sh    v1, 48(a0)                    ; SOA +48: SZ (Q8.8)
+
+    ; Fast 1-load RGBA color/alpha LUT lookup: lutAt + 2048 + hue*1024 + frac8*4!
+    sll   v0, a2, 10
+    sll   v1, a3, 2
+    addu  v0, v0, v1
+    daddu v0, s7, v0
+    lw    v0, 2048(v0)
+    sw    v0, 64(a1)                    ; SOA +64: RGBA32!
+
+    ; Animated sprite tile + organic horizontal mirror bit!
+    lbu   a4, 30(s0)                    ; tile (0..7)
+    bne   s4, zero, sp_anim_s3
+    nop
+    bne   a2, zero, sp_tile_ok
+    nop
+    addu  a4, a4, a5                    ; Scene 0 flame 4-frame animation
+    andi  a4, a4, 3
+    j     sp_tile_ok
+    nop
+sp_anim_s3:
+    ori   v0, zero, 3
+    bne   s4, v0, sp_tile_ok
+    nop
+    slti  v0, a4, 4
+    beq   v0, zero, sp_tile_ok
+    nop
+    addu  a4, a4, a5                    ; Scene 3 energy 4-frame animation
+    andi  a4, a4, 3
+sp_tile_ok:
+    andi  v0, a4, 3
+    sll   v0, v0, 25                    ; ((tile & 3) * 512) << 16
+    srl   v1, a4, 2
+    andi  v1, v1, 1
+    sll   v1, v1, 9                     ; ((tile >> 2) & 1) * 512
+    srl   a0, a5, 2
+    addu  a0, a0, s2
+    andi  a0, a0, 1                     ; mirror bit
+    or    v0, v0, v1
+    or    v0, v0, a0
+    sw    v0, 96(a1)                    ; SOA +96: (s0 << 16) | t0 | mir!
+
+    daddiu s0, s0, 32
+    addiu s2, s2, 1
+    andi  v0, s2, 7
+    bne   v0, zero, sp_next
+    nop
+    ; Block complete: flush all 8 lines (128 B) straight to RDRAM while hot in L1!
+    cache 0x19, 0(s1)
+    cache 0x19, 16(s1)
+    cache 0x19, 32(s1)
+    cache 0x19, 48(s1)
+    cache 0x19, 64(s1)
+    cache 0x19, 80(s1)
+    cache 0x19, 96(s1)
+    cache 0x19, 112(s1)
+    daddiu s1, s1, 128                  ; advance SOA block every 8 particles!
+sp_next:
+    slt   v0, s2, s3
+    bne   v0, zero, sp_loop
+    nop
+
+sp_done:
+    sw    s6, 6144(s7)                  ; save updated PRNG state
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    ld    ra, 64(sp)
+    jr    ra
+    daddiu sp, sp, 72
+  EndASM
+EndProcedure
+
+Procedure UpdateAndPackParticles(dt.f, soaAt.i)
+  Protected n.i = ptclCount & ~7
+  Protected dtQ16.i = LpmT3dTrunc(dt * 65536.0)
+  Protected animF.i = LpmT3dTrunc(animSec * 12.0)
+  If dtQ16 < 200 : dtQ16 = 200 : EndIf
+  If dtQ16 > 6554 : dtQ16 = 6554 : EndIf
+  StepAndPackParticlesAsm(#PTCL_STATE_AT, soaAt, n, curScene, dtQ16, animF, #PTCL_LUT_AT, simPaused)
+EndProcedure
+
+; ======================================================================
+;  HUD & CONTROLS
+; ======================================================================
+Procedure.i FrLitAt()
+  ProcedureReturn #FR_LIT_BASE + stateSlot * $400
+EndProcedure
+
+Procedure.i ObjDynAt()
+  ProcedureReturn #OBJ_DYN_BASE + stateSlot * 256
+EndProcedure
+
+Procedure.i UboAt()
+  ProcedureReturn #UBO_BASE_AT + stateSlot * 256
+EndProcedure
+
+Procedure SetObjSRT(objAt.i, sx.f, sy.f, sz.f, rx.f, ry.f, rz.f, tx.f, ty.f, tz.f)
+  srtBuf(0) = sx : srtBuf(1) = sy : srtBuf(2) = sz
+  srtBuf(3) = rx : srtBuf(4) = ry : srtBuf(5) = rz
+  srtBuf(6) = tx : srtBuf(7) = ty : srtBuf(8) = tz
+  LpmT3dObjectSRT(objAt, @srtBuf(0))
+EndProcedure
+
+Procedure.s FmtTenths(v10.i)
+  Protected whole.i = v10 / 10, frac.i = v10 % 10
+  If frac < 0 : frac = -frac : EndIf
+  ProcedureReturn Str(whole) + "." + Str(frac)
+EndProcedure
+
+Procedure DrawHudPanel(x0.i, y0.i, x1.i, y1.i, r.i, g.i, b.i, br.i, bg.i, bb.i)
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(r, g, b, 255)
+  LpmRdpFillRect(x0, y0, x1, y1)
+  LpmRdpFillColour(br, bg, bb, 255)
+  LpmRdpFillRect(x0, y0, x1, y0 + 1)
+  LpmRdpFillRect(x0, y1 - 1, x1, y1)
+EndProcedure
+
+Procedure EnsureHudBlocks()
+  Protected v.i, title.s
+  If hudBlkReady Or hudFont = 0 : ProcedureReturn : EndIf
+  hudBlkReady = 1
+  For v = 0 To 3
+    If LpmRdpBlockBegin(#HUD_BLK_AT + v * #HUD_BLK_SZ, #HUD_BLK_SZ)
+      LpmRdpDepth(#LPM_Z_OFF)
+      DrawHudPanel(0, 0, 218, #Y_TOP, 8, 12, 24, 70, 175, 235)
+      DrawHudPanel(218, 0, #W, #Y_TOP, 8, 14, 22, 80, 235, 165)
+      DrawHudPanel(0, #Y_BOT, #W, #H, 8, 12, 24, 70, 150, 215)
+      LpmTextMode()
+      Select v
+        Case 0 : title = "LibPureMetal64  INFERNO VORTEX"
+        Case 1 : title = "LibPureMetal64  SPIRAL GALAXY"
+        Case 2 : title = "LibPureMetal64  CRYSTAL FOUNTAIN"
+        Default : title = "LibPureMetal64  2048 STORM TEST"
+      EndSelect
+      LpmFontStyle(hudFont, 0, $E8F8FFFF, 0, 0, 0)
+      LpmTextPrint(hudFont, 8, 3, title)
+      LpmFontStyle(hudFont, 0, $9ABAE0FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 10, #Y_BOT + 7, "Stick:Cam  Z:Scene  L/R:Count  B:Pause  START:Reset")
+      hudBlk(v) = LpmRdpBlockEnd()
+    EndIf
+  Next
+EndProcedure
+
+Procedure ResetDefaults()
+  curScene = 0 : sceneManual = 0 : countManual = 0 : camManual = 0 : simPaused = 0
+  camYaw = 0.35 : camPitch = 0.28 : camDist = 7.20 : bezInit = 0 : bezLegCount = 0
+  InitSceneParticles(0)
+EndProcedure
+
+Procedure HandleInput()
+  Protected pr.i, sx.i, sy.i
+  LpmPadRead()
+  pr = LpmPadPressed(0)
+  sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+  If sx > 12 Or sx < -12 Or sy > 12 Or sy < -12
+    camManual = 1
+    camYaw = camYaw + sx * 0.025 * lastDtSec
+    camPitch = camPitch + sy * 0.017 * lastDtSec
+    If camPitch < 0.08 : camPitch = 0.08 : EndIf
+    If camPitch > 1.15 : camPitch = 1.15 : EndIf
+  EndIf
+  If (pr & #LPM_PAD_Z) Or (pr & #LPM_PAD_A)
+    curScene = (curScene + 1) & 3 : sceneManual = 1
+  EndIf
+  If pr & #LPM_PAD_R
+    countManual = 1
+    ptclCount = ptclCount + 256
+    If ptclCount > #MAX_PTCLS : ptclCount = #MAX_PTCLS : EndIf
+  EndIf
+  If pr & #LPM_PAD_L
+    countManual = 1
+    ptclCount = ptclCount - 256
+    If ptclCount < 256 : ptclCount = 256 : EndIf
+  EndIf
+  If pr & #LPM_PAD_B : simPaused = simPaused ! 1 : EndIf
+  If pr & #LPM_PAD_LEFT : ResetDefaults() : EndIf
+  If pr & #LPM_PAD_START : ResetDefaults() : EndIf
+EndProcedure
+
+; ======================================================================
+;  RENDER ONE COMPLETE 3D + TEXTURED PARTICLES FRAME
+; ======================================================================
+Procedure.i RenderFrame(f.i, showHud.i)
+  Protected fb.i, t0.i, t1.i, t2.i, dtUs.i
+  Protected dtSec.d, ex.d, ey.d, ez.d, lx.d, ly.d, lz.d, u.d, s.d
+  Protected frLit.i, objDyn.i, ubo.i, soaAt.i, rdpOutPhys.i
+  Protected texH.i, sprH.i, fps10.i, line2.s, fpsStr.s
+
+  If sceneInited <> curScene : InitSceneParticles(curScene) : EndIf
+
+  fb = LpmDisplayGet()
+  t0 = LpmCpuCount()
+  If prevFrameTick <> 0
+    tTotalUs = (((t0 - prevFrameTick) & $FFFFFFFF) * 64) / 3000
+    If tTotalUs > 3000 And tTotalUs < 500000 : smoothTotUs = (smoothTotUs * 7 + tTotalUs) / 8 : EndIf
+    dtUs = tTotalUs
+    If dtUs < 4000 : dtUs = 4000 : EndIf
+    If dtUs > 100000 : dtUs = 100000 : EndIf
+  Else
+    dtUs = 16667
+  EndIf
+  prevFrameTick = t0
+
+  dtSec = dtUs / 1000000.0
+  lastDtSec = dtSec
+  If simPaused = 0 : animSec = animSec + dtSec : EndIf
+
+  ; ---- Camera: Procedural outer-scene C1 cubic Bezier fly-around ----
+  If camManual = 0
+    If bezInit = 0 : BezierNextSegment() : EndIf
+    If simPaused = 0
+      bezU = bezU + dtSec / bezDur
+      While bezU >= 1.0
+        bezU = bezU - 1.0
+        bezLegCount = bezLegCount + 1
+        BezierNextSegment()
+      Wend
+    EndIf
+    u = bezU
+    ex = EvalBezier3(bezP0x, bezC1x, bezC2x, bezP3x, u)
+    ey = EvalBezier3(bezP0y, bezC1y, bezC2y, bezP3y, u)
+    ez = EvalBezier3(bezP0z, bezC1z, bezC2z, bezP3z, u)
+    ; Keep camera strictly outside the 4 corner stone pillars (+-4.20, +-4.20) so no pillar ever blocks the lens!
+    If ey < 4.95
+      Protected pax.d = ex, paz.d = ez, pdx.d, pdz.d, pr.d, psc.d
+      If pax < 0.0 : pax = -pax : EndIf
+      If paz < 0.0 : paz = -paz : EndIf
+      pdx = pax - 4.20 : pdz = paz - 4.20
+      If pdx < 0.0 : pdx = -pdx : EndIf
+      If pdz < 0.0 : pdz = -pdz : EndIf
+      If pdx < 1.95 And pdz < 1.95
+        pr = LpmT3dSqrt(ex * ex + ez * ez)
+        If pr > 0.1
+          psc = 8.40 / pr
+          ex = ex * psc : ez = ez * psc
+        EndIf
+      EndIf
+    EndIf
+    s = u * u * (3.0 - 2.0 * u)
+    lx = bezL0x + (bezL3x - bezL0x) * s
+    ly = bezL0y + (bezL3y - bezL0y) * s
+    lz = bezL0z + (bezL3z - bezL0z) * s
+  Else
+    ex = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camYaw)
+    ey = 1.85 + camDist * LpmT3dSin(camPitch)
+    ez = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camYaw)
+    lx = 0.0 : ly = 2.00 : lz = 0.0
+  EndIf
+
+  stateSlot = (stateSlot + 1) % 3
+  frLit = FrLitAt() : objDyn = ObjDynAt() : ubo = UboAt()
+  soaAt = #PTCL_SOA_BASE + stateSlot * #PTCL_SOA_STRIDE
+  rdpOutPhys = (#PTCL_RDP_BASE + stateSlot * #PTCL_RDP_STRIDE) & $7FFFFF
+
+  ; ---- Step 1: VR4300 3D Particle Physics & SOA Pack ----
+  UpdateAndPackParticles(dtSec, soaAt)
+  t1 = LpmCpuCount()
+
+  ; ---- Step 2: Camera & Lit 3D Temple Shrine (writes 16-bit Z-buffer!) ----
+  LpmT3dViewport(0, 0, #W, #H)
+  LpmT3dPerspective(#M_PROJ, 52.0, 320.0 / 240.0, 0.5, 44.0)
+  LpmT3dLookAt(#M_VIEW, ex, ey, ez, lx, ly, lz, 0.0, 1.0, 0.0)
+  WriteParticleUbo(ubo)
+
+  LpmT3dFlags(#T3D_F_LIGHT | #T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dAmbient(0.28, 0.30, 0.42)
+  LpmT3dEmissive(0, 0, 0)
+  If curScene = 0
+    LpmT3dLightDir(0, 0.25, 0.85, 0.45, 0.88, 0.56, 0.28, 0.0, 0.0, 0.0)
+  ElseIf curScene = 1
+    LpmT3dLightDir(0, 0.35, 0.85, 0.40, 0.45, 0.72, 0.95, 0.0, 0.0, 0.0)
+  Else
+    LpmT3dLightDir(0, 0.40, 0.90, 0.45, 0.75, 0.80, 0.90, 0.0, 0.0, 0.0)
+  EndIf
+  LpmT3dLights(1)
+  LpmT3dFrame(frLit, #M_PROJ, #M_VIEW)
+
+  SetObjSRT(objDyn, 1.0, 1.0, 1.0, 0.20 * LpmT3dSin(animSec * 1.1), animSec * 1.25, 0.15 * LpmT3dCos(animSec * 0.9), 0.0, 2.15 + 0.22 * LpmT3dSin(animSec * 1.6), 0.0)
+
+  LpmRdpAttach(fb)
+  LpmRdpScissor(0, #Y_TOP, #W, #Y_BOT)
+  LpmRdpZBuffer(#ZBUF_AT)
+  LpmRdpZClear()
+  LpmRdpModeFill(0)
+  LpmRdpFillColour(6, 9, 20, 255)
+  LpmRdpFillRect(0, #Y_TOP, #W, #Y_BOT)
+
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+
+  ; Draw carved stone brazier & 4 corner columns (solid Z occlusion for particles!)
+  texH = LpmRdpLoadTexture(#TEX_STONE_AT, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(texH) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, frLit, #OBJ_STATIC_AT, meshBrazier) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, frLit, #OBJ_STATIC_AT, meshPillars) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; Draw levitating crystal obelisk
+  texH = LpmRdpLoadTexture(#TEX_CRYSTAL_AT, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(texH) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, frLit, objDyn, meshCrystal) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; Draw tiled sanctuary floor
+  texH = LpmRdpLoadTexture(#TEX_FLOOR_AT, 32, 32, #LPM_TEX_RGBA16)
+  LpmT3dTexture(texH) : LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, frLit, #OBJ_STATIC_AT, meshFloor) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dTexture(0)
+
+  ; ---- Step 3: Custom 128-bit RSP VU Textured Particle Engine (#CMD_DRAW_PARTICLES)! ----
+  If curScene = 2
+    sprH = LpmRdpLoadTexture(#SPR_RGBA16_AT, 64, 32, #LPM_TEX_RGBA16)
+  Else
+    sprH = LpmRdpLoadTexture(#SPR_IA16_AT, 64, 32, #LPM_TEX_IA16)
+  EndIf
+  LpmRdpModeOneCycle(0)               ; 1-cycle textured with persp_tex_en=0 (required for TEXTURE_RECTANGLE!)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  ; RGB = TEX0 * PRIM, Alpha = TEX0.A * PRIM.A
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  If curScene = 2
+    ; Scene 2 RGBA16 opaque gems: alpha-cutout with ZERO framebuffer read-modify-write blend (~2x RDP fillrate!)
+    LpmRdpAlphaCompare(128)
+    LpmRdpBlender(0)
+  Else
+    ; Scenes 0, 1, 3 IA16 volumetric fire/nebula/storm: clamp-safe alpha blend + corner cull
+    LpmRdpAlphaCompare(26)
+    LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  EndIf
+  LpmRdpDepth(#LPM_Z_TEST)            ; Z-test against 3D temple without Z-write!
+  LpmRdpPrimDepth(0)                  ; enable per-particle SET_PRIM_DEPTH!
+  LpmRspqRdpFlush(rq)                 ; strictly flush RDP setup through rspq before RSP RspqRdpHand!
+
+  ; Queue 128-bit RSP VU particle pass (hands directly to RDP via RspqRdpHand!)
+  ; Note: LpmRdpLoadTexture handle encodes (gen << 3) | (tile + 1), so tile = (sprH & 7) - 1!
+  LpmRspqCmd7(rq, #CMD_DRAW_PARTICLES, soaAt & $7FFFFF, ptclCount >> 3, ubo & $7FFFFF, rdpOutPhys, (sprH & 7) - 1, #Y_TOP, #Y_BOT)
+
+  ; Restore clean RDP state for HUD after particles!
+  LpmRdpSyncPipe()
+  LpmRdpPrimDepth(-1)
+  LpmRdpBlender(0)
+  LpmRdpAlphaCompare(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpScissor(0, 0, #W, #H)
+
+  ; ---- Step 4: Crisp Outlined Lato HUD + Live Particle & FPS Counter ----
+  If showHud And hudFont
+    EnsureHudBlocks()
+    If hudBlk(curScene & 3)
+      LpmRdpBlockRun(hudBlk(curScene & 3))
+      LpmRdpKick()
+    EndIf
+    fps10 = 10000000 / (smoothTotUs + 1)
+    If fps10 > 600 : fps10 = 600 : EndIf
+    Protected visNow.i = PeekL(#PTCL_STATS_AT) & $FFFF
+    If visNow > ptclCount : visNow = ptclCount : EndIf
+    LpmFontStyle(hudFont, 0, $A8D2F8FF, 0, 0, 0)
+    line2 = Str(visNow) + "/" + Str(ptclCount) + " PTCLS  " + FmtTenths(smoothTotUs / 100) + "ms"
+    LpmTextPrint(hudFont, 8, 16, line2)
+    If fpsFont
+      fpsStr = FmtTenths(fps10) + " FPS"
+      LpmTextPrint(fpsFont, 226, 5, fpsStr)
+    EndIf
+  EndIf
+
+  LpmRdpDetachShow(fb)
+  t2 = LpmCpuCount()
+
+  tPhysUs = (((t1 - t0) & $FFFFFFFF) * 64) / 3000
+  tDrawUs = (((t2 - t1) & $FFFFFFFF) * 64) / 3000
+  If tTotalUs = 0 : tTotalUs = (((t2 - t0) & $FFFFFFFF) * 64) / 3000 : EndIf
+  ProcedureReturn fb
+EndProcedure
+
+; ======================================================================
+;  EXPANSION PAK GUARD (shows clean message on 4 MB consoles)
+; ======================================================================
+Procedure RequireExpansionPak()
+  Protected fb.i
+  If LpmMemorySize() >= $800000 : ProcedureReturn : EndIf
+  If LpmDisplayInit(#W, #H, 16, 2, #LPM_VI_DEFAULT, #LPM_TV_AUTO)
+    LpmRdpInit()
+    fb = LpmDisplayGet()
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(0)
+    LpmRdpFillColour(12, 16, 30, 255)
+    LpmRdpFillRect(0, 0, #W, #H)
+    If hudFont
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      LpmFontStyle(hudFont, 0, $FFD868FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 160, 106, "EXPANSION PAK REQUIRED (8 MB)")
+      LpmFontStyle(hudFont, 0, $C8DCF8FF, 0, 0, 0)
+      LpmTextPrint(hudFont, 160, 124, "Please install a Nintendo 64 Expansion Pak.")
+    EndIf
+    LpmRdpDetachShow(fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+; ======================================================================
+;  MAIN ENTRY
+; ======================================================================
+Procedure Main()
+  Protected fbytes.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmInterruptsOn()
+
+  ; Load Lato 11 HUD font first (lives in low 4 MB) so Expansion Pak guard can display text if needed
+  fbytes = (LpmCartFileLen(1) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_HUD_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(1), #FONT_HUD_AT, fbytes))
+    hudFont = LpmFontLoad(#FONT_HUD_AT, fbytes)
+    If hudFont : LpmFontOutline(hudFont, 0, $060A14E8) : EndIf
+  EndIf
+  RequireExpansionPak()
+
+  LpmDisplayMemory(#DSP_LO, #DSP_HI, #DSP_HI_LO, #DSP_HI_HI)
+  LpmDisplaySpread(1)
+  If LpmDisplayInit(#W, #H, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO) = 0
+    Repeat : ForEver
+  EndIf
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmPadScan()
+
+  rq = LpmRspqProgram(LpmCartFile(0), #RSP_PROG_AT)
+  If rq = 0
+    Repeat : ForEver
+  EndIf
+  LpmT3dRdpBuffers(#RQ_BUFS_AT, $20000)
+  LpmT3dWork(#T3D_WORK_AT, #T3D_WORK_SZ)
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+
+  fbytes = (LpmCartFileLen(2) + 7) & ~7
+  If fbytes > 0 And fbytes <= #FONT_FPS_ROOM
+    LpmPiWait(LpmPiRead(LpmCartFile(2), #FONT_FPS_AT, fbytes))
+    fpsFont = LpmFontLoad(#FONT_FPS_AT, fbytes)
+    If fpsFont
+      LpmFontStyle(fpsFont, 0, $7EFFB8FF, 0, 0, 0)
+      LpmFontOutline(fpsFont, 0, $041010F0)
+    EndIf
+  EndIf
+
+  ; DMA-load 4 KB TMEM sprite sheets (64x32 IA16 & RGBA16) and 2 KB 3D shrine textures
+  LpmPiWait(LpmPiRead(LpmCartFile(3), #SPR_IA16_AT,    4096))
+  LpmPiWait(LpmPiRead(LpmCartFile(4), #SPR_RGBA16_AT,  4096))
+  LpmPiWait(LpmPiRead(LpmCartFile(5), #TEX_FLOOR_AT,   2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(6), #TEX_STONE_AT,   2048))
+  LpmPiWait(LpmPiRead(LpmCartFile(7), #TEX_CRYSTAL_AT, 2048))
+
+  ; Build procedural 3D sanctuary meshes
+  meshFloor   = BuildFloorMesh(#M_FLOOR_AT)
+  meshBrazier = BuildBrazierMesh(#M_BRAZIER_AT)
+  meshPillars = BuildPillarsMesh(#M_PILLARS_AT)
+  meshCrystal = BuildCrystalMesh(#M_CRYSTAL_AT)
+
+  LpmT3dIdentity(#M_MOD)
+  LpmT3dObject(#OBJ_STATIC_AT, #M_MOD)
+  InitSinCosLut()
+
+  camRng = (LpmCpuCount() ! $5A3C96E1) & $FFFFFFFF
+  If camRng = 0 : camRng = $2468ACE1 : EndIf
+  frame = 0
+  Repeat
+    HandleInput()
+    If sceneManual = 0
+      curScene = (bezLegCount / 2) & 3
+    EndIf
+    RenderFrame(frame, 1)
+    frame = frame + 1
+  ForEver
+EndProcedure
+
+Main()
