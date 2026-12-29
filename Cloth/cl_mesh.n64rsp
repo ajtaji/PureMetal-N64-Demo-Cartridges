@@ -1,0 +1,430 @@
+; ======================================================================
+;  cl_mesh.n64rsp - a cloth's points become its mesh: places, normals, bounds, and the strain as colours when it is asked for
+; ======================================================================
+;  THE COMMAND #CL_CMD_MESH: RspqArg(0) the cloth's numbers (cl_ids.pmi lists them), RspqArg(1) where the clock at its start
+;  and at its end goes, 8 bytes; both physical.
+;
+;  THE NORMAL of a point is the cross product of the way from its left neighbour to its right one and the way from the row above to
+;  the row below, made one unit long with the RSP's table of inverse square roots. At an edge the point itself stands for the
+;  neighbour that is not there. The normals go into the mesh, for the light, and into a field of their own, for the wind (cl_step.n64rsp).
+;  THE MESH is the library's (lpm_mesh made it, with its triangles and its S, T): vertices in groups of eight. A strip of the cloth is
+;  16 columns wide, two groups a row: eight even columns and eight odd ones, or the other way round. So a group is eight
+;  neighbours in the row's own order here, whatever strip it is of. The second strip begins with the column the first one ends with.
+;  THE STRAIN of a point: how far the longer of its two edges along the row, and the longer of its two along the column, are from
+;  their rest length, added; green at rest, red when stretched, blue when squeezed.
+;  THE BOUNDS, which the 3D pipeline takes its texture's precision from, go into the header of the mesh and of its views.
+;  Scratch: 0 the numbers (608); 640 a ring of four rows (1,024); 1664 a row of the mesh's places and normals (384);
+;  2048 its colours (192); 2240 the row's normals (192).
+; ======================================================================
+#RSP_SEGMENT_ClothMesh = #CL_SEG_MESH
+Procedure ClothMesh()
+  ASM
+    addiu sp, sp, -48
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+    mfc0  t0, $12                            ; the RCP's clock
+    lw    t1, global_rspqarg+4(zero)
+    sw    t0, 40(sp)
+    sw    t1, 44(sp)
+    addiu s0, zero, global_rspq_scratch      ; s0: the numbers, all through
+    lw    k1, global_rspqarg+0(zero)
+    addu  k0, s0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 607                      ; (slot)
+    vxor  $v30, $v30, $v30                   ; $v30: 0, all through
+    ctc2  zero, $0
+    lqv   $v0[0], 96(s0)                     ; $v0 element 6: the differences' scale, element 7: the strain's gain; all through
+    addiu t0, zero, 32767
+    mtc2  t0, $v1[0]
+    vadd  $v25, $v30, $v1[0]                 ; $v25 - $v27: the least x y z so far
+    vadd  $v26, $v30, $v1[0]
+    vadd  $v27, $v30, $v1[0]
+    vsub  $v28, $v30, $v1[0]                 ; $v28, $v29, $v31: the greatest
+    vsub  $v29, $v30, $v1[0]
+    vsub  $v31, $v30, $v1[0]
+    lw    s1, 80(s0)                         ; s1: the next row to come in
+    lw    s2, 88(s0)                         ; s2: this row's normals
+    lw    s3, 92(s0)                         ; s3: rows to go
+    addu  s4, zero, zero                     ; s4: this row's place in the ring
+    lw    s5, 116(s0)
+    addiu s5, s5, 80                         ; s5: this row's groups in the mesh
+    lw    s6, 544(s0)                        ; s6: groups a row
+    ; rows 0 and 1
+    addiu k0, s0, 640
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    addiu k0, k0, 256
+    addiu k1, k1, 256
+    jal   rspqk_dma_in
+    addiu v0, zero, 255                      ; (slot)
+    addiu s1, s1, 512
+    addiu a0, s0, 640
+    jal   clm_pad
+    nop
+    addiu s7, s0, 640                        ; s7: the row above (for the first row, itself)
+clm_row:
+    ; the row after the next one comes in while this one is worked on
+    slti  t0, s3, 3
+    bne   t0, zero, clm_noin
+    addiu t0, s4, 512                        ; (slot)
+    andi  t0, t0, 1023
+    addiu k0, t0, 640
+    addu  k0, k0, s0
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    addiu s1, s1, 256
+clm_noin:
+    addiu a1, s4, 640
+    addu  a1, a1, s0                         ; a1: this row
+    slti  t0, s3, 2
+    bne   t0, zero, clm_lastrow
+    addu  a2, a1, zero                       ; (slot) a2: the row below (for the last row, itself)
+    addiu a2, s4, 256
+    andi  a2, a2, 1023
+    addiu a2, a2, 640
+    addu  a2, a2, s0
+    jal   clm_pad
+    addu  a0, a2, zero                       ; (slot)
+clm_lastrow:
+    addiu t9, s0, 512                        ; the groups' places
+    addiu a3, s0, 1664                       ; the mesh's rows
+    addu  t8, s6, zero
+clm_group:
+    lh    t0, 0(t9)                          ; the group's own columns
+    lh    t1, 2(t9)                          ; the ones to the right
+    lh    t2, 4(t9)                          ; to the left
+    lh    t3, 6(t9)                          ; 1: it begins with column 0
+    addu  a4, a2, t0                         ; below
+    addu  a5, s7, t0                         ; above
+    addu  a6, a1, t1
+    addu  a7, a1, t2
+    addu  t0, a1, t0
+    lqv   $v1[0], 0(t0)                      ; the points
+    lrv   $v1[0], 16(t0)
+    lqv   $v2[0], 64(t0)
+    lrv   $v2[0], 80(t0)
+    lqv   $v3[0], 128(t0)
+    lrv   $v3[0], 144(t0)
+    lqv   $v4[0], 0(a6)                      ; right
+    lrv   $v4[0], 16(a6)
+    lqv   $v5[0], 64(a6)
+    lrv   $v5[0], 80(a6)
+    lqv   $v6[0], 128(a6)
+    lrv   $v6[0], 144(a6)
+    lqv   $v7[0], 0(a7)                      ; left
+    lrv   $v7[0], 16(a7)
+    lqv   $v8[0], 64(a7)
+    lrv   $v8[0], 80(a7)
+    lqv   $v9[0], 128(a7)
+    beq   t3, zero, clm_notfirst
+    lrv   $v9[0], 144(a7)                    ; (slot)
+    addiu t0, t0, 64                         ; (lsv reaches 126 bytes)
+    lsv   $v7[0], -64(t0)                    ; column 0 has no left neighbour: itself
+    lsv   $v8[0], 0(t0)
+    lsv   $v9[0], 64(t0)
+clm_notfirst:
+    lqv   $v10[0], 0(a4)                     ; below
+    lrv   $v10[0], 16(a4)
+    vsub  $v7, $v4, $v7                      ; u: left to right
+    lqv   $v11[0], 64(a4)
+    vsub  $v8, $v5, $v8
+    lrv   $v11[0], 80(a4)
+    vsub  $v9, $v6, $v9
+    lqv   $v12[0], 128(a4)
+    vmudh $v7, $v7, $v0[6]
+    lrv   $v12[0], 144(a4)
+    vmudh $v8, $v8, $v0[6]
+    lqv   $v13[0], 0(a5)                     ; above
+    vmudh $v9, $v9, $v0[6]
+    lrv   $v13[0], 16(a5)
+    lqv   $v14[0], 64(a5)
+    lrv   $v14[0], 80(a5)
+    lqv   $v15[0], 128(a5)
+    lrv   $v15[0], 144(a5)
+    vsub  $v13, $v10, $v13                   ; v: above to below
+    vsub  $v14, $v11, $v14
+    vsub  $v15, $v12, $v15
+    vlt   $v25, $v25, $v1                    ; the bounds
+    vlt   $v26, $v26, $v2
+    vlt   $v27, $v27, $v3
+    vge   $v28, $v28, $v1
+    vge   $v29, $v29, $v2
+    vge   $v31, $v31, $v3
+    vmudh $v13, $v13, $v0[6]
+    vmudh $v14, $v14, $v0[6]
+    vmudh $v15, $v15, $v0[6]
+    vsub  $v10, $v30, $v7                    ; - u
+    vsub  $v11, $v30, $v8
+    vsub  $v12, $v30, $v9
+    vmulf $v16, $v14, $v9                    ; n = v x u
+    vmacf $v16, $v15, $v11
+    vmulf $v17, $v15, $v7
+    vmacf $v17, $v13, $v12
+    vmulf $v18, $v13, $v8
+    vmacf $v18, $v14, $v10
+    vmudh $v19, $v16, $v16                   ; its length squared, 32 bits
+    vmadh $v19, $v17, $v17
+    vmadh $v19, $v18, $v18
+    vsar  $v20, $v20, 8
+    vsar  $v21, $v21, 9
+    vrsqh $v22, $v0, $v20[0]                 ; 2^31 / length, each element's high half in $v22, low half in $v23 (each vrsqh gives the
+    vrsql $v23, $v0, $v21[0]                 ;   high half of the result before and takes the high half of the next number)
+    vrsqh $v22, $v0, $v20[1]
+    vrsql $v23, $v1, $v21[1]
+    vrsqh $v22, $v1, $v20[2]
+    vrsql $v23, $v2, $v21[2]
+    vrsqh $v22, $v2, $v20[3]
+    vrsql $v23, $v3, $v21[3]
+    vrsqh $v22, $v3, $v20[4]
+    vrsql $v23, $v4, $v21[4]
+    vrsqh $v22, $v4, $v20[5]
+    vrsql $v23, $v5, $v21[5]
+    vrsqh $v22, $v5, $v20[6]
+    vrsql $v23, $v6, $v21[6]
+    vrsqh $v22, $v6, $v20[7]
+    vrsql $v23, $v7, $v21[7]
+    vrsqh $v22, $v7, $v20[7]
+    lh    t0, 0(t9)
+    vmudm $v19, $v16, $v23                   ; the normal, one unit long
+    vmadh $v16, $v16, $v22
+    vmudm $v19, $v17, $v23
+    vmadh $v17, $v17, $v22
+    vmudm $v19, $v18, $v23
+    vmadh $v18, $v18, $v22
+    addu  t0, t0, s0
+    addiu t0, t0, 2240                       ; its place in the row of normals
+    sqv   $v1[0], 0(a3)
+    sqv   $v2[0], 16(a3)
+    sqv   $v3[0], 32(a3)
+    sqv   $v16[0], 48(a3)
+    sqv   $v17[0], 64(a3)
+    sqv   $v18[0], 80(a3)
+    sqv   $v16[0], 0(t0)
+    srv   $v16[0], 16(t0)
+    sqv   $v17[0], 64(t0)
+    srv   $v17[0], 80(t0)
+    sqv   $v18[0], 128(t0)
+    srv   $v18[0], 144(t0)
+    addiu t8, t8, -1
+    addiu a3, a3, 96
+    bne   t8, zero, clm_group
+    addiu t9, t9, 8                          ; (slot)
+
+    ; ---- the row out: its normals, then each strip's two groups ----
+    addiu k0, s0, 2240
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 191                      ; (slot)
+    addiu k0, s0, 1664
+    ConstU32 v0, $0600105F                   ; 2 rows of 96 bytes, 96 left out
+    jal   rspqk_dma_out_async
+    addu  k1, s5, zero                       ; (slot)
+    slti  t0, s6, 3
+    bne   t0, zero, clm_strain
+    lw    t1, 548(s0)                        ; (slot) from the first strip to the second
+    addiu k0, s0, 1856
+    ConstU32 v0, $0600105F
+    jal   rspqk_dma_out_async
+    addu  k1, s5, t1                         ; (slot)
+clm_strain:
+    lw    t0, 124(s0)
+    beq   t0, zero, clm_rowend
+    nop
+    ; ---- the strain as colours ----
+    addiu t9, s0, 512
+    addiu a3, s0, 2048
+    addu  t8, s6, zero
+    ldv   $v24[0], 48(s0)                    ; an edge's scale and its rest length squared
+clm_sgroup:
+    lh    t0, 0(t9)
+    lh    t1, 2(t9)
+    lh    t2, 4(t9)
+    lh    t3, 6(t9)
+    addu  a4, a2, t0
+    addu  a5, s7, t0
+    addu  a6, a1, t1
+    addu  a7, a1, t2
+    addu  t0, a1, t0
+    lqv   $v1[0], 0(t0)
+    lrv   $v1[0], 16(t0)
+    lqv   $v2[0], 64(t0)
+    lrv   $v2[0], 80(t0)
+    lqv   $v3[0], 128(t0)
+    lrv   $v3[0], 144(t0)
+    lqv   $v7[0], 0(a7)
+    lrv   $v7[0], 16(a7)
+    lqv   $v8[0], 64(a7)
+    lrv   $v8[0], 80(a7)
+    lqv   $v9[0], 128(a7)
+    beq   t3, zero, clm_snotfirst
+    lrv   $v9[0], 144(a7)                    ; (slot)
+    addiu t0, t0, 64
+    lsv   $v7[0], -64(t0)
+    lsv   $v8[0], 0(t0)
+    lsv   $v9[0], 64(t0)
+clm_snotfirst:
+    jal   clm_edge                           ; the edge to the left
+    nop
+    vadd  $v14, $v13, $v30
+    jal   clm_edgeat                         ; to the right
+    addu  t0, a6, zero                       ; (slot)
+    vge   $v14, $v14, $v13                   ; the longer
+    jal   clm_edgeat                         ; up
+    addu  t0, a5, zero                       ; (slot)
+    vadd  $v15, $v13, $v30
+    jal   clm_edgeat                         ; down
+    addu  t0, a4, zero                       ; (slot)
+    vge   $v15, $v15, $v13
+    vsub  $v14, $v14, $v24[1]
+    vsub  $v15, $v15, $v24[1]
+    vadd  $v14, $v14, $v15
+    vmudh $v14, $v14, $v0[7]
+    vge   $v15, $v14, $v30                   ; stretched
+    vlt   $v14, $v14, $v30                   ; squeezed, below 0
+    lqv   $v10[0], 560(s0)                   ; the colours: at rest, for a stretch, for a squeeze
+    lqv   $v11[0], 576(s0)
+    lqv   $v12[0], 592(s0)
+    vmulf $v16, $v15, $v11[0]
+    vmacf $v16, $v14, $v12[0]
+    vmulf $v17, $v15, $v11[1]
+    vmacf $v17, $v14, $v12[1]
+    vmulf $v18, $v15, $v11[2]
+    vmacf $v18, $v14, $v12[2]
+    vadd  $v16, $v16, $v10[0]
+    vadd  $v17, $v17, $v10[1]
+    vadd  $v18, $v18, $v10[2]
+    sqv   $v16[0], 0(a3)
+    sqv   $v17[0], 16(a3)
+    sqv   $v18[0], 32(a3)
+    addiu t8, t8, -1
+    addiu a3, a3, 48
+    bne   t8, zero, clm_sgroup
+    addiu t9, t9, 8                          ; (slot)
+    addiu k0, s0, 2048
+    addiu k1, s5, 96
+    ConstU32 v0, $0900102F                   ; 2 rows of 48 bytes, 144 left out
+    jal   rspqk_dma_out_async
+    nop
+    slti  t0, s6, 3
+    bne   t0, zero, clm_rowend
+    lw    t1, 548(s0)                        ; (slot)
+    addiu k0, s0, 2144
+    addu  k1, s5, t1
+    jal   rspqk_dma_out_async
+    addiu k1, k1, 96                         ; (slot)
+clm_rowend:
+    jal   rspqk_dma_idle                     ; the rows' room is free again, and the row after the next one is there
+    nop
+    addu  s7, a1, zero                       ; this row is the next one's row above
+    addiu s4, s4, 256
+    andi  s4, s4, 1023
+    addiu s2, s2, 256
+    addiu s3, s3, -1
+    bne   s3, zero, clm_row
+    addiu s5, s5, 384                        ; (slot)
+
+    ; ---- the bounds: the least and the greatest of the eight elements ----
+    addiu t0, s0, 0
+    vlt   $v25, $v25, $v25[1q]
+    vlt   $v26, $v26, $v26[1q]
+    vlt   $v27, $v27, $v27[1q]
+    vge   $v28, $v28, $v28[1q]
+    vge   $v29, $v29, $v29[1q]
+    vge   $v31, $v31, $v31[1q]
+    vlt   $v25, $v25, $v25[2h]
+    vlt   $v26, $v26, $v26[2h]
+    vlt   $v27, $v27, $v27[2h]
+    vge   $v28, $v28, $v28[2h]
+    vge   $v29, $v29, $v29[2h]
+    vge   $v31, $v31, $v31[2h]
+    vlt   $v25, $v25, $v25[4]
+    vlt   $v26, $v26, $v26[4]
+    vlt   $v27, $v27, $v27[4]
+    vge   $v28, $v28, $v28[4]
+    vge   $v29, $v29, $v29[4]
+    vge   $v31, $v31, $v31[4]
+    lw    k1, 44(sp)
+    lw    s1, 116(s0)
+    lw    s2, 552(s0)                        ; the views
+    lw    s3, 556(s0)
+    ssv   $v25[0], 0(t0)
+    ssv   $v26[0], 2(t0)
+    ssv   $v27[0], 4(t0)
+    ssv   $v28[0], 6(t0)
+    ssv   $v29[0], 8(t0)
+    ssv   $v31[0], 10(t0)
+    sw    zero, 12(t0)
+    mfc0  t3, $12
+    lw    t1, 40(sp)
+    sw    t1, 16(t0)
+    sw    t3, 20(t0)
+    addiu k0, s0, 16
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 7                        ; (slot)
+    addu  k0, s0, zero
+    addiu k1, s1, 64
+clm_bounds:
+    jal   rspqk_dma_out
+    addiu v0, zero, 15                       ; (slot)
+    addiu k1, s2, 64                         ; and into the views' headers, which the 3D pipeline reads when they are drawn
+    addu  k0, s0, zero
+    addu  t0, s2, zero
+    addu  s2, s3, zero
+    bne   t0, zero, clm_bounds
+    addu  s3, zero, zero                     ; (slot)
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    jr    ra
+    addiu sp, sp, 48
+
+    ; clm_pad: in the row at a0 the last column copied into the free place beside it: there the last column finds itself for its right
+    ; neighbour. Uses t0 - t2.
+clm_pad:
+    lh    t0, 112(s0)
+    lh    t1, 114(s0)
+    addu  t0, t0, a0
+    addu  t1, t1, a0
+    lh    t2, 0(t0)
+    sh    t2, 0(t1)
+    lh    t2, 64(t0)
+    sh    t2, 64(t1)
+    lh    t2, 128(t0)
+    jr    ra
+    sh    t2, 128(t1)                    ; (slot)
+    ; clm_edgeat: the points at t0 into $v7 - $v9, then clm_edge: $v13 = half the square of the way from them to $v1 - $v3
+clm_edgeat:
+    lqv   $v7[0], 0(t0)
+    lrv   $v7[0], 16(t0)
+    lqv   $v8[0], 64(t0)
+    lrv   $v8[0], 80(t0)
+    lqv   $v9[0], 128(t0)
+    lrv   $v9[0], 144(t0)
+clm_edge:
+    vsub  $v7, $v7, $v1
+    vsub  $v8, $v8, $v2
+    vsub  $v9, $v9, $v3
+    vmudh $v7, $v7, $v24[0]
+    vmudh $v8, $v8, $v24[0]
+    vmudh $v9, $v9, $v24[0]
+    vmulf $v13, $v7, $v7
+    vmacf $v13, $v8, $v8
+    jr    ra
+    vmacf $v13, $v9, $v9                     ; (slot)
+  EndASM
+EndProcedure

@@ -1,0 +1,1352 @@
+; ======================================================================
+;  cloth.n64 - PureMetal tech demo: cloth (Nintendo 64)
+; ======================================================================
+;  Verlet integration with relaxed constraints as in Thomas Jakobsen, "Advanced Character Physics", 2001. This program is an
+;  independent implementation in PureMetal, made from the published method.
+;  Verlet cloth on the N64: Engine 64 by zoncabe, 2026, on the CPU. Here the constraints are solved on the RSP's vector unit.
+;
+;  WHAT IT IS. Three scenes: a flag on a tower in gusting wind; a silk cloth that is let fall over a gilt ball and slides off it;
+;  three banners in a hall. A cloth is a grid of points; its movement, its folds and its light are worked out by the RSP's vector
+;  unit, eight points at a time.
+;
+;  HOW IT WORKS. Two commands of the demo's own run on the RSP (cl_step.n64rsp and cl_mesh.n64rsp explain themselves), then the
+;  library's 3D pipeline draws their mesh:
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free: nothing reads the blocks any more
+;    2. the CPU writes the camera and sends the far scenery and the floor
+;    3. while they are drawn it measures a row of the cloth and writes the wind and its gusts into the cloth's numbers; then it sends
+;       three steps of a 60th of a second and the mesh of every cloth, which the RSP works out while the RDP still fills the
+;       scenery; then the shadows, the near scenery and the cloths
+;  BOTH SIDES. A cloth is drawn twice: its front with the lights as they are, its back with every light turned round, for there the
+;  normal points away from the eye. Each side also has a weaker light from behind: the sun through the cloth.
+;  THE SHADOW is the same mesh, pressed flat on the floor along the sun's rays by its object block: first the floor in one bright
+;  colour, then the shadow in a dark one, then the floor's picture over both at 7 tenths. So where the shadow lies on itself it is no darker.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the Z buffer, 153,600 bytes, to $A0296800            the RDP's
+;    $A0298000  the 3D pipeline's work buffer, 32 KB                 the RSP's
+;    $A02A0000  the 3D pipeline's two RDP lists, 2 x 96 KB           written by the RSP, read by the RDP
+;    $A02D0000  the pictures of cl_assets.py, 11 x 4 KB              written by the PI, read by the RDP
+;    $A02E0000  the cloths' points: places, places before, normals, 3 x 8 KB a cloth          the RSP's; the CPU writes the start
+;    $A02FE000  the cloths' numbers, 1 KB each; $A02FF800 the RSP's clock, 8 bytes a command, 32 a cloth
+;    $A0300000  the cloths' 14 meshes, one behind the other (12 to 33 KB each), below $A0370000. The one being made has 44 KB: its
+;               triangles wait above the mesh, 6 bytes each         triangles and S, T by the CPU, the rest by the RSP
+;    $80370000  the scenery's meshes, below $803AC000                written by the CPU, read by the RSP
+;    $A03AC000  the frame blocks (768 bytes each) and, from $A03AE000, the object blocks (128)       written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;  An Expansion Pak is not used, and so its last 4 KB are left alone.
+;
+;  THE RESULT WORDS, at $A03B0000, written when the tour's first round ends (or when the setting up fails):
+;    +00  "CLTH" ($434C5448), or "FAIL"            +04  the steps of the setting up that ran, a bit each: 63
+;    +08  LpmRdpErrors    +0C  LpmRdpDropped       +10  LpmT3dError    +14  meshes refused x 256 + LpmMeshError
+;    +18  LpmFontError    +1C  draws refused       +20  faults of the cloth: sampled edges of more than 2.5 times their length
+;    +24  the tour's pictures (the dark ones between the scenes not counted)                   +28  pictures that came late
+;    +2C  all pictures    +30  the end of the scenery's meshes    +34  the end of the cloths'  +38  the first mesh refused    +3C  the bytes it wanted
+;    +40, +60, +80, +A0  the tour's four parts (flag, silk, silk, banners), eight words each: pictures; the longest time of a picture's
+;         steps on the RSP, of its meshes, of the CPU; the mean and the longest time of a whole picture, all in microseconds; the fewest
+;         passes; how far the sampled edges are off their length in the mean, in hundredths of a hundredth
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "cl_ids.pmi"
+
+ASM
+  .rspfile "cl_prog.n64rsp"               ; cartridge file 0
+  .cartfile "cl_small.pmft"               ; 1: Lato 11
+  .cartfile "cl_art.bin"                  ; 2: the pictures
+  .cartfile "cl_title.pmft"               ; 3: Lato 14
+EndASM
+
+#PICTURES = $A0200000
+#ZBUFFER = $A0271000
+#WORK = $A0298000 : #WORK_ROOM = $8000
+#LISTS = $A02A0000 : #LISTS_ROOM = $30000
+#ART = $A02D0000 : #ART_ROOM = $10000
+#POINTS = $A02E0000 : #POINTS_ROOM = $6000             ; a cloth: places, + $2000 places before, + $4000 normals
+#NUMBERS = $A02FE000                      ; a cloth: $400
+#CLOCKS = $A02FF800                       ; a cloth: $20: three steps, the mesh; start and end of each
+#MESHES = $A0300000 : #MESHES_END = $A0370000 : #MESH_ROOM = $B000
+#SCENERY = $80370000 : #SCENERY_END = $803AC000
+#FRAMES = $A03AC000                       ; $300 each
+#OBJECTS = $A03AE000                      ; $80 each
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+; the pictures of cl_assets.py
+#ART_FLAG = 0
+#ART_SILK = 1
+#ART_BANNER = 2                           ; three
+#ART_STONE = 5
+#ART_MARBLE = 6
+#ART_PAVING = 7
+#ART_CLOUDS = 8
+#ART_WINDOW = 9
+#ART_CELL = 10
+#CI4 = #LPM_TEX_CI4
+#CI4_WRAP = #LPM_TEX_CI4 | #LPM_TEX_WRAP
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#FOV = 50.0
+#NEAR = 0.25
+#FAR = 90.0
+#F_PLAIN = 0                              ; the frame blocks: scenery with its own colours
+#F_FRONT = 1                              ; a cloth's front
+#F_BACK = 2                               ; its back
+#F_OPEN = 3                               ; own colours, both sides: the shadow, the strain
+#F_SHINY = 4                              ; lit, with highlights
+#UNIT = 8192.0                            ; a cloth's places: 1 / 8,192 of a unit
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second
+#STEPS = 3                                ; time steps a picture, 1 / 60 of a second each
+#TIME = 0.05                              ; a picture's time in seconds
+#FULL = 46000                             ; the load controller: microseconds of the 50,000 from which on a picture was too long,
+#EASY = 41000                             ; ... and below which there is room again
+#ALONE = 200                              ; pictures without a hand on the controller until the tour goes on
+#CARD = 110                               ; pictures a page of the title card stays, unless a button is pressed
+#FADE = 8                                 ; pictures a scene takes to come out of the dark and to go into it
+#FLAG = 0                                 ; the scenes
+#SILK = 1
+#BANNERS = 2
+#PARTS = 4                                ; the tour's parts: the flag, the silk twice, the banners
+#K_FLAG = 0                               ; the kinds of cloth: the flag fine and coarse, the silk fine and coarse, three banners
+#K_SILK = 2
+#K_BANNER = 4
+#KINDS = 7
+#BALL_Y = 1.15                            ; the ball's middle above the hall's floor
+#SILK_Y = 1.9                             ; the heights of the cloths' own middles
+#BANNER_Y = 3.8
+#BANNER_Z = -2.75
+#WIND = 273.06667                         ; 1 unit a second as the step command wants it: x 8192 / 60 x 2 (a gust of 1 is 16,384)
+#GRAVITY = -22                            ; 9.8 x 8192 / 3600
+#ALL_STEPS = 63
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]     ; the two fonts; the title card's texts laid out
+Global ex.d, ey.d, ez.d, lookX.d, lookY.d, lookZ.d
+Global sunX.d, sunY.d, sunZ.d
+Global windX.d, windZ.d, passes.i, now.i            ; the wind, units a second; the picture's number in the scene
+Global picture.i, sent.i, startAt.i, drawnAt.i, cpuDone.i, cpuUs.i, drawUs.i, wholeUs.i, stepUs.i, meshUs.i, late.i
+Global meshErrs.i, meshBad.i, meshWants.i, meshNo.i, drawErrs.i, sceneTop.i = #SCENERY, clothTop.i = #MESHES
+Global indoor.i                                      ; Corner: the piece belongs to the hall
+Global sky.i, hills.i, paving.i, walls.i, pole.i, floorMesh.i, shell.i, glass.i, pillars.i, ball.i
+; the kinds of cloth: columns, rows, rest length, picture; the mesh textured and for the strain, the first one's two views;
+; how its picture is cut for them: x y w h, twice
+Global Dim kindW.i[8], Dim kindH.i[8], Dim kindRest.i[8], Dim kindArt.i[8], Dim clothMesh.i[16], Dim view0.i[8], Dim view1.i[8], Dim cuts.i[64]
+Global newView0.i, newView1.i
+; the scene on the screen
+Global scene.i, part.i, kind.i, cloths.i, cW.i, cH.i, cRest.i, strain.i, loose.i, endAt.i, fresh.i = 1, coarse.i, target.i, wanted.i
+Global hold.i, easy.i                                ; the load controller: pictures it waits, pictures there was room
+Global strainNow.d, strainMost.d, faults.i           ; the sampled edges: how far off their length, in hundredths; those far too long
+; the tour
+Global Dim stop.d[240], stops.i, Dim partStop.i[8], Dim partLong.i[8], Dim partScene.i[8], Dim strainFrom.i[8], Dim strainTo.i[8]
+Global tourPictures.i, toursDone.i
+; the controller
+Global byHand.i, idle.i, held.i, view.i, stickX.d, stickY.d, camA.d, camR.d, camH.d
+; what every part of the tour took: pictures, the steps' longest, the meshes', the CPU's, the picture's sum and longest, fewest passes, strain's sum
+Global Dim took.i[40], Dim strainSum.d[8]
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SCENERY: meshes made here once, 256 to a unit, their light worked into their colours
+; ----------------------------------------------------------------------
+
+; Mesh number no (1, 2 ... in the order they are made) was refused: the first one is kept, with the room it wanted while it was made:
+; 80 bytes, 24 a vertex, 16 a batch, 3 a triangle in the batches' groups of 8, 6 a triangle that waits.
+Procedure Refused(vertices.i, triangles.i, batches.i)
+  meshErrs = meshErrs + 1
+  If meshBad = 0
+    meshBad = meshNo : meshWants = 80 + 24 * ((vertices + 15) & ~15) + 16 * batches + 24 * ((triangles + 7 * batches) / 8) + 6 * triangles
+    LpmDebugPrint("CLOTH: mesh " + Str(meshBad) + " refused, error " + Str(LpmMeshError()) + ", it wanted " + Str(meshWants) + " bytes")
+  EndIf
+EndProcedure
+
+Procedure MeshStart()
+  meshNo = meshNo + 1
+  If LpmMeshBegin(sceneTop, #SCENERY_END - sceneTop, 8) = 0 : Refused(0, 0, 0) : EndIf
+EndProcedure
+
+Procedure.i MeshDone()
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : Refused(LpmMeshVertices(), LpmMeshTriangles(), LpmMeshTriangles() / 16 + 1) : ProcedureReturn 0 : EndIf
+  sceneTop = (sceneTop + LpmMeshUsed() + 31) & ~31
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i Pack(r.d, g.d, b.d)                      ; 0 to 1 each, as $RRGGBB
+  Protected x.i = LpmT3dTrunc(r * 255.0), y.i = LpmT3dTrunc(g * 255.0), z.i = LpmT3dTrunc(b * 255.0)
+  If x > 255 : x = 255 : EndIf : If y > 255 : y = 255 : EndIf : If z > 255 : z = 255 : EndIf
+  If x < 0 : x = 0 : EndIf : If y < 0 : y = 0 : EndIf : If z < 0 : z = 0 : EndIf
+  ProcedureReturn (x << 16) | (y << 8) | z
+EndProcedure
+
+; A vertex lit here by the sun and the sky; s and t in texels.
+Procedure.i Corner(x.d, y.d, z.d, nx.d, ny.d, nz.d, r.d, g.d, b.d, s.d, t.d)
+  Protected l.d = nx * sunX + ny * sunY + nz * sunZ
+  If l < 0.0 : l = 0.0 : EndIf
+  If indoor : l = l * 0.7 : r = r * (1.75 - 0.10 * y) : g = g * (1.60 - 0.10 * y) : b = b * (1.36 - 0.085 * y) : EndIf      ; darker under the vault
+  ProcedureReturn LpmMeshVertex(LpmT3dTrunc(x * 256.0), LpmT3dTrunc(y * 256.0), LpmT3dTrunc(z * 256.0), 0, 32767, 0, Pack(r * (0.42 + 0.68 * l), g * (0.46 + 0.62 * l), b * (0.56 + 0.48 * l)), LpmT3dTrunc(s * 32.0), LpmT3dTrunc(t * 32.0))
+EndProcedure
+
+; A flat piece from (x y z) along u and along v, nu by nv quads, seen from the side u x v points to. It takes sw texels along u and
+; th along v.
+Procedure Panel(x.d, y.d, z.d, ux.d, uy.d, uz.d, vx.d, vy.d, vz.d, nu.i, nv.i, sw.d, th.d, r.d, g.d, b.d)
+  Protected i.i, j.i, k.i, a.d, c.d, nx.d, ny.d, nz.d, l.d, su.d, sv.d
+  Protected Dim q.i[4]
+  nx = uy * vz - uz * vy : ny = uz * vx - ux * vz : nz = ux * vy - uy * vx
+  l = LpmT3dSqrt(nx * nx + ny * ny + nz * nz) : nx = nx / l : ny = ny / l : nz = nz / l
+  su = nu : sv = nv : su = 1.0 / su : sv = 1.0 / sv
+  For j = 0 To nv - 1
+    For i = 0 To nu - 1
+      For k = 0 To 3
+        a = (i + Bool(k = 1 Or k = 2)) * su : c = (j + (k >> 1)) * sv
+        q[k] = Corner(x + ux * a + vx * c, y + uy * a + vy * c, z + uz * a + vz * c, nx, ny, nz, r, g, b, sw * a, th * c)
+      Next
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+    Next
+  Next
+EndProcedure
+
+; A box without its underside; tx texels a unit.
+Procedure Box(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, tx.d, r.d, g.d, b.d)
+  Protected w.d = x1 - x0, h.d = y1 - y0, d.d = z1 - z0
+  Panel(x0, y0, z1, w, 0.0, 0.0, 0.0, h, 0.0, 1, 1, w * tx, -h * tx, r, g, b)
+  Panel(x1, y0, z0, -w, 0.0, 0.0, 0.0, h, 0.0, 1, 1, w * tx, -h * tx, r, g, b)
+  Panel(x1, y0, z1, 0.0, 0.0, -d, 0.0, h, 0.0, 1, 1, d * tx, -h * tx, r, g, b)
+  Panel(x0, y0, z0, 0.0, 0.0, d, 0.0, h, 0.0, 1, 1, d * tx, -h * tx, r, g, b)
+  Panel(x0, y1, z1, w, 0.0, 0.0, 0.0, 0.0, -d, 1, 1, w * tx, d * tx, r, g, b)
+EndProcedure
+
+; A round piece between two heights, n sides; r0 and r1 its radii below and above, tw texels round it, th up it.
+Procedure Round(x.d, z.d, y0.d, r0.d, y1.d, r1.d, n.i, tw.d, th.d, r.d, g.d, b.d)
+  Protected i.i, k.i, a.d, c.d, s.d, ny.d, nl.d, f.d
+  Protected Dim q.i[4]
+  ny = (r0 - r1) / (y1 - y0) : nl = 1.0 / LpmT3dSqrt(1.0 + ny * ny)
+  For i = 0 To n - 1
+    For k = 0 To 3
+      f = i + Bool(k = 1 Or k = 2) : f = f / n
+      LpmT3dSinCos(-f * 6.2831853) : c = lpm_t3d_cos : s = lpm_t3d_sin
+      If k < 2
+        q[k] = Corner(x + c * r0, y0, z + s * r0, c * nl, ny * nl, s * nl, r, g, b, tw * f, 0.0)
+      Else
+        q[k] = Corner(x + c * r1, y1, z + s * r1, c * nl, ny * nl, s * nl, r, g, b, tw * f, -th)
+      EndIf
+    Next
+    LpmMeshQuad(q[0], q[1], q[2], q[3])
+  Next
+EndProcedure
+
+; The sky round the eye: five rings of twenty pieces, blue above, pale at the horizon; its clouds lie on a flat ceiling.
+Procedure MakeSky()
+  Protected i.i, j.i, k.i, a.d, h.d, c.d, x.d, y.d, z.d, s.d, t.d, l.i
+  Protected Dim q.i[4], Dim deg.d[6], Dim cr.d[6], Dim cg.d[6], Dim cb.d[6]
+  deg[0] = -14.0 : deg[1] = 3.0 : deg[2] = 14.0 : deg[3] = 30.0 : deg[4] = 55.0 : deg[5] = 89.0
+  cr[0] = 0.86 : cg[0] = 0.86 : cb[0] = 0.84
+  cr[1] = 0.90 : cg[1] = 0.88 : cb[1] = 0.84
+  cr[2] = 0.62 : cg[2] = 0.76 : cb[2] = 0.92
+  cr[3] = 0.36 : cg[3] = 0.58 : cb[3] = 0.88
+  cr[4] = 0.20 : cg[4] = 0.42 : cb[4] = 0.78
+  cr[5] = 0.14 : cg[5] = 0.32 : cb[5] = 0.68
+  MeshStart()
+  For j = 0 To 4
+    For i = 0 To 19
+      For k = 0 To 3
+        l = j + (k >> 1) : a = (i + Bool(k = 1 Or k = 2)) * 0.31415926
+        LpmT3dSinCos(LpmT3dRad(deg[l])) : y = lpm_t3d_sin : c = lpm_t3d_cos
+        LpmT3dSinCos(a) : x = lpm_t3d_sin * c : z = lpm_t3d_cos * c
+        h = y : If h < 0.05 : h = 0.05 : EndIf
+        s = x / (h + 0.22) * 56.0 : t = z / (h + 0.22) * 56.0
+        q[k] = LpmMeshVertex(LpmT3dTrunc(x * 12800.0), LpmT3dTrunc(y * 12800.0), LpmT3dTrunc(z * 12800.0), 0, 32767, 0, Pack(cr[l], cg[l], cb[l]), LpmT3dTrunc(s * 32.0), LpmT3dTrunc(t * 32.0))
+      Next
+      LpmMeshQuad(q[1], q[0], q[3], q[2])            ; seen from inside
+    Next
+  Next
+  sky = MeshDone()
+EndProcedure
+
+; Three rings of hills round the tower, the far one first and the palest, and the ground between them and the tower.
+Procedure MakeHills()
+  Protected ring.i, i.i, k.i, a.d, h.d, r.d, y.d, x.d, z.d, c.i, top.i, bot.i
+  Protected Dim q.i[4]
+  MeshStart()
+  For ring = 0 To 3
+    r = 46.0 - ring * 7.0
+    If ring = 0 : top = $A9BED2 : bot = $B9C8CE : ElseIf ring = 1 : top = $7FA39C : bot = $9DB79F : Else : top = $54834E : bot = $7A9E5C : EndIf
+    If ring = 3 : r = 32.0 : top = $7A9E5C : bot = $5C8A50 : EndIf
+    For i = 0 To 31
+      For k = 0 To 3
+        a = ((i + Bool(k = 1 Or k = 2)) & 31) * 0.19634954
+        h = LpmT3dSin(a * 3.0 + ring * 1.7) * 1.3 + LpmT3dSin(a * 7.0 + ring * 2.9) * 0.9 + LpmT3dSin(a * 13.0 + ring) * 0.4
+        x = LpmT3dSin(a) * r : z = LpmT3dCos(a) * r
+        If k > 1 : y = 5.0 - ring * 3.2 + h * (1.3 - ring * 0.25) : c = top : Else : y = -20.0 : c = bot : EndIf
+        If ring = 3 : y = -20.0 : If k < 2 : x = x * 0.05 : z = z * 0.05 : EndIf : EndIf
+        q[k] = LpmMeshVertex(LpmT3dTrunc(x * 256.0), LpmT3dTrunc(y * 256.0), LpmT3dTrunc(z * 256.0), 0, 32767, 0, c, 0, 0)
+      Next
+      LpmMeshQuad(q[1], q[0], q[3], q[2])
+    Next
+  Next
+  hills = MeshDone()
+EndProcedure
+
+; The top of the tower: the paving, the parapet with its battlements, the pole. The pole stands where the sun leaves the flag's
+; shadow on the paving.
+Procedure MakeTower()
+  Protected i.i, a.d, b.d, c.d
+  MeshStart()
+  Panel(-7.0, 0.0, 4.0, 11.0, 0.0, 0.0, 0.0, 0.0, -11.0, 5, 5, 352.0, 352.0, 1.0, 1.0, 1.0)
+  paving = MeshDone()
+  MeshStart()
+  Box(-7.5, -8.0, 4.0, 4.5, 0.75, 4.5, 32.0, 1.0, 1.0, 1.0)
+  Box(-7.5, -8.0, -7.5, 4.5, 0.75, -7.0, 32.0, 1.0, 1.0, 1.0)
+  Box(-7.5, -8.0, -7.0, -7.0, 0.75, 4.0, 32.0, 1.0, 1.0, 1.0)
+  Box(4.0, -8.0, -7.0, 4.5, 0.75, 4.0, 32.0, 1.0, 1.0, 1.0)
+  For i = 0 To 5
+    a = -7.5 + i * 2.2
+    Box(a, 0.75, 4.0, a + 1.0, 1.6, 4.5, 32.0, 1.0, 0.98, 0.94)
+    Box(a, 0.75, -7.5, a + 1.0, 1.6, -7.0, 32.0, 1.0, 0.98, 0.94)
+    If i > 0 And i < 5
+      Box(-7.5, 0.75, a, -7.0, 1.6, a + 1.0, 32.0, 1.0, 0.98, 0.94)
+      Box(4.0, 0.75, a, 4.5, 1.6, a + 1.0, 32.0, 1.0, 0.98, 0.94)
+    EndIf
+  Next
+  Round(0.0, 0.0, 0.0, 0.62, 0.30, 0.52, 8, 128.0, 16.0, 1.0, 1.0, 1.0)
+  Round(0.0, 0.0, 0.30, 0.52, 0.31, 0.02, 8, 128.0, 16.0, 1.0, 1.0, 1.0)
+  walls = MeshDone()
+  MeshStart()
+  Round(0.0, 0.0, 0.30, 0.075, 6.22, 0.05, 8, 0.0, 0.0, 0.88, 0.84, 0.78)
+  For i = 0 To 4                                     ; the gilt ball on its top
+    a = LpmT3dRad(-90.0 + i * 36.0) : b = LpmT3dRad(-54.0 + i * 36.0)
+    c = 0.13 * LpmT3dCos(a) + 0.002
+    Round(0.0, 0.0, 6.32 + 0.13 * LpmT3dSin(a), c, 6.32 + 0.13 * LpmT3dSin(b), 0.13 * LpmT3dCos(b) + 0.002, 8, 0.0, 0.0, 1.0, 0.78, 0.26)
+  Next
+  pole = MeshDone()
+EndProcedure
+
+; A point of the vault: angle a from the right wall over the top, its half width and height.
+Procedure.i Vault(a.d, z.d, rx.d, ry.d, side.d, s.d, t.d)
+  Protected c.d = LpmT3dCos(a), n.d = LpmT3dSin(a)
+  If side <> 0.0 : ProcedureReturn Corner(rx * c, 5.6 + ry * n, z, 0.0, 0.0, side, 1.0, 0.94, 0.84, s, t) : EndIf
+  ProcedureReturn Corner(rx * c, 5.6 + ry * n, z, -c, -n, 0.0, 1.0, 0.96, 0.88, s, t)
+EndProcedure
+
+; A window: the picture of the glass on a wall, middle (x z), w wide along (ux uz), from y0 to y1.
+Procedure Window(x.d, z.d, ux.d, uz.d, w.d, y0.d, y1.d, c.i)
+  Protected k.i, a.d, y.d
+  Protected Dim q.i[4]
+  For k = 0 To 3
+    a = -0.5 : If k = 1 Or k = 2 : a = 0.5 : EndIf
+    y = y0 : If k > 1 : y = y1 : EndIf
+    q[k] = LpmMeshVertex(LpmT3dTrunc((x + ux * a * w) * 256.0), LpmT3dTrunc(y * 256.0), LpmT3dTrunc((z + uz * a * w) * 256.0), 0, 32767, 0, c, LpmT3dTrunc((a + 0.5) * 2016.0), LpmT3dTrunc(Bool(k < 2) * 2016))
+  Next
+  LpmMeshQuad(q[0], q[1], q[2], q[3])
+EndProcedure
+
+; The hall: 12 wide, 22 long, its walls 5.6 high under a vault, columns with ribs over them, windows with coloured glass. It is
+; convex but for the columns, so its walls and vault, and then its floor, are drawn without the Z buffer.
+Procedure MakeHall()
+  Protected i.i, j.i, k.i, n.i, x.d, z.d, a.d, b.d, c.d, z0.d, z1.d, pool.d, dx.d, dz.d
+  Protected Dim q.i[4]
+  indoor = 1
+  MeshStart()                                        ; the floor, with the windows' light on it
+  For j = 0 To 15
+    For i = 0 To 9
+      For k = 0 To 3
+        x = -6.0 + (i + Bool(k = 1 Or k = 2)) * 1.2 : z = 11.0 - (j + (k >> 1)) * 1.375
+        pool = 0.0
+        For n = 0 To 3
+          dx = x - 4.7 : dz = z - (-9.7 + n * 5.5) : a = dx * dx * 0.35 + dz * dz * 0.35
+          If a < 1.0 : pool = pool + (1.0 - a) * (1.0 - a) : EndIf
+        Next
+        a = 0.74 - (x * x + z * z) * 0.0022
+        q[k] = LpmMeshVertex(LpmT3dTrunc(x * 256.0), 0, LpmT3dTrunc(z * 256.0), 0, 32767, 0, Pack(a + pool * 0.34, a * 0.95 + pool * 0.24, a * 0.94 + pool * 0.10), LpmT3dTrunc((x + 6.0) * 1024.0), LpmT3dTrunc((11.0 - z) * 1024.0))
+      Next
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+    Next
+  Next
+  floorMesh = MeshDone()
+  MeshStart()                                        ; the end walls, the side walls, the vault
+  Panel(-6.0, 0.0, -11.0, 12.0, 0.0, 0.0, 0.0, 8.4, 0.0, 3, 3, 384.0, -268.8, 1.0, 0.96, 0.90)
+  Panel(6.0, 0.0, 11.0, -12.0, 0.0, 0.0, 0.0, 8.4, 0.0, 3, 3, 384.0, -268.8, 1.0, 0.96, 0.90)
+  Panel(-6.0, 0.0, 11.0, 0.0, 0.0, -22.0, 0.0, 5.6, 0.0, 6, 2, 704.0, -179.2, 1.0, 0.96, 0.90)
+  Panel(6.0, 0.0, -11.0, 0.0, 0.0, 22.0, 0.0, 5.6, 0.0, 6, 2, 704.0, -179.2, 1.0, 0.96, 0.90)
+  For j = 0 To 3
+    z0 = -11.0 + j * 5.5 : z1 = z0 + 5.5
+    For i = 0 To 7
+      a = i * 0.39269908 : b = a + 0.39269908
+      q[0] = Vault(a, z0, 6.0, 2.6, 0.0, 0.0, -i * 40.0) : q[1] = Vault(a, z1, 6.0, 2.6, 0.0, 176.0, -i * 40.0)
+      q[2] = Vault(b, z1, 6.0, 2.6, 0.0, 176.0, -40.0 - i * 40.0) : q[3] = Vault(b, z0, 6.0, 2.6, 0.0, 0.0, -40.0 - i * 40.0)
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+    Next
+  Next
+  shell = MeshDone()
+  MeshStart()                                        ; the windows
+  For j = 0 To 3
+    z = -8.25 + j * 5.5
+    Window(-5.98, z, 0.0, -1.0, 1.9, 2.5, 5.4, $D8D0C8)
+    Window(5.98, z, 0.0, 1.0, 1.9, 2.5, 5.4, $FFFFFF)
+  Next
+  Window(0.0, -10.98, 1.0, 0.0, 3.8, 2.3, 7.7, $FFFFFF)
+  Window(0.0, 10.98, -1.0, 0.0, 3.8, 2.3, 7.7, $D8D0C8)
+  glass = MeshDone()
+  MeshStart()                                        ; the columns, the ribs over them, the beam, the ball's foot
+  For j = 0 To 2
+    z = -5.5 + j * 5.5
+    For k = 0 To 1
+      x = 5.35 : If k : x = -5.35 : EndIf
+      Box(x - 0.56, 0.0, z - 0.56, x + 0.56, 0.25, z + 0.56, 32.0, 1.0, 0.97, 0.90)
+      Round(x, z, 0.25, 0.52, 0.45, 0.42, 10, 128.0, 12.0, 1.0, 0.97, 0.90)
+      Round(x, z, 0.45, 0.40, 4.9, 0.35, 10, 128.0, 144.0, 1.0, 0.97, 0.90)
+      Round(x, z, 4.9, 0.36, 5.35, 0.58, 10, 128.0, 16.0, 1.0, 0.92, 0.80)
+      Box(x - 0.60, 5.35, z - 0.60, x + 0.60, 5.6, z + 0.60, 32.0, 1.0, 0.92, 0.80)
+    Next
+    z0 = z - 0.28 : z1 = z + 0.28
+    For i = 0 To 7
+      a = i * 0.39269908 : b = a + 0.39269908 : c = i * 40.0
+      q[0] = Vault(a, z0, 5.7, 2.3, 0.0, 0.0, c) : q[1] = Vault(a, z1, 5.7, 2.3, 0.0, 18.0, c)
+      q[2] = Vault(b, z1, 5.7, 2.3, 0.0, 18.0, c + 40.0) : q[3] = Vault(b, z0, 5.7, 2.3, 0.0, 0.0, c + 40.0)
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+      q[0] = Vault(a, z1, 5.7, 2.3, 1.0, 0.0, c) : q[1] = Vault(a, z1, 6.0, 2.6, 1.0, 10.0, c)
+      q[2] = Vault(b, z1, 6.0, 2.6, 1.0, 10.0, c + 40.0) : q[3] = Vault(b, z1, 5.7, 2.3, 1.0, 0.0, c + 40.0)
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+      q[0] = Vault(a, z0, 6.0, 2.6, -1.0, 10.0, c) : q[1] = Vault(a, z0, 5.7, 2.3, -1.0, 0.0, c)
+      q[2] = Vault(b, z0, 5.7, 2.3, -1.0, 0.0, c + 40.0) : q[3] = Vault(b, z0, 6.0, 2.6, -1.0, 10.0, c + 40.0)
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+    Next
+  Next
+  Box(-6.0, 5.57, #BANNER_Z - 0.07, 6.0, 5.73, #BANNER_Z + 0.07, 16.0, 0.72, 0.42, 0.24)
+  Panel(-6.0, 5.57, #BANNER_Z - 0.07, 12.0, 0.0, 0.0, 0.0, 0.0, 0.14, 1, 1, 192.0, 3.0, 0.72, 0.42, 0.24)
+  Round(0.0, 0.0, 0.0, 0.62, 0.10, 0.58, 10, 128.0, 8.0, 1.0, 0.94, 0.84)
+  Round(0.0, 0.0, 0.10, 0.58, 0.11, 0.24, 10, 128.0, 12.0, 1.0, 0.94, 0.84)
+  Round(0.0, 0.0, 0.11, 0.26, 0.42, 0.16, 10, 64.0, 16.0, 1.0, 0.94, 0.84)
+  Round(0.0, 0.0, 0.42, 0.16, 0.56, 0.32, 10, 64.0, 8.0, 1.0, 0.94, 0.84)
+  pillars = MeshDone()
+  indoor = 0
+EndProcedure
+
+; The gilt ball, 0.67 across its half: a little less than what the cloth meets. Its own normals; 8,192 to a unit.
+Procedure MakeBall()
+  Protected i.i, j.i, k.i, a.d, b.d, x.d, y.d, z.d
+  Protected Dim q.i[4]
+  meshNo = meshNo + 1
+  If LpmMeshBegin(sceneTop, #SCENERY_END - sceneTop, 13) = 0 : Refused(0, 0, 0) : EndIf
+  For j = 0 To 8
+    For i = 0 To 15
+      a = i * 0.41887902 : b = (j - 4) * 0.39269908
+      LpmT3dSinCos(b) : y = lpm_t3d_sin : z = lpm_t3d_cos
+      LpmT3dSinCos(a) : x = lpm_t3d_sin * z : z = lpm_t3d_cos * z
+      LpmMeshVertex(LpmT3dTrunc(x * 5489.0), LpmT3dTrunc(y * 5489.0), LpmT3dTrunc(z * 5489.0), LpmT3dTrunc(x * 32767.0), LpmT3dTrunc(y * 32767.0), LpmT3dTrunc(z * 32767.0), $FFC848, 0, 0)
+    Next
+  Next
+  For j = 0 To 7
+    For i = 0 To 14
+      k = j * 16 + i
+      If j > 0 : LpmMeshTriangle(k, k + 1, k + 17) : EndIf
+      If j < 7 : LpmMeshTriangle(k, k + 17, k + 16) : EndIf
+    Next
+  Next
+  ball = MeshDone()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  A CLOTH
+; ----------------------------------------------------------------------
+
+Procedure.i Place(c.i)                               ; column c's place in a row: the even ones first
+  ProcedureReturn (c >> 1) * 2 + (c & 1) * 32
+EndProcedure
+
+; One kind of constraint: length rest (in the cloth's units), stiffness 0 to 1.
+Procedure Constraint(at.i, rest.d, stiff.d)
+  Protected r.i = LpmT3dTrunc(rest + 0.5), k.i = 23170 / r
+  PokeW(at, k) : PokeW(at + 2, (r * k * r * k) >> 15) : PokeW(at + 4, LpmT3dTrunc(stiff * 16384.0)) : PokeW(at + 6, 0)
+EndProcedure
+
+; One family of constraints: from the columns ac, ac + 2 ... to bc, bc + 2 ..., arow and brow rows on; kind is #CL_K_...
+Procedure Family(at.i, w.i, ac.i, arow.i, bc.i, brow.i, kind.i)
+  Protected k.i, m0.i, m1.i, a.i, b.i
+  For k = 0 To 15
+    a = ac + k * 2 : b = bc + k * 2
+    If a < w And b < w
+      If k < 8 : m0 = m0 | (1 << k) : Else : m1 = m1 | (1 << (k - 8)) : EndIf
+    EndIf
+  Next
+  PokeW(at + #CL_L_A, Place(ac)) : PokeW(at + #CL_L_AROW, arow * 4)
+  PokeW(at + #CL_L_B, Place(bc)) : PokeW(at + #CL_L_BROW, brow * 4)
+  PokeW(at + #CL_L_K, kind) : PokeW(at + #CL_L_PAIRS0, m0) : PokeW(at + #CL_L_PAIRS1, m1) : PokeW(at + 14, 0)
+EndProcedure
+
+; Eight columns of the mesh, from column c on, every second one.
+Procedure Group(at.i, c.i)
+  PokeW(at, Place(c)) : PokeW(at + 2, Place(c + 1)) : PokeW(at + 6, 0)
+  If c : PokeW(at + 4, Place(c - 1)) : Else : PokeW(at + 4, 30) : PokeW(at + 6, 1) : EndIf   ; (30: its first element is replaced)
+EndProcedure
+
+Procedure Triple(at.i, a.i, b.i, c.i)
+  PokeW(at, a) : PokeW(at + 2, b) : PokeW(at + 4, c) : PokeW(at + 6, 0)
+EndProcedure
+
+; Everything in cloth k's numbers that stays as it is while it moves: how much wind it takes, how stiff it is against creases.
+Procedure Numbers(k.i, w.i, h.i, rest.i, take.d, bend.d)
+  Protected u.i = #NUMBERS + k * $400, i.i, points.i = (#POINTS + k * #POINTS_ROOM) & $7FFFFF, r.d = rest
+  For i = 0 To #CL_U_BYTES - 4 Step 4 : PokeL(u + i, 0) : Next
+  PokeW(u, 32440) : PokeW(u + 2, 32440) : PokeW(u + 4, 32440)            ; 0.99 of the speed is left
+  PokeW(u + 6, LpmT3dTrunc(take * 32768.0))
+  PokeW(u + 10, -32768) : PokeW(u + 12, -32768)                          ; no floor
+  PokeW(u + #CL_U_V1 + 8, 1200) : PokeW(u + #CL_U_V1 + 10, -1200)
+  PokeW(u + #CL_U_V2 + 2, #GRAVITY)
+  Constraint(u + #CL_K_EDGE, r, 1.0) : Constraint(u + #CL_K_CROSS, r * 1.41421356, 0.8)
+  Constraint(u + #CL_K_TWO, r * 2.0, bend) : Constraint(u + #CL_K_THREE, r * 3.0, bend)
+  PokeL(u + #CL_U_POS, points) : PokeL(u + #CL_U_OLD, points + $2000) : PokeL(u + #CL_U_NRM, points + $4000)
+  PokeL(u + #CL_U_ROWS, h) : PokeL(u + #CL_U_HALVES, 1 + Bool(w > 16)) : PokeL(u + #CL_U_PASSES, passes)
+  PokeW(u + #CL_U_CROSS, 5000 / rest) : PokeW(u + #CL_U_CROSS + 2, 7)
+  PokeW(u + #CL_U_PADS, Place(w - 1)) : PokeW(u + #CL_U_PADS + 2, Place(w))
+  PokeL(u + #CL_U_LAST, 2 + 2 * Bool(w > 16)) : PokeL(u + #CL_U_STRIP, h * 384)
+  i = u + #CL_U_LINKS                                ; the passes 0, 2, 4 ...: the edges, the cells' diagonals
+  Family(i, w, 0, 0, 1, 0, #CL_K_EDGE) : Family(i + 16, w, 1, 0, 2, 0, #CL_K_EDGE)
+  Family(i + 32, w, 0, 0, 0, 1, #CL_K_EDGE) : Family(i + 48, w, 1, 0, 1, 1, #CL_K_EDGE)
+  Family(i + 64, w, 0, 0, 1, 1, #CL_K_CROSS) : Family(i + 80, w, 1, 0, 2, 1, #CL_K_CROSS)
+  Family(i + 96, w, 1, 0, 0, 1, #CL_K_CROSS) : Family(i + 112, w, 1, 1, 2, 0, #CL_K_CROSS)
+  i = i + 128                                        ; the passes 1, 3, 5 ...: the edges, over three columns, over two rows
+  Family(i, w, 0, 0, 1, 0, #CL_K_EDGE) : Family(i + 16, w, 1, 0, 2, 0, #CL_K_EDGE)
+  Family(i + 32, w, 0, 0, 3, 0, #CL_K_THREE) : Family(i + 48, w, 1, 0, 4, 0, #CL_K_THREE)
+  Family(i + 64, w, 0, 0, 0, 1, #CL_K_EDGE) : Family(i + 80, w, 1, 0, 1, 1, #CL_K_EDGE)
+  Family(i + 96, w, 0, 0, 0, 2, #CL_K_TWO) : Family(i + 112, w, 1, 0, 1, 2, #CL_K_TWO)
+  Group(u + #CL_U_GROUPS, 0) : Group(u + #CL_U_GROUPS + 8, 1)
+  Group(u + #CL_U_GROUPS + 16, 15) : Group(u + #CL_U_GROUPS + 24, 16)
+  Triple(u + #CL_U_COLOURS, 60, 220, 90) : Triple(u + #CL_U_COLOURS + 16, 190, -180, -60) : Triple(u + #CL_U_COLOURS + 32, 20, 130, -160)
+EndProcedure
+
+; The point of column i and row j of cloth k: put at (x y z), at rest, free 1 or held 0.
+Procedure Point(k.i, i.i, j.i, x.i, y.i, z.i, free.i)
+  Protected at.i = #POINTS + k * #POINTS_ROOM + j * #CL_ROW + Place(i)
+  PokeW(at, x) : PokeW(at + 64, y) : PokeW(at + 128, z) : PokeW(at + 192, -free)
+  at = at + $2000
+  PokeW(at, x) : PokeW(at + 64, y) : PokeW(at + 128, z)
+EndProcedure
+
+; The normal of every point of cloth k, until the first mesh makes them.
+Procedure Facing(k.i, h.i, x.i, y.i, z.i)
+  Protected i.i, j.i, at.i = #POINTS + k * #POINTS_ROOM + $4000
+  For j = 0 To h - 1
+    For i = 0 To 62 Step 2
+      PokeW(at + i, x) : PokeW(at + 64 + i, y) : PokeW(at + 128 + i, z)
+    Next
+    at = at + #CL_ROW
+  Next
+EndProcedure
+
+; The flag, stretched out along x with a small wave in it, held along the whole of its first row, as a flag is sewn to its rope: with a few
+; pins the topmost one would carry the whole flag in a calm, and the edges beside it would stretch to three times their length.
+Procedure FlagStart(k.i, w.i, h.i, rest.i)
+  Protected i.i, j.i, c.i, z.i, free.i
+  For j = 0 To h - 1
+    z = LpmT3dTrunc(LpmT3dSin(j * 0.35) * 400.0)
+    For i = 0 To 31
+      c = i : free = 1
+      If c >= w : c = w - 1 : free = 0 : EndIf
+      If j = 0 : free = 0 : EndIf
+      Point(k, i, j, j * rest, -c * rest, z, free)
+    Next
+  Next
+  Facing(k, h, 0, 0, -32767)
+EndProcedure
+
+; The silk cloth, flat above the ball, its middle at (ox oz); held at its four corners.
+Procedure SilkStart(k.i, w.i, h.i, rest.i, ox.d, oz.d)
+  Protected i.i, j.i, c.i, x.i, z.i, free.i, u.i = #NUMBERS + k * $400
+  x = LpmT3dTrunc(ox * #UNIT) - (h - 1) * rest / 2 : z = LpmT3dTrunc(oz * #UNIT) - (w - 1) * rest / 2
+  For j = 0 To h - 1
+    For i = 0 To 31
+      c = i : free = 1
+      If c >= w : c = w - 1 : free = 0 : EndIf
+      If (j = 0 Or j = h - 1) And (c = 0 Or c = w - 1) : free = 0 : EndIf
+      Point(k, i, j, x + j * rest, 6144 + (c * 37 + j * 91) % 81, z + c * rest, free)
+    Next
+  Next
+  Facing(k, h, 0, -32767, 0)
+  PokeW(u + 2, 19660) : PokeW(u + 4, 19660)          ; 0.6 of the speed is left on the ball and on the floor
+  PokeW(u + 8, 17100)                                ; the ball: half its scale's square is 16,384 at its edge, 0.707 of a unit
+  PokeW(u + 10, -15505) : PokeW(u + 12, -15565) : PokeW(u + 14, 16384)
+  PokeW(u + #CL_U_V1 + 2, LpmT3dTrunc((#BALL_Y - #SILK_Y) * #UNIT)) : PokeW(u + #CL_U_V1 + 6, 4)
+  PokeL(u + #CL_U_FLAGS, 3)
+EndProcedure
+
+; A banner, hanging from six points of its first row, a little narrower than its cloth: so it falls in folds.
+Procedure BannerStart(k.i, w.i, h.i, rest.i)
+  Protected i.i, j.i, c.i, z.i, free.i, half.i = (w - 1) * rest * 93 / 200
+  For i = 0 To 31
+    c = i : If c >= w : c = w - 1 : EndIf
+    z = LpmT3dTrunc(LpmT3dSin(c * 1.3 + k) * 250.0)
+    For j = 0 To h - 1
+      free = 1 : If i >= w Or (j = 0 And c % 3 = 0) : free = 0 : EndIf
+      Point(k, i, j, c * rest * 93 / 100 - half, 14746 - j * rest, z, free)
+    Next
+  Next
+  Facing(k, h, 0, 0, 32767)
+EndProcedure
+
+; A cloth's mesh at at: vertices as cl_mesh.n64rsp writes them, w x h points, a batch for every two rows of a strip; the picture's
+; tw x th texels over it. Then its two views, each with as much of the picture as fits the texture memory: a cloth of two strips is cut
+; between them, one of one strip after its twelfth row. The views lie behind the mesh.
+Procedure.i MakeClothMesh(at.i, w.i, h.i, rest.i, tw.i, th.i)
+  Protected s.i, j.i, k.i, c.i, i.i, m.i, strips.i = 1 + Bool(w > 16), n.i, first.i, room.i
+  room = #MESHES_END - at : If room > #MESH_ROOM : room = #MESH_ROOM : EndIf
+  If LpmMeshBegin(at, room, 13) = 0 : ProcedureReturn 0 : EndIf
+  For s = 0 To strips - 1
+    For j = 0 To h - 1
+      For k = 0 To 15
+        c = s * 15 + (k & 7) * 2 + (k >> 3)
+        i = c : If i >= w : i = w - 1 : EndIf
+        If LpmMeshVertex(j * rest, -i * rest, 0, 0, 0, 32767, $FFFFFF, j * tw * 32 / (h - 1), i * th * 32 / (w - 1)) < 0 : ProcedureReturn 0 : EndIf
+      Next
+    Next
+  Next
+  For s = 0 To strips - 1
+    For j = 0 To h - 2
+      LpmMeshBreak()
+      m = (s * h + j) * 16
+      For k = 0 To 14
+        If s * 15 + k + 1 < w
+          i = m + (k >> 1) + (k & 1) * 8 : c = m + ((k + 1) >> 1) + ((k + 1) & 1) * 8
+          If LpmMeshQuad(i, i + 16, c + 16, c) = 0 : ProcedureReturn 0 : EndIf
+        EndIf
+      Next
+    Next
+  Next
+  m = LpmMeshEnd()
+  If m = 0 : ProcedureReturn 0 : EndIf
+  If LpmMeshBatches() <> strips * (h - 1) : ProcedureReturn 0 : EndIf    ; one batch for two rows, as said
+  n = h - 1 : first = n : If strips = 1 : first = 12 : EndIf
+  clothTop = (at + LpmMeshUsed() + 31) & ~31
+  newView0 = LpmMeshView(m, 0, first, clothTop) : clothTop = (clothTop + LpmMeshViewBytes(first) + 31) & ~31
+  newView1 = LpmMeshView(m, first, strips * n - first, clothTop) : clothTop = (clothTop + LpmMeshViewBytes(strips * n - first) + 31) & ~31
+  If newView0 = 0 Or newView1 = 0 Or clothTop > #MESHES_END : ProcedureReturn 0 : EndIf
+  ProcedureReturn m
+EndProcedure
+
+; One kind of cloth: its grid, its size along the rows, its picture; both its meshes. The cuts of the picture: x y w h for the first view, and for the second.
+Procedure MakeKind(k.i, w.i, h.i, size.d, art.i, tw.i, th.i, x0.i, y0.i, w0.i, h0.i, x1.i, y1.i, w1.i, h1.i)
+  Protected n.i, m.i
+  kindW[k] = w : kindH[k] = h : kindArt[k] = art : kindRest[k] = LpmT3dTrunc(size * #UNIT / (h - 1))
+  cuts[k * 8] = x0 : cuts[k * 8 + 1] = y0 : cuts[k * 8 + 2] = w0 : cuts[k * 8 + 3] = h0
+  cuts[k * 8 + 4] = x1 : cuts[k * 8 + 5] = y1 : cuts[k * 8 + 6] = w1 : cuts[k * 8 + 7] = h1
+  For n = 0 To 1
+    meshNo = meshNo + 1
+    If n = 0 : m = MakeClothMesh(clothTop, w, h, kindRest[k], tw, th) : Else : m = MakeClothMesh(clothTop, w, h, kindRest[k], (h - 1) * 32, (w - 1) * 32) : EndIf
+    If m = 0 : Refused(16 * (1 + Bool(w > 16)) * h, 2 * (w - 1) * (h - 1), (1 + Bool(w > 16)) * (h - 1)) : EndIf
+    clothMesh[k * 2 + n] = m
+    If n = 0 : view0[k] = newView0 : view1[k] = newView1 : EndIf
+  Next
+EndProcedure
+
+Procedure MakeKinds()
+  Protected k.i
+  MakeKind(#K_FLAG, 23, 32, 2.4, #ART_FLAG, 80, 64, 0, 0, 80, 44, 0, 42, 80, 22)
+  MakeKind(#K_FLAG + 1, 16, 24, 2.4, #ART_FLAG, 80, 64, 0, 0, 64, 64, 40, 0, 40, 64)
+  MakeKind(#K_SILK, 31, 32, 2.6, #ART_SILK, 80, 64, 0, 0, 80, 34, 0, 30, 80, 34)
+  MakeKind(#K_SILK + 1, 23, 24, 2.6, #ART_SILK, 80, 64, 0, 0, 80, 44, 0, 42, 80, 22)
+  For k = 0 To 2 : MakeKind(#K_BANNER + k, 16, 24, 3.2, #ART_BANNER + k, 112, 64, 0, 0, 64, 64, 56, 0, 56, 64) : Next
+EndProcedure
+
+; The wind of this picture: its way, and how strong it is at every row and column. The gusts are waves that run along the cloth
+; from its held edge.
+Procedure Wind(k.i, w.i, h.i, x.d, z.d, calm.d, much.d, across.d)
+  Protected u.i = #NUMBERS + k * $400, i.i, t.d = now * #TIME + k * 0.45
+  PokeW(u + #CL_U_V2 + 8, LpmT3dTrunc(x * #WIND)) : PokeW(u + #CL_U_V2 + 12, LpmT3dTrunc(z * #WIND))
+  For i = 0 To h - 1
+    PokeW(u + #CL_U_ROWGUST + i * 2, LpmT3dTrunc(16384.0 * (calm + much * (LpmT3dSin(3.1 * t - i * 0.35) + 0.6 * LpmT3dSin(7.3 * t - i * 0.6)))))
+  Next
+  For i = 0 To w - 1
+    PokeW(u + #CL_U_COLGUST + Place(i), LpmT3dTrunc(16384.0 * across * LpmT3dSin(2.3 * t + i * 0.4)))
+  Next
+EndProcedure
+
+; Cloth k one picture on: its steps, then its mesh m with the two views.
+Procedure SendCloth(k.i, m.i, v0.i, v1.i)
+  Protected u.i = #NUMBERS + k * $400, s.i, at.i = (#CLOCKS + k * $20) & $7FFFFF
+  PokeL(u + #CL_U_PASSES, passes) : PokeL(u + #CL_U_MESH, m & $7FFFFF) : PokeL(u + #CL_U_STRAIN, strain)
+  PokeL(u + #CL_U_VIEWS, v0 & $7FFFFF) : PokeL(u + #CL_U_VIEWS + 4, v1 & $7FFFFF)
+  For s = 0 To #STEPS - 1 : LpmRspqCmd(rq, #CL_CMD_STEP, u & $7FFFFF, at + s * 8, 0) : Next
+  LpmRspqCmd(rq, #CL_CMD_MESH, u & $7FFFFF, at + #STEPS * 8, 0)
+EndProcedure
+
+Procedure SendCloths()
+  Protected k.i, m.i
+  For k = 0 To cloths - 1
+    m = clothMesh[(kind + k) * 2 + strain]
+    If strain : SendCloth(k, m, 0, 0) : Else : SendCloth(k, m, view0[kind + k], view1[kind + k]) : EndIf
+  Next
+EndProcedure
+
+; The point of column c and row j of cloth k is held no longer.
+Procedure Free(k.i, c.i, j.i)
+  PokeW(#POINTS + k * #POINTS_ROOM + j * #CL_ROW + Place(c) + 192, -1)
+EndProcedure
+
+; One pin lets go: a fifth of the flag's edge, the lowest first, the silk's corners, the banners' from one side, all three at once. After the flag's last
+; one the scene soon begins again: the wind takes it away.
+Procedure LetGo()
+  Protected k.i, u.i
+  If scene = #FLAG
+    If loose < 5
+      For k = 0 To cW - 1 : If k * 5 / cW = 4 - loose : Free(0, k, 0) : EndIf : Next
+    EndIf
+    If loose = 4 : endAt = now + 26 : EndIf
+  ElseIf scene = #SILK
+    If loose < 4 : Free(0, (loose & 1) * (cW - 1), (loose >> 1) * (cH - 1)) : EndIf
+    If loose = 3 : PokeL(#NUMBERS + #CL_U_FLAGS, 1) : EndIf
+  Else
+    If loose < 6
+      For k = 0 To 2
+        Free(k, 15 - loose * 3, 0)
+        u = #NUMBERS + k * $400                      ; now it can reach the floor
+        PokeW(u + 4, 16384) : PokeW(u + 10, LpmT3dTrunc(-#BANNER_Y * #UNIT) + 90) : PokeW(u + 12, LpmT3dTrunc(-#BANNER_Y * #UNIT) + 30)
+        PokeL(u + #CL_U_FLAGS, 1)
+      Next
+    EndIf
+  EndIf
+  loose = loose + 1
+EndProcedure
+
+; The scene begins: its cloths as they are at the start.
+Procedure SceneStart()
+  Protected k.i, x.d, z.d
+  If byHand = 0 : scene = partScene[part] : EndIf
+  now = 0 : loose = 0 : endAt = 0 : windX = 0.0 : windZ = 0.0 : hold = 20 : easy = 0 : strainNow = 0.0 : strainMost = 0.0
+  If scene = #FLAG And byHand = 0 : windX = 9.8 : EndIf       ; the flag starts level: this wind lets it down
+  cloths = 1 : target = 6 : kind = #K_FLAG + coarse
+  If scene = #SILK : kind = #K_SILK + coarse : target = 4 : EndIf
+  If scene = #BANNERS : kind = #K_BANNER : target = 4 : cloths = 3 : EndIf
+  If wanted : target = wanted : EndIf
+  passes = target
+  cW = kindW[kind] : cH = kindH[kind] : cRest = kindRest[kind]
+  If scene = #FLAG
+    Numbers(0, cW, cH, cRest, 0.10, 0.25) : FlagStart(0, cW, cH, cRest)
+  ElseIf scene = #SILK
+    x = 0.2 : z = 0.1 : If part = 2 : x = -0.25 : z = 0.15 : EndIf
+    Numbers(0, cW, cH, cRest, 0.05, 0.15) : SilkStart(0, cW, cH, cRest, x, z)
+  Else
+    For k = 0 To 2 : Numbers(k, cW, cH, cRest, 0.08, 0.25) : BannerStart(k, cW, cH, cRest) : Next
+  EndIf
+  fresh = 0
+EndProcedure
+
+; One row of the cloth is measured: how far its edges, and those to the next row, are off their length. An edge of more than
+; two and a half times its length is a fault: the cloth has come apart there.
+Procedure Measure()
+  Protected k.i = now % cloths, j.i = (now * 5) % (cH - 1), at.i, i.i, e.i, x.i, y.i, z.i, d.d, l.d, sum.d, most.d
+  at = #POINTS + k * #POINTS_ROOM + j * #CL_ROW
+  For i = 0 To cW - 2
+    For e = 0 To 1
+      k = at + Place(i) : y = at + Place(i + 1) : If e : y = k + #CL_ROW : EndIf
+      x = PeekW(y) - PeekW(k) : z = PeekW(y + 128) - PeekW(k + 128) : y = PeekW(y + 64) - PeekW(k + 64)
+      d = x * x + y * y + z * z
+      l = LpmT3dSqrt(d) / cRest - 1.0
+      If l > 1.5 : faults = faults + 1 : EndIf
+      If l < 0.0 : l = -l : EndIf
+      sum = sum + l : If l > most : most = l : EndIf
+    Next
+  Next
+  l = sum * 50.0 / (cW - 1)
+  strainNow = strainNow + (l - strainNow) * 0.1
+  strainMost = strainMost + (most * 100.0 - strainMost) * 0.1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TOUR AND THE CONTROLLER
+; ----------------------------------------------------------------------
+
+; A stop of the camera: its angle round the point (x y z) it looks at, its distance from it, its height above the floor.
+Procedure StopAt(a.d, away.d, high.d, x.d, y.d, z.d)
+  Protected k.i = stops * 6
+  stop[k] = a : stop[k + 1] = away : stop[k + 2] = high : stop[k + 3] = x : stop[k + 4] = y : stop[k + 5] = z
+  stops = stops + 1 : partStop[part + 1] = stops
+EndProcedure
+
+; Part n of the tour: its scene, how many pictures, from where to where the strain shows. Its stops follow.
+Procedure TourPart(n.i, which.i, pictures.i, s0.i, s1.i)
+  part = n : partScene[n] = which : partLong[n] = pictures : strainFrom[n] = s0 : strainTo[n] = s1
+EndProcedure
+
+Procedure MakeTour()
+  TourPart(0, #FLAG, 340, 225, 285)
+  StopAt(20.0, 5.6, 4.1, 0.95, 5.0, 0.0) : StopAt(10.0, 5.5, 4.0, 0.95, 5.0, 0.0) : StopAt(0.0, 5.6, 4.3, 0.95, 4.9, 0.0)
+  StopAt(14.0, 7.6, 7.6, 0.1, 3.4, -0.6) : StopAt(80.0, 7.9, 8.4, -0.3, 3.0, -0.8) : StopAt(150.0, 7.2, 7.6, 0.1, 3.6, -0.5) : StopAt(196.0, 5.8, 5.6, 0.7, 4.6, 0.0)
+  TourPart(1, #SILK, 180, 0, 0)
+  StopAt(35.0, 4.9, 2.7, 0.0, 1.5, 0.0) : StopAt(22.0, 4.5, 2.6, 0.0, 1.2, 0.0) : StopAt(2.0, 4.2, 2.3, 0.0, 0.8, 0.0) : StopAt(-22.0, 4.2, 2.2, 0.1, 0.65, 0.0) : StopAt(-44.0, 4.5, 2.5, 0.2, 0.6, 0.0)
+  TourPart(2, #SILK, 160, 36, 84)
+  StopAt(222.0, 4.8, 2.5, 0.0, 1.4, 0.0) : StopAt(238.0, 4.4, 2.4, 0.0, 1.0, 0.0) : StopAt(256.0, 4.3, 2.3, -0.1, 0.75, 0.0) : StopAt(276.0, 4.4, 2.6, -0.2, 0.6, 0.0)
+  TourPart(3, #BANNERS, 330, 110, 165)
+  StopAt(-30.0, 6.6, 1.7, 0.0, 3.5, #BANNER_Z) : StopAt(-10.0, 6.4, 2.0, 0.0, 3.6, #BANNER_Z) : StopAt(16.0, 6.4, 2.6, 0.1, 3.6, #BANNER_Z)
+  StopAt(30.0, 6.4, 3.0, 0.2, 3.5, #BANNER_Z) : StopAt(14.0, 7.0, 3.6, 0.0, 2.7, #BANNER_Z) : StopAt(4.0, 7.2, 4.2, 0.0, 1.6, #BANNER_Z)
+  part = 0
+EndProcedure
+
+; The camera between the part's stops, on a curve through them.
+Procedure Tour()
+  Protected k.i, n.i = partStop[part + 1] - partStop[part], a.i, b.i, c.i, d.i, i.i, f.d, p.d, q.d, v.d, w.d
+  Protected Dim at.d[6]
+  f = now : f = f * (n - 1) / partLong[part]
+  i = LpmT3dTrunc(f) : f = f - i
+  b = partStop[part] + i : c = b + 1 : a = b - 1 : d = c + 1
+  If i = 0 : a = b : EndIf
+  If i >= n - 2 : d = c : EndIf
+  For k = 0 To 5
+    p = stop[a * 6 + k] : q = stop[b * 6 + k] : v = stop[c * 6 + k] : w = stop[d * 6 + k]
+    at[k] = 0.5 * (2.0 * q + f * (v - p + f * (2.0 * p - 5.0 * q + 4.0 * v - w + f * (3.0 * q - p - 3.0 * v + w))))
+  Next
+  LpmT3dSinCos(LpmT3dRad(at[0]))
+  ex = at[3] + at[1] * lpm_t3d_sin : ey = at[2] : ez = at[5] + at[1] * lpm_t3d_cos
+  lookX = at[3] : lookY = at[4] : lookZ = at[5]
+EndProcedure
+
+; The wind's way in this picture. In the tour every scene has its own; by hand it is the stick's, as the camera sees it.
+Procedure Blow()
+  Protected x.d, z.d, t.d = now * #TIME, g.d
+  If byHand
+    LpmT3dSinCos(LpmT3dRad(camA))
+    x = stickX * lpm_t3d_cos - stickY * lpm_t3d_sin : z = -stickX * lpm_t3d_sin - stickY * lpm_t3d_cos
+    g = 0.11 : If scene <> #FLAG : g = 0.07 : EndIf
+    x = x * g : z = z * g
+  ElseIf scene = #FLAG
+    g = (t - 1.6) * 0.4 : If g < 0.0 : g = 0.0 : EndIf : If g > 1.0 : g = 1.0 : EndIf      ; a breeze that goes down, then wind, and gusts in it
+    x = 2.8 + 7.0 / (1.0 + t * t * 1.5) + g * (3.4 + 2.6 * LpmT3dSin(t * 1.1) * LpmT3dSin(t * 0.43 + 0.6)) : z = g * 1.8 * LpmT3dSin(t * 0.7)
+  ElseIf scene = #BANNERS
+    g = LpmT3dSin(t * 0.8) : If g < 0.0 : g = -g * 0.5 : EndIf
+    z = -5.4 * g * g : x = 1.4 * g * LpmT3dSin(t * 0.5)
+  EndIf
+  windX = windX + (x - windX) * 0.25 : windZ = windZ + (z - windZ) * 0.25
+EndProcedure
+
+Procedure TourAgain()
+  byHand = 0 : idle = 0 : view = 0 : wanted = 0 : part = 0 : fresh = 1
+EndProcedure
+
+; The tour's picture has been shown: what comes next in its part, or the next part.
+Procedure TourOn()
+  strain = Bool(now >= strainFrom[part] And now < strainTo[part])
+  If scene = #SILK And now >= 24 And loose < 4 : LetGo() : LetGo() : LetGo() : LetGo() : EndIf
+  If scene = #BANNERS And now >= 236 And loose < 6 And now % 6 = 0 : LetGo() : EndIf
+EndProcedure
+
+Procedure Another(which.i)                           ; scene which by hand
+  scene = which : If scene > #BANNERS : scene = #FLAG : EndIf : If scene < 0 : scene = #BANNERS : EndIf
+  wanted = 0 : fresh = 1
+  camA = 20.0 : camR = 6.0 : camH = 4.6 : lookX = 0.95 : lookY = 4.7 : lookZ = 0.0
+  If scene = #SILK : camR = 4.3 : camH = 2.4 : lookX = 0.0 : lookY = 0.8 : EndIf
+  If scene = #BANNERS : camR = 6.4 : camH = 2.2 : lookX = 0.0 : lookY = 3.5 : lookZ = #BANNER_Z : EndIf
+EndProcedure
+
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, dx.d, dz.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  stickX = x : stickY = y
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  If byHand = 0                                      ; the camera stays where the tour had it
+    byHand = 1 : view = strain
+    dx = ex - lookX : dz = ez - lookZ
+    camA = LpmT3dAtan2(dx, dz) * 57.2957795 : camR = LpmT3dSqrt(dx * dx + dz * dz) : camH = ey
+  EndIf
+  idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = 1 - view : EndIf
+  If p & #LPM_PAD_R : target = target + 1 : If target > 12 : target = 12 : EndIf : wanted = target : passes = target : EndIf
+  If p & #LPM_PAD_L : target = target - 1 : If target < 1 : target = 1 : EndIf : wanted = target : passes = target : EndIf
+  If p & #LPM_PAD_UP : coarse = 0 : fresh = 1 : EndIf
+  If p & #LPM_PAD_DOWN : coarse = 1 : fresh = 1 : EndIf
+  If p & #LPM_PAD_RIGHT : Another(scene + 1) : EndIf
+  If p & #LPM_PAD_LEFT : Another(scene - 1) : EndIf
+  If p & #LPM_PAD_B : LetGo() : EndIf
+  If b & #LPM_PAD_C_RIGHT : camA = camA + 2.5 : EndIf
+  If b & #LPM_PAD_C_LEFT : camA = camA - 2.5 : EndIf
+  If b & #LPM_PAD_C_UP : camH = camH + 0.1 : EndIf
+  If b & #LPM_PAD_C_DOWN : camH = camH - 0.1 : EndIf
+  If camH < 0.4 : camH = 0.4 : EndIf
+  If scene = #FLAG
+    If camH < 1.8 : camH = 1.8 : EndIf : If camH > 9.0 : camH = 9.0 : EndIf
+  ElseIf camH > 5.2 : camH = 5.2 : EndIf
+EndProcedure
+
+; The camera by hand: round the point it looks at; in the hall it stays between the columns.
+Procedure Orbit()
+  LpmT3dSinCos(LpmT3dRad(camA))
+  ex = lookX + camR * lpm_t3d_sin : ey = camH : ez = lookZ + camR * lpm_t3d_cos
+  If scene <> #FLAG
+    If ex > 4.4 : ex = 4.4 : EndIf : If ex < -4.4 : ex = -4.4 : EndIf
+  EndIf
+  strain = view
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Picture n (cl_assets.py) becomes the texture drawn with: w x h texels from (x, y) of its stride texels. 0 when refused.
+Procedure.i Texture(n.i, stride.i, x.i, y.i, w.i, h.i, format.i)
+  Protected at.i = #ART + n * 4096, t.i
+  If LpmRdpLoadPalette(at, 0, 16) = 0 : drawErrs = drawErrs + 1 : EndIf
+  t = LpmRdpLoadTextureSub(at + 64, stride, x, y, w, h, format)
+  If t = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpMode3D(1, 1, 0)
+  ProcedureReturn t
+EndProcedure
+
+; The commands so far go to the RDP; from here on the 3D pipeline draws with texture t (0: none).
+Procedure Hand3D(t.i)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dTexture(t) = 0 And t <> 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+Procedure Draw(frame.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAMES + frame * $300, #OBJECTS + ob * $80, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; Object block ob: turned by deg round the upright axis, then moved.
+Procedure Put(ob.i, x.d, y.d, z.d, deg.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x, y, z)
+  If deg <> 0.0 : LpmT3dRotate(#M, deg, 0.0, 1.0, 0.0) : EndIf
+  LpmT3dObject(#OBJECTS + ob * $80, #M)
+EndProcedure
+
+; Object block ob: what stands at (x y z) pressed on the floor along the sun's rays.
+Procedure PutShadow(ob.i, x.d, y.d, z.d)
+  Protected a.d = -sunX / sunY, c.d = -sunZ / sunY
+  LpmT3dObjectM(#OBJECTS + ob * $80, 1.0, a, 0.0, x + a * y, 0.0, 0.0, 0.0, 0.0, 0.0, c, 1.0, z + c * y)
+EndProcedure
+
+; The frame blocks from the camera. The sun's light, and the weaker one from the other side.
+Procedure Look()
+  Protected r.d = 0.86, g.d = 0.80, b.d = 0.68
+  LpmT3dLookAt(#V, ex, ey, ez, lookX, lookY, lookZ, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK) : LpmT3dFrame(#FRAMES, #P, #V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE) : LpmT3dFrame(#FRAMES + #F_OPEN * $300, #P, #V)
+  LpmT3dAmbient(0.40, 0.44, 0.54)
+  If scene <> #FLAG : LpmT3dAmbient(0.38, 0.35, 0.37) : r = 0.82 : g = 0.73 : b = 0.60 : EndIf
+  LpmT3dLights(2)
+  LpmT3dLightDir(0, sunX, sunY, sunZ, r, g, b, 1.0, 0.95, 0.8)
+  LpmT3dLightDir(1, -sunX, -sunY, -sunZ, 0.36, 0.33, 0.26, 0.0, 0.0, 0.0)
+  LpmT3dShininess(24)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK) : LpmT3dFrame(#FRAMES + #F_FRONT * $300, #P, #V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_SPEC | #T3D_F_CULL_BACK) : LpmT3dFrame(#FRAMES + #F_SHINY * $300, #P, #V)
+  LpmT3dLightDir(0, -sunX, -sunY, -sunZ, r, g, b, 0.0, 0.0, 0.0)
+  LpmT3dLightDir(1, sunX, sunY, sunZ, 0.36, 0.33, 0.26, 0.0, 0.0, 0.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_FRONT) : LpmT3dFrame(#FRAMES + #F_BACK * $300, #P, #V)
+EndProcedure
+
+; Texture times the vertices' colours.
+Procedure Lit()
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+EndProcedure
+
+; The floor m in one bright colour; depth: #LPM_Z_ON or #LPM_Z_OFF.
+Procedure FloorFlat(m.i, depth.i)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpDepth(depth)
+  LpmRdpPrimColour(255, 236, 200, 255)
+  Hand3D(0)
+  Draw(#F_PLAIN, 0, m)
+EndProcedure
+
+; The shadows of the cloths (and of the ball) on it, then the floor's picture n over them.
+Procedure FloorPicture(m.i, n.i)
+  Protected t.i, k.i
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpPrimColour(22, 26, 44, 255)
+  Hand3D(0)
+  If scene <> #FLAG : Draw(#F_OPEN, 9, ball) : EndIf
+  For k = 0 To cloths - 1 : Draw(#F_OPEN, 5 + k, clothMesh[(kind + k) * 2 + strain]) : Next
+  t = Texture(n, 64, 0, 0, 64, 64, #CI4_WRAP)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpPrimColour(255, 255, 255, 178)
+  Hand3D(t)
+  Draw(#F_PLAIN, 0, m)
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure.i Clock(at.i)                              ; one command's time on the RSP in microseconds, from its two clocks
+  ProcedureReturn ((PeekL(at + 4) - PeekL(at)) & $FFFFFF) * 2 / 125
+EndProcedure
+
+; The picture before has ended: its times, and the load controller. One picture that took too long: a pass less, down to 2; if that is
+; not enough the next scene starts with the coarse grid. Thirty with room: a pass more, up to what the scene wants, and then the fine
+; grid again for the next scene (by hand the grid is the hand's).
+Procedure Ended()
+  Protected k.i, n.i
+  cpuUs = Us(cpuDone - startAt)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = cpuUs : If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  If LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+  If now = 0 : ProcedureReturn : EndIf               ; (that was the dark one between two scenes)
+  stepUs = 0 : meshUs = 0
+  For k = 0 To cloths - 1
+    For n = 0 To #STEPS - 1 : stepUs = stepUs + Clock(#CLOCKS + k * $20 + n * 8) : Next
+    meshUs = meshUs + Clock(#CLOCKS + k * $20 + #STEPS * 8)
+  Next
+  If hold : hold = hold - 1 : EndIf
+  If wholeUs > #FULL
+    easy = 0
+    If hold = 0
+      hold = 6
+      If passes > 2 : passes = passes - 1 : Else : coarse = 1 : EndIf
+    EndIf
+  ElseIf wholeUs < #EASY
+    easy = easy + 1
+    If easy > 30
+      easy = 0
+      If passes < target : passes = passes + 1 : ElseIf byHand = 0 : coarse = 0 : EndIf
+    EndIf
+  EndIf
+  If byHand = 0 And toursDone = 0
+    n = part * 8
+    took[n] = took[n] + 1 : took[n + 4] = took[n + 4] + wholeUs
+    If stepUs > took[n + 1] : took[n + 1] = stepUs : EndIf
+    If meshUs > took[n + 2] : took[n + 2] = meshUs : EndIf
+    If cpuUs > took[n + 3] : took[n + 3] = cpuUs : EndIf
+    If wholeUs > took[n + 5] : took[n + 5] = wholeUs : EndIf
+    If took[n + 6] = 0 Or passes < took[n + 6] : took[n + 6] = passes : EndIf
+    strainSum[part] = strainSum[part] + strainNow
+  EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; How many constraints the cloths on the screen have.
+Procedure.i Links()
+  ProcedureReturn cloths * ((cW - 1) * cH + cW * (cH - 1) + 2 * (cW - 1) * (cH - 1) + (cW - 3) * cH + cW * (cH - 2))
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s = "The flag", b.s = "", v.s = "textured"
+  If scene = #SILK : a = "The silk" : EndIf
+  If scene = #BANNERS : a = "The banners" : b = "3 x " : EndIf
+  If strain : v = "strain in colours" : EndIf
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(0, 191, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  LpmTextPrint(small, 20, 191, "^1" + a + "^0   " + v + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(late))
+  LpmTextPrint(small, 20, 204, b + Str(cW) + " x " + Str(cH) + " points   " + Str(Links()) + " constraints   " + Str(passes) + " passes x " + Str(#STEPS) + " steps")
+  LpmTextPrint(small, 20, 217, "RSP " + Tenth(stepUs / 100) + " + " + Tenth(meshUs / 100) + "  CPU " + Tenth(cpuUs / 100) + "  picture " + Tenth(wholeUs / 100) + " ms  strain " + Tenth(LpmT3dTrunc(strainNow * 10.0)) + " %")
+EndProcedure
+
+; Cloth k in its own place.
+Procedure PutCloth(k.i)
+  If scene = #FLAG
+    Put(2, 0.0, 5.95, 0.0, 0.0) : PutShadow(5, 0.0, 5.95, 0.0)
+  ElseIf scene = #SILK
+    Put(2, 0.0, #SILK_Y, 0.0, 0.0) : PutShadow(5, 0.0, #SILK_Y, 0.0)
+  Else
+    Put(2 + k, (k - 1) * 2.9, #BANNER_Y, #BANNER_Z, 0.0) : PutShadow(5 + k, (k - 1) * 2.9, #BANNER_Y, #BANNER_Z)
+  EndIf
+EndProcedure
+
+; Piece h of cloth k's picture, over mesh m: both sides.
+Procedure DrawPiece(k.i, h.i, m.i)
+  Protected c.i = (kind + k) * 8 + h * 4, t.i, stride.i = 80
+  If scene = #BANNERS : stride = 112 : EndIf
+  t = Texture(kindArt[kind + k], stride, cuts[c], cuts[c + 1], cuts[c + 2], cuts[c + 3], #CI4)
+  Lit()
+  Hand3D(t)
+  Draw(#F_FRONT, 2 + k, m) : Draw(#F_BACK, 2 + k, m)
+EndProcedure
+
+Procedure DrawCloths()
+  Protected k.i, t.i
+  If strain
+    t = Texture(#ART_CELL, 32, 0, 0, 32, 32, #CI4_WRAP)
+    Lit()
+    Hand3D(t)
+    For k = 0 To cloths - 1
+      t = clothMesh[(kind + k) * 2 + 1]
+      Draw(#F_FRONT, 2 + k, t) : Draw(#F_BACK, 2 + k, t)
+    Next
+  Else
+    For k = 0 To cloths - 1
+      DrawPiece(k, 0, view0[kind + k]) : DrawPiece(k, 1, view1[kind + k])
+    Next
+  EndIf
+EndProcedure
+
+; The scenery behind the shadows: the sky and the hills, or the hall's walls and windows; the floor's bright ground.
+Procedure Behind()
+  Protected t.i
+  If scene = #FLAG
+    t = Texture(#ART_CLOUDS, 64, 0, 0, 64, 64, #CI4_WRAP)
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmRdpPrimColour(255, 252, 246, 255)
+    LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    Hand3D(t)
+    Draw(#F_PLAIN, 1, sky)
+    LpmRdpMode3D(0, 0, 0)
+    Hand3D(0)
+    Draw(#F_PLAIN, 0, hills)
+    FloorFlat(paving, #LPM_Z_ON)
+  Else
+    t = Texture(#ART_STONE, 64, 0, 0, 64, 64, #CI4_WRAP)
+    Lit()
+    LpmRdpDepth(#LPM_Z_OFF)
+    Hand3D(t)
+    Draw(#F_PLAIN, 0, shell)
+    t = Texture(#ART_WINDOW, 64, 0, 0, 64, 64, #CI4)
+    LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+    LpmRdpBlender(#LPM_BLEND_MULTIPLY)               ; what is not glass is clear
+    Hand3D(t)
+    Draw(#F_PLAIN, 0, glass)
+    FloorFlat(floorMesh, #LPM_Z_OFF)
+  EndIf
+EndProcedure
+
+; The scenery in front of them.
+Procedure Around()
+  Protected t.i
+  If scene = #FLAG
+    FloorPicture(paving, #ART_PAVING)
+    t = Texture(#ART_STONE, 64, 0, 0, 64, 64, #CI4_WRAP)
+    Lit()
+    LpmRdpDepth(#LPM_Z_ON)
+    Hand3D(t)
+    Draw(#F_PLAIN, 0, walls)
+    LpmRdpMode3D(0, 0, 0)
+    Hand3D(0)
+    Draw(#F_PLAIN, 0, pole)
+  Else
+    FloorPicture(floorMesh, #ART_MARBLE)
+    t = Texture(#ART_STONE, 64, 0, 0, 64, 64, #CI4_WRAP)
+    Lit()
+    LpmRdpDepth(#LPM_Z_ON)
+    Hand3D(t)
+    Draw(#F_PLAIN, 0, pillars)
+    LpmRdpMode3D(0, 0, 0)
+    Hand3D(0)
+    Draw(#F_SHINY, 8, ball)
+  EndIf
+EndProcedure
+
+; How dark the picture is, 0 to 255: a scene comes out of the dark and goes into it.
+Procedure.i Dark()
+  Protected k.i = #FADE, left.i = 1000
+  If now < k : k = now : EndIf
+  If byHand = 0 : left = partLong[part] - now : EndIf
+  If endAt : left = endAt - now : EndIf
+  If left < k : k = left : EndIf
+  If k < 0 : k = 0 : EndIf
+  ProcedureReturn 255 - k * 255 / #FADE
+EndProcedure
+
+; The sun of the scene: outside, or through the hall's windows.
+Procedure Sun(inside.i)
+  Protected l.d
+  sunX = 0.45 : sunY = 0.77 : sunZ = 0.45
+  If inside : sunX = 0.25 : sunY = 0.88 : sunZ = 0.30 : EndIf   ; (steep: a banner's shadow ends on the floor)
+  l = LpmT3dSqrt(sunX * sunX + sunY * sunY + sunZ * sunZ) : sunX = sunX / l : sunY = sunY / l : sunZ = sunZ / l
+EndProcedure
+
+; Hands picture fb over to the screen.
+Procedure Shown(fb.i)
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+Procedure DrawPicture()
+  Protected fb.i, k.i
+  fb = NextBuffer()
+  LpmRspqWait(LpmRspqFence())                        ; nobody reads the blocks now
+  If picture : Ended() : EndIf
+  startAt = LpmCpuCount()
+  Hand()
+  If byHand = 0 And fresh = 0
+    tourPictures = tourPictures + 1
+    If now >= partLong[part]
+      part = part + 1 : fresh = 1
+      If part = #PARTS : part = 0 : toursDone = toursDone + 1 : If toursDone = 1 : Result() : EndIf : EndIf
+    EndIf
+  EndIf
+  If endAt And now >= endAt : fresh = 1 : EndIf
+  If fresh                                           ; one dark picture, in which the scene is set up
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, 0, 320, 240)
+    SceneStart()
+    Shown(fb)
+    ProcedureReturn
+  EndIf
+  now = now + 1
+  If byHand : Orbit() : Else : Tour() : TourOn() : EndIf
+  Sun(Bool(scene <> #FLAG))
+  Look()
+  Put(0, 0.0, 0.0, 0.0, 0.0)
+  Put(1, ex, ey, ez, picture * 0.03)
+  For k = 0 To cloths - 1 : PutCloth(k) : Next
+  Put(8, 0.0, #BALL_Y, 0.0, 0.0) : PutShadow(9, 0.0, #BALL_Y, 0.0)
+  LpmRdpAttach(fb)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  Behind()
+  LpmRspqFlush()                                     ; the RSP and the RDP begin; the CPU works out the wind
+  If now > 1 : Measure() : EndIf
+  Blow()
+  For k = 0 To cloths - 1
+    If scene = #FLAG : Wind(k, cW, cH, windX, windZ, 0.8, 0.24, 0.12) : Else : Wind(k, cW, cH, windX, windZ, 0.7, 0.4, 0.4) : EndIf
+  Next
+  SendCloths()
+  Around()
+  DrawCloths()
+  LpmRdpDepth(#LPM_Z_OFF)
+  k = Dark()
+  If k : LpmRdpModeFlat(0, 0, 0, k) : LpmRdpFillRect(0, 0, 320, 240) : EndIf
+  HeadUp()
+  Shown(fb)
+EndProcedure
+
+; The result words, at the end of the tour's first round (or when the setting up failed).
+Procedure Result()
+  Protected k.i, n.i, at.i
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, faults) : PokeL(#OUT + $24, tourPictures) : PokeL(#OUT + $28, late) : PokeL(#OUT + $2C, picture)
+  PokeL(#OUT + $30, sceneTop) : PokeL(#OUT + $34, clothTop) : PokeL(#OUT + $38, meshBad) : PokeL(#OUT + $3C, meshWants)
+  For k = 0 To #PARTS - 1
+    at = #OUT + $40 + k * $20
+    n = took[k * 8] : If n = 0 : n = 1 : EndIf
+    PokeL(at, took[k * 8]) : PokeL(at + 4, took[k * 8 + 1]) : PokeL(at + 8, took[k * 8 + 2]) : PokeL(at + 12, took[k * 8 + 3])
+    PokeL(at + 16, took[k * 8 + 4] / n) : PokeL(at + 20, took[k * 8 + 5]) : PokeL(at + 24, took[k * 8 + 6]) : PokeL(at + 28, LpmT3dTrunc(strainSum[k] * 100.0 / n))
+  Next
+  If steps = #ALL_STEPS : PokeL(#OUT, $434C5448) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("CLOTH DONE")
+EndProcedure
+
+; The title card, two pages. Any button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: cloth")
+        LpmTextDraw(@cardA[0], 16, 40)
+      Else
+        LpmTextPrint(title, 160, 13, "The controller")
+        LpmTextDraw(@cardB[0], 16, 40)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #ZBUFFER, $A0400000, $A0600000)            ; the pictures below the Z buffer
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(3, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Ran(3, LoadFile(2, #ART, #ART_ROOM))
+  Sun(0)
+  MakeSky() : MakeHills() : MakeTower()
+  Sun(1)
+  MakeHall() : MakeBall()
+  MakeKinds()
+  MakeTour()
+  Ran(4, Bool(meshErrs = 0))
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "Its constraints are solved on the RSP's vector unit." + nl + "^1The flag^0: in gusting wind." + nl + "^1The silk^0: let fall over a ball, it slides off." + nl + "^1The banners^0: three cloths, until their pins let go." + nl + nl + "Verlet integration with relaxed constraints as in Thomas Jakobsen, " + q + "Advanced Character Physics" + q + ", 2001." + nl + "Verlet cloth on the N64: Engine 64 by zoncabe, 2026, on the CPU." + nl + nl + "The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1Stick^0: the wind" + nl + "^1B^0: a pin lets go" + nl + "^1A^0 or ^1Z^0: the picture, or the strain in colours" + nl + "^1L^0, ^1R^0: fewer or more relaxation passes" + nl + "^1C left, right, up, down^0: the camera" + nl + "^1Cross left, right^0: the scene" + nl + "^1Cross up, down^0: the fine grid, the coarse grid" + nl + "^1Start^0: the tour from its beginning" + nl + nl + "The camera makes its tour until a hand is on the controller, and again after ten seconds without one.")
+  Ran(5, Bool(n <> 0 And k <> 0))
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS : Result() : Repeat : ForEver : EndIf
+  LpmPadScan()
+  TitleCard()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+Main()

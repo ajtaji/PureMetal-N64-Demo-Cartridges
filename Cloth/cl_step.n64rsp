@@ -1,0 +1,581 @@
+; ======================================================================
+;  cl_step.n64rsp - one time step of a cloth: the points move, then the constraints are relaxed
+; ======================================================================
+;  THE COMMAND #CL_CMD_STEP: RspqArg(0) the cloth's numbers (cl_ids.pmi lists them), RspqArg(1) where the clock at its start
+;  and at its end goes, 8 bytes; both physical.
+;
+;  1. THE MOVE (Verlet). A point's speed is the way it went in the step before. Its new place is
+;       p + (p - before) x keep + n x ((wind - speed) . n) x take + gravity
+;     n is the normal of the last picture's mesh: the wind pushes a cloth where it stands across it and slides along it where it does
+;     not, and that is what makes a flag beat. keep is smaller for a point that touches the ball or the floor: that is the friction.
+;  2. THE RELAXING (Jakobsen). Each constraint is two points and the length that should be between them. With d the way from one to
+;     the other and s = |d|^2 / rest^2, each of the two moves by d x g, g = h / 2 x (1 + h), h = (1 - s) / 2. That is the
+;     series of Jakobsen's rest^2 / (|d|^2 + rest^2) - 1 / 2 up to its square: no root and no division, and the same place to rest in. A
+;     pinned point does not move and its partner goes the whole way.
+;  THE ORDER. A pass goes over the rows from one end to the other. At a row it relaxes FAMILIES of constraints, each family one
+;  vector of eight at a time. In a family no point appears twice: a run of even columns with a run of odd ones, or two runs of two
+;  rows. So a vector step never moves a point twice, and the next family already sees what the one before did. A constraint on the
+;  row is done when its first row comes by; so the pull of the pins runs down the whole cloth in one pass. Passes go two by two
+;  forwards and two by two backwards. The pass's kinds take turns too: edges with the cells' two diagonals, edges with the two that
+;  keep it from creasing (over three columns, over two rows).
+;  3. THE BALL AND THE FLOOR, at each row when its constraints are done: a point inside the ball goes out along the line from its middle.
+;
+;  NUMBERS. Places: 8,192 a unit, 16 bits, so a cloth lives in a box of 8 units. d x scale makes a rest length about 0.707 of 32,768,
+;  its square half of it: s / 2 is a 16-bit fraction and holds up to twice the rest length's square, past which it stays at the limit.
+;
+;  MEMORY. Four rows of places in the scratch, a ring: this row, the next two, and the one that comes in while they are worked on.
+;  Scratch: 0 the numbers (512 bytes); 608 the rows' addresses in the scratch; 640 the ring, 1,024. The move uses the ring's room for
+;  its own rows: places, before, normals, new places.
+; ======================================================================
+#RSP_SEGMENT_ClothStep = #CL_SEG_STEP
+Procedure ClothStep()
+  ASM
+    addiu sp, sp, -48
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+    mfc0  t0, $12                            ; the RCP's clock
+    lw    t1, global_rspqarg+4(zero)
+    sw    t0, 40(sp)
+    sw    t1, 44(sp)
+    addiu s0, zero, global_rspq_scratch      ; s0: the numbers, all through
+    lw    k1, global_rspqarg+0(zero)
+    addu  k0, s0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 511                      ; (slot)
+    vxor  $v30, $v30, $v30                   ; $v30: 0, all through
+    lw    s5, 96(s0)                         ; s5: halves, all through
+    ctc2  zero, $0                           ; no carries: adds and compares take the values alone
+
+    ; ---------------- 1. the move ----------------
+    lqv   $v29[0], 0(s0)                     ; V0
+    lqv   $v28[0], 16(s0)                    ; V1
+    lqv   $v27[0], 32(s0)                    ; V2
+    vadd  $v26, $v30, $v29[1]                ; the ball's friction in every element
+    vadd  $v25, $v30, $v29[2]                ; the floor's
+    lw    s1, 80(s0)                         ; places
+    lw    s2, 84(s0)                         ; places before
+    lw    s3, 88(s0)                         ; normals
+    lw    s4, 92(s0)                         ; rows to go
+    addiu s6, s0, 192                        ; the rows' gusts
+    addiu s7, s0, 640                        ; places at 0, before at 256, normals at 448, new at 640
+cls_move:
+    addu  k0, s7, zero
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    addiu k0, s7, 256
+    addu  k1, s2, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 191                      ; (slot)
+    addiu k0, s7, 448
+    addu  k1, s3, zero
+    jal   rspqk_dma_in                       ; waited: the two before it are there too, and last row's way out is over
+    addiu v0, zero, 191                      ; (slot)
+    lsv   $v24[0], 0(s6)                     ; this row's gust
+    addiu t9, zero, 2                        ; the even columns, then the odd ones
+    addu  a0, s7, zero                       ; places
+    addiu a1, s0, 128                        ; the columns' gusts
+cls_mhalf:
+    addu  t8, s5, zero
+    addu  a2, a0, zero
+    addu  a3, a1, zero
+cls_mvec:
+    lqv   $v1[0], 0(a2)                      ; p
+    lqv   $v2[0], 64(a2)
+    lqv   $v3[0], 128(a2)
+    lqv   $v5[0], 256(a2)                    ; before
+    lqv   $v6[0], 320(a2)
+    lqv   $v7[0], 384(a2)
+    vsub  $v11, $v1, $v5                     ; v: the speed
+    lqv   $v8[0], 448(a2)                    ; n
+    vsub  $v12, $v2, $v6
+    lqv   $v9[0], 512(a2)
+    vsub  $v13, $v3, $v7
+    lqv   $v10[0], 576(a2)
+    vsub  $v14, $v1, $v28[0]                 ; from the ball's middle
+    lqv   $v4[0], 192(a2)                    ; the hold
+    vsub  $v15, $v2, $v28[1]
+    lqv   $v20[0], 0(a3)                     ; the columns' gusts
+    vsub  $v16, $v3, $v28[2]
+    addiu a3, a3, 16
+    vadd  $v20, $v20, $v24[0]                ; the gust here, 16,384 is 1
+    vmudh $v14, $v14, $v28[3]
+    vmudh $v15, $v15, $v28[3]
+    vmudh $v16, $v16, $v28[3]
+    vmulf $v21, $v20, $v27[4]                ; the wind here
+    vmulf $v22, $v20, $v27[5]
+    vmulf $v23, $v20, $v27[6]
+    vmulf $v17, $v14, $v14                   ; how far from the ball's middle, squared
+    vmacf $v17, $v15, $v15
+    vmacf $v17, $v16, $v16
+    vsub  $v21, $v21, $v11                   ; the wind as the moving point feels it
+    vsub  $v22, $v22, $v12
+    vsub  $v23, $v23, $v13
+    vadd  $v18, $v30, $v29[0]                ; what is left of the speed ...
+    vlt   $v19, $v17, $v29[4]
+    vmrg  $v18, $v26, $v18                   ; ... on the ball ...
+    vlt   $v19, $v2, $v29[5]
+    vmrg  $v18, $v25, $v18                   ; ... on the floor
+    vmulf $v20, $v8, $v21                    ; the part of it that stands across the cloth
+    vmacf $v20, $v9, $v22
+    vmacf $v20, $v10, $v23
+    vmulf $v20, $v20, $v29[3]
+    vmulf $v21, $v11, $v18                   ; the way of this step
+    vmacf $v21, $v8, $v20
+    vmulf $v22, $v12, $v18
+    vmacf $v22, $v9, $v20
+    vmulf $v23, $v13, $v18
+    vmacf $v23, $v10, $v20
+    vadd  $v21, $v21, $v27[0]                ; gravity
+    vadd  $v22, $v22, $v27[1]
+    vadd  $v23, $v23, $v27[2]
+    vlt   $v21, $v21, $v28[4]                ; not faster than the greatest speed
+    vlt   $v22, $v22, $v28[4]
+    vlt   $v23, $v23, $v28[4]
+    vge   $v21, $v21, $v28[5]
+    vge   $v22, $v22, $v28[5]
+    vge   $v23, $v23, $v28[5]
+    vand  $v21, $v21, $v4                    ; a pinned point stays
+    vand  $v22, $v22, $v4
+    vand  $v23, $v23, $v4
+    vadd  $v21, $v21, $v1
+    vadd  $v22, $v22, $v2
+    vadd  $v23, $v23, $v3
+    addiu t8, t8, -1
+    sqv   $v21[0], 640(a2)
+    sqv   $v22[0], 704(a2)
+    sqv   $v23[0], 768(a2)
+    bne   t8, zero, cls_mvec
+    addiu a2, a2, 16                         ; (slot)
+    addiu t9, t9, -1
+    addiu a0, a0, 32
+    bne   t9, zero, cls_mhalf
+    addiu a1, a1, 32                         ; (slot)
+    addu  k0, s7, zero                       ; the places it had are the places before
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 191                      ; (slot)
+    addiu k0, s7, 640
+    addu  k1, s1, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 191                      ; (slot)
+    addiu s1, s1, 256
+    addiu s2, s2, 256
+    addiu s3, s3, 256
+    addiu s4, s4, -1
+    bne   s4, zero, cls_move
+    addiu s6, s6, 2                          ; (slot)
+
+    ; ---------------- 2. the passes ----------------
+    ; s7: the pass (0, 1, 2 ...). s1: this row's memory, s2: from a row to the next (256 or -256), s3: rows to go, s4: this row's place
+    ; in the ring (0, 256, 512, 768), s6: the pass's families.
+    addu  s7, zero, zero
+cls_pass:
+    lw    t0, 100(s0)
+    beq   s7, t0, cls_done
+    lw    s3, 92(s0)                         ; (slot)
+    lw    s1, 80(s0)
+    andi  t1, s7, 2
+    beq   t1, zero, cls_forwards
+    addiu s2, zero, 256                      ; (slot)
+    addiu t2, s3, -1                         ; backwards: from the last row
+    sll   t2, t2, 8
+    addu  s1, s1, t2
+    addiu s2, zero, -256
+cls_forwards:
+    andi  t1, s7, 1
+    sll   t1, t1, 7
+    addu  s6, s0, t1
+    addiu s6, s6, 256
+    addu  s4, zero, zero
+    ; the first four rows (H is 4 at least)
+    addiu t9, zero, 4
+    addiu k0, s0, 640
+    addu  k1, s1, zero
+    addiu v0, zero, 255
+cls_first:
+    jal   rspqk_dma_in_async
+    addiu t9, t9, -1                         ; (slot)
+    addiu k0, k0, 256
+    bne   t9, zero, cls_first
+    addu  k1, k1, s2                         ; (slot)
+    jal   rspqk_dma_idle
+    nop
+cls_row:
+    ; the three rows' addresses
+    addiu t0, s4, 256
+    addiu t1, s4, 512
+    andi  t0, t0, 1023
+    andi  t1, t1, 1023
+    addiu t2, s0, 640
+    addu  t3, t2, s4
+    addu  t0, t2, t0
+    addu  t1, t2, t1
+    sw    t3, 608(s0)
+    sw    t0, 612(s0)
+    sw    t1, 616(s0)
+    ; how many of the eight families this row has: the ones that reach the next row, or the one after, need it to be there
+    addiu t8, zero, 8
+    andi  t1, s7, 1
+    slti  t0, s3, 3
+    beq   t0, zero, cls_count
+    slti  t0, s3, 2                          ; (slot)
+    beq   t1, zero, cls_counteven
+    addiu t8, zero, 6                        ; (slot) odd pass, two rows left: 6
+    beq   t0, zero, cls_count
+    nop
+    j     cls_count
+    addiu t8, zero, 4                        ; (slot) odd pass, the last row: 4
+cls_counteven:
+    addiu t8, zero, 8
+    beq   t0, zero, cls_count
+    nop
+    addiu t8, zero, 2                        ; even pass, the last row: 2
+cls_count:
+    ; may one of the rows have a pin? a3: 0 no
+    lw    t0, 104(s0)
+    andi  a3, t0, 2
+    bne   a3, zero, cls_families
+    lw    t1, 92(s0)                         ; (slot)
+    blez  s2, cls_pinback
+    slti  a3, s3, 4                          ; (slot) backwards: the first row is among the last three
+    subu  t1, t1, s3                         ; forwards: only at the first row
+    sltiu a3, t1, 1
+cls_pinback:
+cls_families:
+    addu  t9, s6, zero
+cls_family:
+    lh    t0, 2(t9)
+    lh    t1, 6(t9)
+    lh    a0, 0(t9)
+    lh    a1, 4(t9)
+    addu  t0, t0, s0
+    addu  t1, t1, s0
+    lw    t0, 608(t0)
+    lw    t1, 608(t1)
+    lh    t2, 8(t9)
+    addu  a0, a0, t0                         ; a0: the first points
+    addu  a1, a1, t1                         ; a1: the second points
+    addu  t2, t2, s0
+    ldv   $v31[0], 0(t2)                     ; scale, rest^2, stiffness
+    lh    t3, 10(t9)
+    addu  a2, s5, zero
+    vadd  $v29, $v30, $v31[1]
+    bne   a3, zero, cls_pinned
+    slti  t0, s5, 2                          ; (slot)
+    beq   t0, zero, cls_two
+    lh    t2, 12(t9)                         ; (slot) the second eight's elements
+cls_link:
+    ; ---- eight constraints between free points ----
+    lqv   $v1[0], 0(a0)
+    lqv   $v4[0], 0(a1)
+    lrv   $v4[0], 16(a1)
+    lqv   $v2[0], 64(a0)
+    lqv   $v5[0], 64(a1)
+    lrv   $v5[0], 80(a1)
+    lqv   $v3[0], 128(a0)
+    lqv   $v6[0], 128(a1)
+    lrv   $v6[0], 144(a1)
+    ctc2  t3, $1                             ; the pairs that are there
+    vsub  $v7, $v4, $v1                      ; d
+    vsub  $v8, $v5, $v2
+    vsub  $v9, $v6, $v3
+    vmudh $v10, $v7, $v31[0]
+    vmudh $v11, $v8, $v31[0]
+    vmudh $v12, $v9, $v31[0]
+    vmulf $v13, $v10, $v10                   ; s / 2
+    vmacf $v13, $v11, $v11
+    vmacf $v13, $v12, $v12
+    vsub  $v13, $v29, $v13                   ; h
+    vmulf $v14, $v13, $v31[2]
+    vmulf $v15, $v14, $v13
+    vadd  $v14, $v14, $v15                   ; g
+    vmrg  $v14, $v14, $v30
+    vmulf $v16, $v7, $v14
+    vmulf $v17, $v8, $v14
+    vmulf $v18, $v9, $v14
+    vsub  $v1, $v1, $v16
+    vsub  $v2, $v2, $v17
+    vsub  $v3, $v3, $v18
+    vadd  $v4, $v4, $v16
+    vadd  $v5, $v5, $v17
+    vadd  $v6, $v6, $v18
+    sqv   $v1[0], 0(a0)
+    sqv   $v2[0], 64(a0)
+    sqv   $v3[0], 128(a0)
+    sqv   $v4[0], 0(a1)
+    srv   $v4[0], 16(a1)
+    sqv   $v5[0], 64(a1)
+    srv   $v5[0], 80(a1)
+    sqv   $v6[0], 128(a1)
+    srv   $v6[0], 144(a1)
+    addiu a2, a2, -1
+    addiu a0, a0, 16
+    addiu a1, a1, 16
+    bne   a2, zero, cls_link
+    lh    t3, 12(t9)                         ; (slot)
+cls_next:
+    addiu t8, t8, -1
+    bne   t8, zero, cls_family
+    addiu t9, t9, 16                         ; (slot)
+    j     cls_rowdone
+    nop
+cls_two:
+    ; ---- sixteen constraints between free points: cls_link's work for both halves at once, a's first eight pairs in $v1 - $v12, the
+    ; second eight in $v13 - $v24. The order is the one that keeps the scalar and the vector unit busy together: 75 cycles, where cls_link
+    ; twice takes 124. The second points are stored before the first ones: a run that begins one or two columns further on ends in the
+    ; first places of what lies behind it, with a pair that is not there, and puts back what it read.
+    lqv   $v1[0], 0(a0)
+    lqv   $v4[0], 0(a1)
+    lqv   $v14[0], 80(a0)
+    lrv   $v4[0], 16(a1)
+    lqv   $v17[0], 80(a1)
+    lrv   $v17[0], 96(a1)
+    lqv   $v3[0], 128(a0)
+    lqv   $v13[0], 16(a0)
+    lqv   $v5[0], 64(a1)
+    lrv   $v5[0], 80(a1)
+    vsub  $v20, $v17, $v14
+    vsub  $v7, $v4, $v1
+    lqv   $v2[0], 64(a0)
+    lqv   $v6[0], 128(a1)
+    lrv   $v6[0], 144(a1)
+    lqv   $v15[0], 144(a0)
+    lqv   $v16[0], 16(a1)
+    vsub  $v8, $v5, $v2
+    lrv   $v16[0], 32(a1)
+    vmudh $v23, $v20, $v31[0]
+    lqv   $v18[0], 144(a1)
+    vsub  $v9, $v6, $v3
+    vmudh $v10, $v7, $v31[0]
+    lrv   $v18[0], 160(a1)
+    vmudh $v11, $v8, $v31[0]
+    vsub  $v19, $v16, $v13
+    vmudh $v12, $v9, $v31[0]
+    vsub  $v21, $v18, $v15
+    vmulf $v10, $v10, $v10
+    vmacf $v10, $v11, $v11
+    vmacf $v10, $v12, $v12
+    vmudh $v22, $v19, $v31[0]
+    vmudh $v24, $v21, $v31[0]
+    vsub  $v10, $v29, $v10
+    vmulf $v22, $v22, $v22
+    vmacf $v22, $v23, $v23
+    vmacf $v22, $v24, $v24
+    vmulf $v11, $v10, $v31[2]
+    vsub  $v22, $v29, $v22
+    vmulf $v12, $v11, $v10
+    ctc2  t3, $1
+    vmulf $v23, $v22, $v31[2]
+    vadd  $v11, $v11, $v12
+    vmulf $v24, $v23, $v22
+    vmrg  $v11, $v11, $v30
+    ctc2  t2, $1
+    vadd  $v23, $v23, $v24
+    vmulf $v9, $v9, $v11
+    vmulf $v7, $v7, $v11
+    vmulf $v8, $v8, $v11
+    vmrg  $v23, $v23, $v30
+    vadd  $v6, $v6, $v9
+    vadd  $v4, $v4, $v7
+    vadd  $v5, $v5, $v8
+    vmulf $v21, $v21, $v23
+    vmulf $v19, $v19, $v23
+    sqv   $v6[0], 128(a1)
+    vmulf $v20, $v20, $v23
+    sqv   $v4[0], 0(a1)
+    srv   $v5[0], 80(a1)
+    vadd  $v18, $v18, $v21
+    vadd  $v16, $v16, $v19
+    sqv   $v5[0], 64(a1)
+    vadd  $v17, $v17, $v20
+    srv   $v6[0], 144(a1)
+    srv   $v4[0], 16(a1)
+    vsub  $v3, $v3, $v9
+    vsub  $v2, $v2, $v8
+    sqv   $v18[0], 144(a1)
+    sqv   $v16[0], 16(a1)
+    srv   $v18[0], 160(a1)
+    vsub  $v13, $v13, $v19
+    vsub  $v15, $v15, $v21
+    srv   $v16[0], 32(a1)
+    sqv   $v17[0], 80(a1)
+    vsub  $v14, $v14, $v20
+    vsub  $v1, $v1, $v7
+    srv   $v17[0], 96(a1)
+    sqv   $v3[0], 128(a0)
+    sqv   $v15[0], 144(a0)
+    sqv   $v14[0], 80(a0)
+    sqv   $v2[0], 64(a0)
+    sqv   $v1[0], 0(a0)
+    j     cls_next
+    sqv   $v13[0], 16(a0)                 ; (slot)
+cls_pinned:
+    ; ---- the same with the holds: a point moves by d x g, twice that when its partner is pinned, not at all when it is ----
+    lqv   $v1[0], 0(a0)
+    lqv   $v4[0], 0(a1)
+    lrv   $v4[0], 16(a1)
+    lqv   $v2[0], 64(a0)
+    lqv   $v5[0], 64(a1)
+    lrv   $v5[0], 80(a1)
+    lqv   $v3[0], 128(a0)
+    lqv   $v6[0], 128(a1)
+    lrv   $v6[0], 144(a1)
+    lqv   $v19[0], 192(a0)
+    lqv   $v20[0], 192(a1)
+    lrv   $v20[0], 208(a1)
+    ctc2  t3, $1
+    vsub  $v7, $v4, $v1
+    vsub  $v8, $v5, $v2
+    vsub  $v9, $v6, $v3
+    vmudh $v10, $v7, $v31[0]
+    vmudh $v11, $v8, $v31[0]
+    vmudh $v12, $v9, $v31[0]
+    vmulf $v13, $v10, $v10
+    vmacf $v13, $v11, $v11
+    vmacf $v13, $v12, $v12
+    vsub  $v13, $v29, $v13
+    vmulf $v14, $v13, $v31[2]
+    vmulf $v15, $v14, $v13
+    vadd  $v14, $v14, $v15
+    vmrg  $v14, $v14, $v30
+    vand  $v21, $v19, $v20                   ; both free: -1
+    vadd  $v22, $v19, $v19
+    vadd  $v23, $v20, $v20
+    vsub  $v22, $v22, $v21                   ; the first point's share: -1, -2 or 0
+    vsub  $v23, $v23, $v21                   ; the second's
+    vmudh $v22, $v14, $v22
+    vmudh $v23, $v14, $v23
+    vmulf $v16, $v7, $v22
+    vmulf $v17, $v8, $v22
+    vmulf $v18, $v9, $v22
+    vmulf $v24, $v7, $v23
+    vmulf $v25, $v8, $v23
+    vmulf $v26, $v9, $v23
+    vadd  $v1, $v1, $v16
+    vadd  $v2, $v2, $v17
+    vadd  $v3, $v3, $v18
+    vsub  $v4, $v4, $v24
+    vsub  $v5, $v5, $v25
+    vsub  $v6, $v6, $v26
+    sqv   $v1[0], 0(a0)
+    sqv   $v2[0], 64(a0)
+    sqv   $v3[0], 128(a0)
+    sqv   $v4[0], 0(a1)
+    srv   $v4[0], 16(a1)
+    sqv   $v5[0], 64(a1)
+    srv   $v5[0], 80(a1)
+    sqv   $v6[0], 128(a1)
+    srv   $v6[0], 144(a1)
+    addiu a2, a2, -1
+    addiu a0, a0, 16
+    addiu a1, a1, 16
+    bne   a2, zero, cls_pinned
+    lh    t3, 12(t9)                         ; (slot)
+    j     cls_next
+    nop
+
+cls_rowdone:
+    lw    a0, 608(s0)                        ; this row
+    lw    t0, 104(s0)
+    andi  t0, t0, 1
+    beq   t0, zero, cls_rowout
+    addiu t9, zero, 2                        ; (slot) the even columns, then the odd ones
+    ; ---- 3. the ball and the floor ----
+    lqv   $v28[0], 16(s0)                    ; V1
+    lqv   $v27[0], 0(s0)                     ; V0
+    vadd  $v29, $v30, $v27[7]                ; the ball's edge
+cls_chalf:
+    addu  a2, s5, zero
+    addu  a1, a0, zero
+cls_cvec:
+    lqv   $v1[0], 0(a1)
+    lqv   $v2[0], 64(a1)
+    lqv   $v3[0], 128(a1)
+    vsub  $v7, $v1, $v28[0]                  ; d, from the ball's middle
+    vsub  $v8, $v2, $v28[1]
+    vsub  $v9, $v3, $v28[2]
+    vmudh $v10, $v7, $v28[3]
+    vmudh $v11, $v8, $v28[3]
+    vmudh $v12, $v9, $v28[3]
+    vmulf $v13, $v10, $v10
+    vmacf $v13, $v11, $v11
+    vmacf $v13, $v12, $v12
+    vsub  $v13, $v29, $v13                   ; h: above 0 inside the ball
+    vge   $v13, $v13, $v30
+    vmulf $v14, $v13, $v13
+    vadd  $v13, $v13, $v14                   ; h + h^2: the way out, as a part of d
+    vmulf $v16, $v7, $v13
+    vmulf $v17, $v8, $v13
+    vmulf $v18, $v9, $v13
+    vadd  $v1, $v1, $v16
+    vadd  $v2, $v2, $v17
+    vadd  $v3, $v3, $v18
+    vge   $v2, $v2, $v27[6]                  ; not below the floor
+    addiu a2, a2, -1
+    sqv   $v1[0], 0(a1)
+    sqv   $v2[0], 64(a1)
+    sqv   $v3[0], 128(a1)
+    bne   a2, zero, cls_cvec
+    addiu a1, a1, 16                         ; (slot)
+    addiu t9, t9, -1
+    bne   t9, zero, cls_chalf
+    addiu a0, a0, 32                         ; (slot)
+cls_rowout:
+    ; this row out, and into its place in the ring the fourth row from here. When the second of the two is taken by the DMA the row before
+    ; it has landed; so nothing waits but at the end, where no row comes in any more.
+    lw    k0, 608(s0)
+    addu  k1, s1, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 191                      ; (slot) the hold never changes
+    slti  t0, s3, 5
+    bne   t0, zero, cls_noin
+    sll   t1, s2, 2                          ; (slot)
+    addu  k1, s1, t1
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    j     cls_rownext
+    nop
+cls_noin:
+    jal   rspqk_dma_idle
+    nop
+cls_rownext:
+    addiu s4, s4, 256
+    andi  s4, s4, 1023
+    addiu s3, s3, -1
+    bne   s3, zero, cls_row
+    addu  s1, s1, s2                         ; (slot)
+    j     cls_pass
+    addiu s7, s7, 1                          ; (slot)
+
+cls_done:
+    jal   rspqk_dma_idle
+    nop
+    mfc0  t0, $12
+    lw    t1, 40(sp)
+    lw    k1, 44(sp)
+    sw    t1, 0(s0)
+    sw    t0, 4(s0)
+    addu  k0, s0, zero
+    jal   rspqk_dma_out
+    addiu v0, zero, 7                        ; (slot)
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    jr    ra
+    addiu sp, sp, 48
+  EndASM
+EndProcedure

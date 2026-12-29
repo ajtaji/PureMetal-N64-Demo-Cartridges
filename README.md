@@ -32,6 +32,7 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`LightShafts.z64`](cartridges/LightShafts.z64) | **Light shafts** - a ruined nave at sunset: the sun stands behind the tracery of the great window and the columns of the fallen side, and its light streams through the dusty air in shafts that sweep as the sun and the camera move, cut by every bar and column (Kenny Mitchell, "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007). After the scene is drawn the RSP finds the open sky in the Z buffer, makes a 160 x 120 picture of it that is bright towards the sun and blurs it along the rays to the sun's place in three vector-unit passes; the RDP lays the result over the scene. Views: the shafts, the mask, the scene without them. 20 frames a second on 4 MB. An independent implementation; the nave and its pictures were made for it. |
 | [`DepthOfField.z64`](cartridges/DepthOfField.z64) | **Depth of field from the Z buffer** - a chess game by lantern light seen through a lens that is sharp at one distance only: what it is focused on is sharp, what is nearer or farther is soft (the lens model: Michael Potmesil and Indranil Chakravarty, "A lens and aperture camera model for synthetic image generation", 1981). After the scene is drawn the RSP reads every pixel's depth out of the Z buffer and works out its circle of confusion, makes the finished picture small and blurs it in two strengths, and mixes each pixel from the sharp picture and the two blurred ones as its circle says. Focus and aperture by hand or autofocus; views with the lens, without it, the circles of confusion, and a split. 20 frames a second on 4 MB. An independent implementation. |
 | [`FluidSmoke.z64`](cartridges/FluidSmoke.z64) | **Ink in water: a fluid solver on the RSP** - three colours of ink carried by moving water round fixed stones, in three pools, seen flat and as the surface of a marble basin in a 3D hall (Jos Stam, "Stable Fluids", 1999, with vorticity confinement after Fedkiw, Stam and Jensen, 2001). The whole solver runs on the RSP's vector unit, 30 times a second: the velocity and the ink traced back along the flow, the forces, 20 pressure steps a picture on a grid of 64 x 64 cells, the ink on a finer one of 128 x 128. Views of the ink, the velocity and the pressure; the stick stirs. 30 frames a second on 4 MB. Fluid on the N64's RSP was done before, in Plasma Pong 64 by acheronfail; the demo's README says how this one differs. An independent implementation. |
+| [`Cloth.z64`](cartridges/Cloth.z64) | **Cloth on the RSP** - a flag in gusting wind, a silk let fall over a ball that slides off it, and three banners that hang until their pins let go (Verlet integration with relaxed constraints, as in Thomas Jakobsen, "Advanced Character Physics", 2001). The constraints are solved on the RSP's vector unit, eight at a time, and so are the movement, the ball and the floor, the normals and the vertices: up to 6,246 constraints, several passes in each of three steps a picture. The cloth textured or its strain in colours; the stick is the wind, a button lets a pin go. 20 frames a second on 4 MB. Verlet cloth on the N64 was done before, on the CPU, in Engine 64 by zoncabe; the demo's README says how this one differs. An independent implementation. |
 | [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
@@ -76,6 +77,9 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 <img src="screenshots/ink-in-water.png" width="320" alt="Ink in water: three inks round the stones, recorded from a console">
 <img src="screenshots/ink-in-water-basin.png" width="320" alt="Ink in water: the water as the surface of a basin">
 <img src="screenshots/ink-in-water-paper.png" width="320" alt="Ink in water: the paper pool">
+<img src="screenshots/cloth-flag.png" width="320" alt="Cloth: the flag in the wind, recorded from a console">
+<img src="screenshots/cloth-silk.png" width="320" alt="Cloth: the silk falling from the ball">
+<img src="screenshots/cloth-banners.png" width="320" alt="Cloth: the three banners">
 <img src="screenshots/nes-emulator-logo.png" width="320" alt="NES Emulator for Nintendo 64: the start">
 </p>
 
@@ -407,6 +411,16 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `fs_prog.n64rsp`, `fs_ids.pmi` | the RSP queue program: `lpm_t3d` plus the four segments above; the numbers both processors use |
 | `fs_assets.py` | makes the pools' masks, the marble, the floor, the stones and the glow at build time (Python with numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); earlier work, the controls, the views, how it works and the decisions taken |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `Cloth/` | |
+|---|---|
+| `cloth.n64` | the demo: the scenes, the tour, the controller, the text, the memory map |
+| `cl_step.n64rsp` | one step of a cloth on the RSP's vector unit: the movement, the constraints, the ball and the floor |
+| `cl_mesh.n64rsp` | its normals, its strain, its mesh |
+| `cl_prog.n64rsp`, `cl_ids.pmi` | the RSP queue program: `lpm_t3d` plus the two segments above; the numbers both processors use |
+| `cl_assets.py` | draws the flag, the silk, the banners, stone, marble, clouds and glass at build time (Python with Pillow) |
+| `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); earlier work, the controls, how it works and the decisions taken |
 | `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
 
 | `Showcase/` | |

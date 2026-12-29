@@ -1,0 +1,55 @@
+; ======================================================================
+;  cl_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#CL_CMD_STEP = 32                 ; cl_step.n64rsp: one time step of one cloth
+#CL_CMD_MESH = 33                 ; cl_mesh.n64rsp: its normals, its strain, its mesh
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#CL_SEG_STEP = 1
+#CL_SEG_MESH = 2
+; ----------------------------------------------------------------------
+;  A CLOTH IN MEMORY. W columns (up to 32) by H rows (up to 32). A row holds its even columns first (0, 2, 4 ...) and then its
+;  odd ones: so every constraint joins one run of eight points in a row to another run of eight, and no point is in both.
+;  A row of places, #CL_ROW bytes: x of 16 even and 16 odd columns, the same of y, of z, and the hold: -1 a free point, 0 a pinned one.
+;  The places before the step and the normals have rows of the same shape without the hold (their last 64 bytes are not used).
+; ----------------------------------------------------------------------
+#CL_ROW = 256
+; ----------------------------------------------------------------------
+;  A CLOTH'S NUMBERS, #CL_U_BYTES bytes, written by the CPU, read by both commands. h: 16 bits, l: 32.
+; ----------------------------------------------------------------------
+#CL_U_V0 = 0                      ; h x 8: what is left of the speed; the same on the ball; the same on the floor; how much of the wind a
+                                  ;   point takes; the ball's touch; the floor's touch; the floor; the ball's edge
+#CL_U_V1 = 16                     ; h x 8: the ball's middle x y z; its scale; the greatest speed, the same below 0; 0; 0
+#CL_U_V2 = 32                     ; h x 8: gravity x y z; 0; the wind x y z; 0
+#CL_U_K = 48                      ; h x 4 for each kind of constraint: its scale, its rest length squared, its stiffness, 0
+#CL_K_EDGE = 48                   ;   between neighbours
+#CL_K_CROSS = 56                  ;   across a cell
+#CL_K_TWO = 64                    ;   over two rows
+#CL_K_THREE = 72                  ;   over three columns
+#CL_U_POS = 80                    ; l: the places, the places before, the normals (physical addresses)
+#CL_U_OLD = 84
+#CL_U_NRM = 88
+#CL_U_ROWS = 92                   ; l: H
+#CL_U_HALVES = 96                 ; l: 1 when the even columns are at most 8, else 2
+#CL_U_PASSES = 100                ; l: relaxation passes in this step
+#CL_U_FLAGS = 104                 ; l: 1 there is a ball or a floor, 2 every row may have pins (without it: the first row alone)
+#CL_U_CROSS = 108                 ; h: what the mesh command multiplies differences by before it makes normals; h: the strain's gain
+#CL_U_PADS = 112                  ; h h: the last column's place in a row, and the free place beside it that gets its copy
+#CL_U_MESH = 116                  ; l: the mesh (physical)
+#CL_U_STRAIN = 124                ; l: 1: the vertices' colours show the strain
+#CL_U_COLGUST = 128               ; h x 32: the gust of every column (even ones, then odd ones)
+#CL_U_ROWGUST = 192               ; h x 32: the gust of every row
+#CL_U_LINKS = 256                 ; two tables of eight constraint families, 16 bytes each (#CL_L_)
+#CL_U_GROUPS = 512                ; h x 4 for each of up to 4 groups of the mesh: own place, right, left, 1 when it has column 0
+#CL_U_LAST = 544                  ; l: how many groups a row has (2 or 4)
+#CL_U_STRIP = 548                 ; l: bytes from the first strip's vertices to the second's
+#CL_U_VIEWS = 552                 ; l, l: two views of the mesh that need its bounds too (physical), or 0
+#CL_U_COLOURS = 560               ; h x 8, three times: base r g b; per stretch r g b; per squeeze r g b
+#CL_U_BYTES = 608
+#CL_L_A = 0                       ; h: the first point's place in its row
+#CL_L_AROW = 2                    ; h: its row: 0 this one, 4 the next, 8 the one after
+#CL_L_B = 4                       ; h: the second point's place
+#CL_L_BROW = 6                    ; h: its row
+#CL_L_K = 8                       ; h: which numbers (#CL_K_)
+#CL_L_PAIRS0 = 10                 ; h: which of the first eight pairs are there, a bit each
+#CL_L_PAIRS1 = 12                 ; h: which of the second eight

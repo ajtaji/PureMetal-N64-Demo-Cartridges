@@ -1,0 +1,31 @@
+; ======================================================================
+;  cl_prog.n64rsp - the RSP program of the cloth demo: the library's 3D pipeline, the cloth's step, the cloth's mesh
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads one
+;  SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this program adds two:
+;     1  the step (cl_step.n64rsp)
+;     2  the mesh (cl_mesh.n64rsp)
+;  So the picture's order counts: the steps of a cloth stay together, then its mesh, and the drawing around them does not mix with them.
+;  PARTS OF THE PIPELINE. Textured triangles and the clipper; skinned meshes and draw lists are left out.
+; ======================================================================
+XIncludeFile "cl_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #CL_SEG_STEP) | (1 << #CL_SEG_MESH)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "cl_step.n64rsp"
+XIncludeFile "cl_mesh.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #CL_CMD_STEP
+      If RspqSegment(#CL_SEG_STEP) : ClothStep() : EndIf
+    Case #CL_CMD_MESH
+      If RspqSegment(#CL_SEG_MESH) : ClothMesh() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()
