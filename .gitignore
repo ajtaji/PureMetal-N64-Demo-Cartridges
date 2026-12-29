@@ -24,3 +24,4 @@ mega.other
 MegaTexture/*.z64
 GrandHall/*.z64
 DistanceText/*.z64
+AmbientOcclusion/*.z64

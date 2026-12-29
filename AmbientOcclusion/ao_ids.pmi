@@ -1,0 +1,14 @@
+; ======================================================================
+;  ao_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+;  Screen-space ambient occlusion: Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007. This program is an
+;  independent implementation in PureMetal for the Nintendo 64, made from the public description of the idea.
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#AO_CMD_DEPTH = 32                ; AoDepth
+#AO_CMD_OCCLUDE = 33              ; AoOcclude
+#AO_CMD_BLUR = 34                 ; AoBlur
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2 and 3 are free.
+#AO_SEG_DEPTH = 1
+#AO_SEG_OCCLUDE = 2
+#AO_SEG_BLUR = 3

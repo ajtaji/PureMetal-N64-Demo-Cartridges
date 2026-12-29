@@ -1,0 +1,549 @@
+; ======================================================================
+;  ambient_occlusion.n64 - PureMetal tech demo: ambient occlusion (Nintendo 64)
+; ======================================================================
+;  Screen-space ambient occlusion: Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007. This program is an
+;  independent implementation in PureMetal for the Nintendo 64, made from the public description of the idea.
+;
+;  WHAT IT IS. A courtyard of steps, pillars, crates, pots and a statue under a flat, even light: no shadow is drawn into any texture
+;  or colour. With the technique on, soft shadow gathers in every corner and under every object. The shadow is worked out for each
+;  picture from its Z buffer alone.
+;
+;  HOW IT WORKS, a picture:
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free
+;    2. the RSP and the RDP draw the courtyard into the picture and the Z buffer; meanwhile the CPU prepares the next picture:
+;       controller, camera, frame block, which meshes are in view (Prepare)
+;    3. when the Z buffer is finished the RSP makes the occlusion from it, 160 x 120: the depth, the occlusion, the blur (ao_engine.n64)
+;    4. the RDP stretches it over the picture and darkens it; the lines are written on top
+;  THE LOAD. One controller follows the whole picture's time, CPU and RDP together (Load). When it runs short the occlusion looks at
+;  fewer neighbours: 8 a pixel, then 6, then 4; when there is time again, more.
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. L / R: a smaller, a larger
+;  radius. A or Z: the next view. Start: the tour again. With no hand on it for ten seconds the tour goes on by itself.
+;  THE VIEWS: 0 a split, the picture without the occlusion on the left and with it on the right; 1 the occlusion alone; 2 the picture
+;  with it.
+;  THE START. A title card, ten seconds; any button goes on.
+;  THE TOUR, 50 seconds: over the courtyard to the statue, past the crates to the steps and the niche, through the arcade, by the bench and
+;  the crate back to the statue's foot.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the 3D pipeline's two RDP lists, 2 x 64 KB           written by the RSP, read by the RDP
+;    $A0291000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $802A1000  the meshes, to $80300000                             built by the CPU, read by the RSP
+;    $A0300000  the Z buffer, 153,600 bytes                          written by the RDP, read by both the RDP and the RSP
+;    $A0326000  the half picture's depths, 52,224 bytes              the RSP's
+;    $A0333000  the counts, 19,200 bytes                             the RSP's
+;    $A0338000  the occlusion, 19,200 bytes                          written by the RSP, read by the RDP
+;    $A033D000  the occlusion's numbers, 2 x 320 bytes               written by the CPU, read by the RSP
+;    $A033E000  two frame blocks of 1 KB; $A033F000 the object block                  written by the CPU, read by the RSP
+;    $A0340000  the courtyard's file while its meshes are built, 192 KB               written by the PI, read by the CPU
+;    $A0370000  five textures of 4 KB                                written by the PI, read by the RDP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000; this program puts nothing there
+;
+;  THE WORK SPLIT. CPU: the camera, the choice of meshes, the lists. RSP: every vertex, then the occlusion. RDP: every pixel of the
+;  courtyard, and the occlusion put over them.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the tour's last picture:
+;    +00 "SSAO" when every step of the setting up ran, "FAIL" when one was refused (then + 04 says which: a bit for each that ran)
+;    +04 the steps that ran (63: all)          +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 draws and textures refused            +18 the tour's pictures                      +1C late pictures (up for more than 2 fields), the title card's too
+;    +20 mesh errors (this program's count x 256 + LpmMeshError)      +24 LpmFontError
+;    +28 pictures the numbers were wrong for: the RSP's count of a pixel over its most, looked for in every picture's middle line
+;    +2C fields the tour took      +30 LpmDisplayLateFields
+;    +34 the whole picture's time (from the start of its sending until both the CPU and the RDP are done), average, and +38 most, in
+;        microseconds, as all times here
+;    +3C the CPU's time a picture, its waits left out, average, and +40 most
+;    +44 the drawing's time a picture (from the start of its sending to the RDP's last pixel), average, and +48 most
+;    +4C the depth's time, average, +50 most   +54 the occlusion's, +58 most                +5C the blur's, +60 most
+;    +64 the scene's time (from the start of its sending until its Z buffer is finished), average, +68 most
+;    +6C triangles handed to the RSP a picture, average, +70 most     +74 fewest neighbours in the tour
+;    +78 from the blur's end until the CPU was done, average, +7C most
+;    +80 the pictures in which the CPU was done after the RDP
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "ao_ids.pmi"
+XIncludeFile "ao_engine.n64"
+
+ASM
+  .rspfile "ao_prog.n64rsp"               ; cartridge file 0
+  .cartfile "ao_small.pmft"               ; 1: Lato 11
+  .cartfile "ao_scene.bin"                ; 2: the courtyard's meshes
+  .cartfile "ao_textures.bin"             ; 3: their textures
+  .cartfile "ao_title.pmft"               ; 4: Lato 14
+EndASM
+
+#PICTURES = $A0200000 : #PICTURES_END = $A0271000
+#LISTS = $A0271000 : #LISTS_ROOM = $20000
+#WORK = $A0291000 : #WORK_ROOM = $10000
+#MESHES = $802A1000 : #MESHES_END = $80300000
+#ZBUFFER = $A0300000
+#HALF = $A0326000
+#COUNTS = $A0333000
+#SHADE = $A0338000
+#NUMBERS = $A033D000
+#FRAMES = $A033E000                       ; a picture: $400
+#OBJECT = $A033F000
+#CART = $A0340000 : #CART_ROOM = $30000
+#TEXTURES = $A0370000 : #TEXTURES_ROOM = $5000
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+#P = 0 : #V = 1 : #M = 2                  ; matrix slots: the projection, the view, a model
+#FOV = 60.0                               ; degrees up and down
+#NEAR = 0.5                               ; the occlusion's arithmetic rests on this one (ao_rsp.n64rsp)
+#FAR = 64.0
+#PACE = 2                                 ; fields every picture stays: 30 pictures a second, steady
+#CARD = 300                               ; pictures the title card stays
+#ALONE = 300                              ; pictures without a hand on the controller before the tour goes on
+#LEG = 100                                ; pictures from one stop of the tour to the next
+#STOPS = 15
+#MOST_MESHES = 32
+#ALL_STEPS = 63
+; THE LOAD, microseconds of a whole picture; two fields are 33,367.
+#TIME_HIGH = 30000                        ; more: fewer neighbours
+#TIME_LOW = 27000                         ; less, for #EASY pictures together: more
+#EASY = 30
+
+Global rq.i, small.i, title.i, steps.i, meshErrs.i, drawErrs.i, countErrs.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim card.q[2048]           ; the two fonts; the title card's text laid out
+Global Dim fence.i[2]
+Global Dim frustum.l[48]
+Global meshes.i, Dim mesh.i[#MOST_MESHES], Dim meshTex.i[#MOST_MESHES], Dim meshTris.i[#MOST_MESHES]
+Global Dim shown.i[#MOST_MESHES], tris.i  ; which meshes the next picture draws, and their triangles
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d   ; the eye; degrees: yaw 0 looks north, 90 east; pitch up
+Global view.i, radius.i = #AO_RADIUS_MOST, pairs.i = 4
+Global tourAt.i, byHand.i, idle.i, held.i, easy.i
+Global made.i, picture.i, sent.i          ; pictures prepared, pictures sent, SYNC_FULLs sent
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i, sceneAt.i, blurAt.i    ; Count: this picture's start, the RDP's last end, ...
+Global cpuUs.i, drawUs.i, wholeUs.i, sceneUs.i, tailUs.i, late.i
+Global s_view.i, s_round.i, s_tris.i, s_pairs.i, s_radius.i, n_round.i
+Global t_pictures.i, t_fields.i, t_end.i, t_done.i, t_whole.i, t_wholeMost.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i
+Global t_depth.i, t_depthMost.i, t_occ.i, t_occMost.i, t_blur.i, t_blurMost.i, t_scene.i, t_sceneMost.i, t_tris.i, t_trisMost.i
+Global t_tail.i, t_tailMost.i, t_cpuLast.i, t_least.i = 8
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; The courtyard's meshes from its file (ao_assets.py says what is in it), one after another from #MESHES on. 1, or 0.
+Procedure.i LoadCourtyard()
+  Protected a.i, k.i, i.i, v.i, t.i, at.i = #MESHES
+  If LoadFile(2, #CART, #CART_ROOM) = 0 : ProcedureReturn 0 : EndIf
+  meshes = PeekL(#CART) : a = #CART + 16
+  If meshes < 1 Or meshes > #MOST_MESHES : ProcedureReturn 0 : EndIf
+  For k = 0 To meshes - 1
+    meshTex[k] = PeekL(a) : v = PeekL(a + 4) : t = PeekL(a + 8) : meshTris[k] = t : a = a + 16
+    If LpmMeshBegin(at, #MESHES_END - at, 8) = 0 : ProcedureReturn 0 : EndIf
+    For i = 1 To v
+      If LpmMeshVertex(PeekW(a), PeekW(a + 2), PeekW(a + 4), 0, 32767, 0, ((PeekW(a + 10) & $FFFF) << 8) | ((PeekW(a + 12) >> 8) & 255), PeekW(a + 6), PeekW(a + 8)) < 0 : ProcedureReturn 0 : EndIf
+      a = a + 16
+    Next
+    For i = 1 To t
+      If PeekW(a + 6) : LpmMeshBreak() : EndIf
+      If LpmMeshTriangle(PeekW(a), PeekW(a + 2), PeekW(a + 4)) = 0 : ProcedureReturn 0 : EndIf
+      a = a + 8
+    Next
+    mesh[k] = LpmMeshEnd()
+    If mesh[k] = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LOAD CONTROLLER
+; ----------------------------------------------------------------------
+
+; Once a picture, from the whole time of the last picture that has ended: a pair of neighbours less at once, one more only after a while.
+Procedure Load()
+  If wholeUs > #TIME_HIGH
+    easy = 0
+    If pairs > 2 : pairs = pairs - 1 : EndIf
+  ElseIf wholeUs < #TIME_LOW
+    easy = easy + 1
+    If easy > #EASY : easy = 0 : If pairs < 4 : pairs = pairs + 1 : EndIf : EndIf
+  Else
+    easy = 0
+  EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The tour's place at picture tourAt: a smooth curve through the stops (Catmull and Rom's), the last one leading to the first. The views
+; change at pictures of the tour. 1 when the tour is over.
+Procedure.i Tour()
+  Protected n.i = tourAt / #LEG, k.i, a.i, b.i, c.i, d.i, f.d, f2.d, f3.d, wa.d, wb.d, wc.d, wd.d, x.d, y.d, z.d
+  Protected Dim at.d[6]
+  If n >= #STOPS : ProcedureReturn 1 : EndIf
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + ((n + #STOPS - 1) % #STOPS) * 24 : b = ?stops + n * 24
+  c = ?stops + ((n + 1) % #STOPS) * 24 : d = ?stops + ((n + 2) % #STOPS) * 24
+  f = tourAt % #LEG : f = f / #LEG : f2 = f * f : f3 = f2 * f
+  wa = (2.0 * f2 - f - f3) * 0.005 : wb = (2.0 - 5.0 * f2 + 3.0 * f3) * 0.005                       ; (the stops are in hundredths)
+  wc = (f + 4.0 * f2 - 3.0 * f3) * 0.005 : wd = (f3 - f2) * 0.005
+  For k = 0 To 5
+    at[k] = PeekL(a + k * 4) * wa + PeekL(b + k * 4) * wb + PeekL(c + k * 4) * wc + PeekL(d + k * 4) * wd
+  Next
+  ex = at[0] : ey = at[1] : ez = at[2]
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  tourAt = tourAt + 1
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : radius = #AO_RADIUS_MOST : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 2 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : If radius < #AO_RADIUS_MOST : radius = radius + 1 : EndIf : EndIf
+  If p & #LPM_PAD_L : If radius > #AO_RADIUS_LEAST : radius = radius - 1 : EndIf : EndIf
+  yaw = yaw + x * 0.03
+  If b & #LPM_PAD_C_UP : pitch = pitch + 1.5 : If pitch > 80.0 : pitch = 80.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 1.5 : If pitch < -80.0 : pitch = -80.0 : EndIf : EndIf
+  f = y * 0.0014 : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.09 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.09 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + LpmT3dSin(LpmT3dRad(pitch)) * f          ; walking the way one looks
+  If ex < -10.0 : ex = -10.0 : EndIf : If ex > 10.0 : ex = 10.0 : EndIf
+  If ey < 0.8 : ey = 0.8 : EndIf : If ey > 4.0 : ey = 4.0 : EndIf
+  If ez < -10.0 : ez = -10.0 : EndIf : If ez > 10.0 : ez = 10.0 : EndIf
+EndProcedure
+
+; The frame block of picture k (0 or 1) and the frustum, from the camera.
+Procedure Look(k.i)
+  Protected cp.d, dx.d, dy.d, dz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex, ey, ez, ex + dx, ey + dy, ez + dz, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(#FRAMES + k * $400, #P, #V)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i = LpmCpuCount(), i.i
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the tour
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  Look(k)
+  Load()
+  tris = 0
+  For i = 0 To meshes - 1
+    shown[i] = LpmT3dVisible(@frustum[0], #OBJECT, mesh[i])
+    If shown[i] : tris = tris + meshTris[i] : EndIf
+  Next
+  made = made + 1
+EndProcedure
+
+; The tour's sums: the picture that has just ended.
+Procedure Count()
+  t_pictures = t_pictures + 1
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_depth = t_depth + ao_depthUs : If ao_depthUs > t_depthMost : t_depthMost = ao_depthUs : EndIf
+  t_occ = t_occ + ao_occludeUs : If ao_occludeUs > t_occMost : t_occMost = ao_occludeUs : EndIf
+  t_blur = t_blur + ao_blurUs : If ao_blurUs > t_blurMost : t_blurMost = ao_blurUs : EndIf
+  t_scene = t_scene + sceneUs : If sceneUs > t_sceneMost : t_sceneMost = sceneUs : EndIf
+  t_tail = t_tail + tailUs : If tailUs > t_tailMost : t_tailMost = tailUs : EndIf
+  t_tris = t_tris + s_tris : If s_tris > t_trisMost : t_trisMost = s_tris : EndIf
+  If s_pairs * 2 < t_least : t_least = s_pairs * 2 : EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, drawErrs) : PokeL(#OUT + $18, t_pictures) : PokeL(#OUT + $1C, late)
+  PokeL(#OUT + $20, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $24, LpmFontError()) : PokeL(#OUT + $28, countErrs)
+  PokeL(#OUT + $2C, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $30, LpmDisplayLateFields())
+  PokeL(#OUT + $34, t_whole / k) : PokeL(#OUT + $38, t_wholeMost) : PokeL(#OUT + $3C, t_cpu / k) : PokeL(#OUT + $40, t_cpuMost)
+  PokeL(#OUT + $44, t_draw / k) : PokeL(#OUT + $48, t_drawMost) : PokeL(#OUT + $4C, t_depth / k) : PokeL(#OUT + $50, t_depthMost)
+  PokeL(#OUT + $54, t_occ / k) : PokeL(#OUT + $58, t_occMost) : PokeL(#OUT + $5C, t_blur / k) : PokeL(#OUT + $60, t_blurMost)
+  PokeL(#OUT + $64, t_scene / k) : PokeL(#OUT + $68, t_sceneMost) : PokeL(#OUT + $6C, t_tris / k) : PokeL(#OUT + $70, t_trisMost)
+  PokeL(#OUT + $74, t_least) : PokeL(#OUT + $78, t_tail / k) : PokeL(#OUT + $7C, t_tailMost) : PokeL(#OUT + $80, t_cpuLast)
+  If steps = #ALL_STEPS : PokeL(#OUT, $5353414F) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("AMBIENT OCCLUSION DONE")
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The picture before has ended: its times, its counts.
+;   cpuUs    what the CPU did for it, its waits for the RSP and the RDP left out
+;   drawUs   from the start of its sending to the RDP's last pixel
+;   wholeUs  from the same start until the CPU and the RDP were both done: the time a picture must fit in #PACE fields
+;   sceneUs  from the same start until the Z buffer was finished      tailUs  from the blur's end until the CPU was done
+Procedure Ended()
+  Protected i.i, bad.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  sceneUs = Us(sceneAt - startAt)
+  tailUs = Us(cpuDone - blurAt)
+  If drawUs > wholeUs : wholeUs = drawUs : ElseIf s_round : t_cpuLast = t_cpuLast + 1 : EndIf
+  ; A pixel's count is at most two for each of its pairs' ones, 16 in all: anything more was not written by the technique.
+  For i = 0 To 156 Step 4
+    If PeekL(#COUNTS + 9600 + i) & $E0E0E0E0 : bad = 1 : EndIf
+  Next
+  countErrs = countErrs + bad
+  If LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+  If s_round : Count() : EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The lines: the figures are those of the last picture that has ended.
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 160)
+  LpmRdpFillRect(0, 191, 320, 232)
+  If s_view = 0 : LpmRdpModeFlat(255, 208, 64, 255) : LpmRdpFillRect(159, 0, 161, 191) : EndIf
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0
+    LpmTextPrint(small, 124, 12, "^1off") : LpmTextPrint(small, 170, 12, "^1on")
+    a = "^1Off and on^0"
+  ElseIf s_view = 1
+    a = "^1Occlusion alone^0"
+  Else
+    a = "^1Ambient occlusion^0"
+  EndIf
+  a = a + "   neighbours " + Str(s_pairs * 2) + "   radius " + Str(s_radius * 2) + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " fps"
+  LpmTextPrint(small, 20, 191, a)
+  a = "RSP: depth " + Tenth(ao_depthUs / 100) + "   occlusion " + Tenth(ao_occludeUs / 100) + "   blur " + Tenth(ao_blurUs / 100) + " ms   triangles " + Str(s_tris)
+  LpmTextPrint(small, 20, 204, a)
+  a = "CPU " + Tenth(cpuUs / 100) + " ms   picture " + Tenth(wholeUs / 100) + " ms   most " + Tenth(t_wholeMost / 100) + " ms   late " + Str(late)
+  LpmTextPrint(small, 20, 217, a)
+EndProcedure
+
+; The courtyard: a sky of eight bands, then the meshes in view, one load for each texture (the file has them in that order).
+Procedure Courtyard(k.i)
+  Protected i.i, h.i, now.i = -1
+  For i = 0 To 7
+    LpmRdpModeFill(LpmRgb16(104 + i * 10, 146 + i * 8, 206 + i * 4))
+    LpmRdpFillRect(0, i * 20, 320, i * 20 + 20 + (i / 7) * 80)
+  Next
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  For i = 0 To meshes - 1
+    If shown[i]
+      If meshTex[i] <> now
+        now = meshTex[i]
+        h = LpmRdpLoadTexture(#TEXTURES + now * 4096, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP_S | #LPM_TEX_WRAP_T)
+        LpmT3dRdpFlush(rq)                           ; the load must be with the RDP before the RSP's triangles
+        If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+      If LpmT3dDrawObject(rq, #FRAMES + k * $400, #OBJECT, mesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+
+; One picture: the one Prepare made last. The next one is prepared inside it, while the RSP and the RDP draw this one's courtyard.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, target.i, t.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_view = view : s_round = n_round : s_tris = tris : s_pairs = pairs : s_radius = radius
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpAttach(fb)
+  LpmRdpAttachTarget(fb, 320, 240, 16, 320)          ; the RSP reads the Z buffer: the scene needs an end of its own
+  Courtyard(k)
+  target = LpmRdpDetachTarget()
+  sent = sent + 1                                    ; the target's end counts as one more SYNC_FULL
+  Prepare()
+  t = LpmCpuCount()
+  LpmRdpTargetDone(target)
+  sceneAt = LpmCpuCount()
+  waited = waited + ((sceneAt - t) & $FFFFFFFF)
+  AoWork(rq, #ZBUFFER, k, s_radius, s_pairs)
+  waited = waited + ao_waited
+  blurAt = LpmCpuCount()
+  If s_view = 0 : AoPaint(160, 0) : ElseIf s_view = 1 : AoPaint(0, 1) : Else : AoPaint(0, 0) : EndIf
+  LpmRdpKick()                                       ; the RDP draws it while the CPU writes the lines
+  HeadUp()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card: the technique, what is on the screen, the credits. Any button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i
+  For n = 1 To #CARD
+    fb = NextBuffer()
+    If n > 3 And LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(title, 160, 13, "PureMetal tech demo: ambient occlusion")
+    LpmTextDraw(@card[0], 16, 42)
+    LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64^0   Font: Lato")
+    LpmRspqRdpDetachShow(rq, fb)
+    sent = sent + 1
+    LpmPadRead()
+    If LpmPadPressed(0) : Break : EndIf
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, q.s = Chr(34), nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, $A0400000, $A07FF000)        ; the second pool is never used
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(4, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(1, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(2, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  k = LoadCourtyard() : If k = 0 : meshErrs = meshErrs + 1 : EndIf
+  Ran(3, k)
+  Ran(4, LoadFile(3, #TEXTURES, #TEXTURES_ROOM))
+  LpmT3dIdentity(#M) : LpmT3dObject(#OBJECT, #M)
+  AoOpen(#HALF, #COUNTS, #SHADE, #NUMBERS)
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  k = LpmTextLayout(@card[0], 2048 * 8, small, "^1Screen-space ambient occlusion^0: Martin Mittring, " + q + "Finding Next Gen: CryEngine 2" + q + " (Crytek), 2007." + nl + "^1The courtyard^0: a flat, even light, no shadow drawn in." + nl + "^1The shade^0: worked out by the RSP from the finished picture's depths, for every picture anew." + nl + "^1The views^0 (A or Z): off and on side by side, the occlusion alone, the picture with it. L and R: the radius.")
+  Ran(5, k)
+  If steps <> #ALL_STEPS
+    Result()                                         ; and the reason on the debug log
+    LpmDebugPrint("AMBIENT OCCLUSION: steps " + Str(steps) + ", mesh " + Str(LpmMeshError()) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops, 100 pictures from one to the next: the eye, x y z, and the point it looks at, in hundredths of a unit.
+stops:
+  Data.l -100, 260, 900, 0, 220, 0                   ; from the south over the courtyard
+  Data.l -360, 220, 620, 0, 160, 0
+  Data.l -440, 180, 160, -200, 140, -300             ; past the statue
+  Data.l -450, 170, -140, -900, 80, -560             ; the crates
+  Data.l -340, 160, -340, -340, 100, -850
+  Data.l -140, 200, -420, 0, 200, -1100              ; the steps and the niche
+  Data.l 160, 190, -400, 280, 140, -900
+  Data.l 460, 170, -280, 730, 140, -650              ; to the arcade
+  Data.l 730, 190, -210, 940, 160, 200               ; in between its pillars
+  Data.l 930, 190, 60, 920, 150, 700
+  Data.l 890, 180, 420, 700, 130, 900
+  Data.l 720, 180, 630, 300, 90, 840                 ; out again, by the crate and the bench
+  Data.l 400, 200, 660, 80, 120, 500
+  Data.l 190, 260, 460, 0, 300, 0                    ; the statue
+  Data.l -100, 300, 440, 0, 130, 0                   ; its round steps
+; The views: from this picture of the tour on, this one.
+marks:
+  Data.l 0, 0, 330, 2, 440, 1, 560, 2, 740, 0, 900, 2, 1000, 1, 1100, 2, 1260, 0, 1380, 1, 1440, 2, $7FFFFFFF, 0
+EndDataSection
+
+Main()

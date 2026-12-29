@@ -1,0 +1,130 @@
+; ======================================================================
+;  ao_engine.n64 - the ambient occlusion: its numbers, its three RSP commands, its place in the picture
+; ======================================================================
+;  Screen-space ambient occlusion: Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007. This program is an
+;  independent implementation in PureMetal for the Nintendo 64, made from the public description of the idea.
+;
+;  AoOpen(half, counts, shade, numbers)   once; the four areas, uncached, 16-byte aligned (sizes below)
+;  AoWork(rq, z, k, radius, pairs)        from the finished Z buffer to the occlusion: the RSP's three commands, one after another,
+;                                         each timed. k: 0 or 1, which of the two sets of numbers (the other may be in use)
+;  AoPaint(x, alone)                      the occlusion over the picture from column x (even) on, by the RDP
+;  The commands themselves, the Z word's form and the arithmetic: ao_rsp.n64rsp.
+;
+;  WHY THE RDP PUTS IT OVER THE PICTURE and not the RSP. The occlusion is 160 x 120 and the picture 320 x 240: the RDP stretches
+;  it as it draws, smoothly and at no cost, and blends a pixel a clock. The RSP would have to bring the whole picture
+;  into its memory and send it back, 300 KB, and stretch and multiply by itself; that is time the 3D pipeline needs.
+;  The rectangle is black, and its alpha is the occlusion: where there is none the picture stays exactly as it was.
+; ======================================================================
+#AO_HALF_BYTES = 52224                    ; 136 lines of 384 bytes
+#AO_COUNT_BYTES = 19200                   ; 160 x 120
+#AO_SHADE_BYTES = 19200
+#AO_NUMBER_BYTES = 640                    ; two sets of 304
+#AO_RADIUS_LEAST = 3                      ; pixels of the half picture
+#AO_RADIUS_MOST = 7                       ; more would leave the RSP's 16 lines
+; THE RISES, units x 1,000: how far a pair of neighbours stands out of the face. From #AO_RISE_FROM on it counts, from #AO_RISE_TO on
+; it does not: that is a thing of its own in front of the face, and to count it would draw a dark band on a far wall round everything
+; near (a halo). Not much under 1.5: a wide corner far away has rises like that. The RSP's own limit, 2 units, lies behind it.
+#AO_RISE_FROM = 80
+#AO_RISE_TO = 1500
+#AO_STRENGTH = 47186                      ; of 65,536: how dark all of it makes a pixel
+
+Global ao_half.i, ao_counts.i, ao_shade.i, ao_numbers.i
+Global Dim ao_has.i[2]                    ; which radius and pairs a set of numbers holds
+Global ao_depthUs.i, ao_occludeUs.i, ao_blurUs.i           ; the last picture's times
+Global ao_waited.i                        ; ticks the CPU waited for the three
+
+Procedure AoOpen(half.i, counts.i, shade.i, numbers.i)
+  Protected k.i
+  ao_half = half : ao_counts = counts : ao_shade = shade : ao_numbers = numbers
+  For k = 0 To #AO_HALF_BYTES / 8 - 1 : PokeQ(half + k * 8, 0) : Next              ; the zeros round the half picture stay for good
+  ao_has[0] = 0 : ao_has[1] = 0
+EndProcedure
+
+; The offsets and constants AoOcclude wants (ao_rsp.n64rsp lists them) at at. THE PATTERN: up to four pairs of neighbours, at 0, 90,
+; 45 and 135 degrees and at 1, 0.62, 0.35 and 0.82 of the radius; each of the 16 pixels of a 4 x 4 tile turns them by another
+; sixteenth of 45 degrees and draws them in by another amount up to 15 hundredths. So a tile looks at up to 128 places.
+Procedure AoSetNumbers(at.i, radius.i, pairs.i)
+  Protected x.i, y.i, p.i, k.i, dx.i, dy.i, one.i, a.d, r.d
+  For y = 0 To 3
+    For x = 0 To 3
+      k = PeekL(?ao_bayer + (y * 4 + x) * 4)
+      For p = 0 To pairs - 1
+        a = PeekL(?ao_pairs + p * 8) + k * 2.8125
+        r = PeekL(?ao_pairs + p * 8 + 4) * 0.01 * radius * (0.85 + ((k * 7) & 15) * 0.01)
+        LpmT3dSinCos(LpmT3dRad(a))
+        dx = LpmT3dTrunc(r * lpm_t3d_cos + 100.5) - 100 : dy = LpmT3dTrunc(r * lpm_t3d_sin + 100.5) - 100
+        If dx = 0 And dy = 0 : dx = 1 : EndIf
+        PokeB(at, ((x + dx) & 3) * 32 + (((x + dx) >> 2) + 4) * 2)                 ; the neighbour's phase and place in the tile's line
+        PokeB(at + 1, ((x - dx) & 3) * 32 + (((x - dx) >> 2) + 4) * 2)
+        PokeW(at + 2, dy * 128)
+        at = at + 4
+      Next
+      at = at + (4 - pairs) * 4
+    Next
+  Next
+  PokeW(at, #AO_RISE_FROM * 32768 / 1000) : one = #AO_RISE_TO * 32768 / 1000 : PokeW(at + 2, one & $FFFF)       ; (unsigned numbers)
+  PokeW(at + 4, 0) : PokeW(at + 6, 6)
+  PokeL(at + 8, $8000) : PokeL(at + 12, 0)
+  one = 4096 / pairs
+  For k = 0 To 7 : PokeW(at + 16 + k * 2, one) : PokeW(at + 32 + k * 2, 0) : Next
+EndProcedure
+
+Procedure.i AoUs(from.i, till.i)
+  ProcedureReturn ((till - from) & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; The RDP must have finished with the Z buffer. The three commands go into the RSP's queue together, a fence after each, so the RSP
+; goes from one to the next without waiting for anybody; the CPU looks at the fences only to read the time as each is reached. A pass's
+; time has the loading of its code and of its numbers in it.
+; WHAT THE WAITING COSTS. The blur's end has to be waited for in any case: the texture goes to the RDP after it. The next picture is
+; prepared already. What is left for the CPU is the head-up lines, and it writes them while the RDP draws the occlusion.
+Procedure AoWork(rq.i, z.i, k.i, radius.i, pairs.i)
+  Protected t0.i, t1.i, t2.i, t3.i, f1.i, f2.i, f3.i, at.i = ao_numbers + k * 320
+  If ao_has[k] <> radius * 8 + pairs : AoSetNumbers(at, radius, pairs) : ao_has[k] = radius * 8 + pairs : EndIf
+  t0 = LpmCpuCount()
+  LpmRspqCmd(rq, #AO_CMD_DEPTH, z & $7FFFFF, ao_half & $7FFFFF, 0)
+  f1 = LpmRspqFence()
+  LpmRspqCmd7(rq, #AO_CMD_OCCLUDE, ao_half & $7FFFFF, ao_counts & $7FFFFF, at & $7FFFFF, pairs, 0, 0, 0)
+  f2 = LpmRspqFence()
+  LpmRspqCmd(rq, #AO_CMD_BLUR, ao_counts & $7FFFFF, ao_shade & $7FFFFF, #AO_STRENGTH)
+  f3 = LpmRspqFence()
+  LpmRspqWait(f1) : t1 = LpmCpuCount()
+  LpmRspqWait(f2) : t2 = LpmCpuCount()
+  LpmRspqWait(f3) : t3 = LpmCpuCount()
+  ao_depthUs = AoUs(t0, t1) : ao_occludeUs = AoUs(t1, t2) : ao_blurUs = AoUs(t2, t3)
+  ao_waited = (t3 - t0) & $FFFFFFFF
+EndProcedure
+
+; The occlusion is a texture of 160 x 120 with a byte a texel; the RDP's texture memory holds 25 lines of it, so it comes in five strips
+; of 24 lines and the one after. The half texel in S and T is the blur's (ao_rsp.n64rsp).
+; alone 1: the occlusion itself, white where there is none, instead of the picture.
+Procedure AoPaint(x.i, alone.i)
+  Protected k.i, h.i
+  LpmRdpTextureForget(ao_shade)                      ; the texture memory may still hold the last picture's under this address
+  LpmRdpDepth(#LPM_Z_OFF)
+  If alone
+    LpmRdpModeOneCycle(0)
+    LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    LpmRdpPrimColour(255, 255, 255, 255)
+  Else
+    LpmRdpModeOneCycle(1)
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+    LpmRdpPrimColour(0, 0, 0, 255)
+  EndIf
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  For k = 0 To 4
+    h = 25 : If k = 4 : h = 24 : EndIf
+    LpmRdpLoadTextureSub(ao_shade, 160, 0, k * 24, 160, h, #LPM_TEX_I8)
+    LpmRdpTextureRectSub(x, k * 48, 320, k * 48 + 48, x * 16 + 16, k * 768 + 16, 512, 512)
+  Next
+EndProcedure
+
+DataSection
+; The 4 x 4 dither
+ao_bayer:
+  Data.l 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+; The pairs: degrees, hundredths of the radius
+ao_pairs:
+  Data.l 0, 100, 90, 62, 45, 35, 135, 82
+EndDataSection

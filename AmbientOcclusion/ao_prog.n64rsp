@@ -1,0 +1,33 @@
+; ======================================================================
+;  ao_prog.n64rsp - the RSP program: the library's 3D pipeline and the three commands of the ambient occlusion
+; ======================================================================
+;  Screen-space ambient occlusion: Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007. This program is an
+;  independent implementation in PureMetal for the Nintendo 64, made from the public description of the idea.
+;
+;  ONE PROGRAM. The library's queue keeps the lower 1,536 bytes of the RSP's 4,096 for what stays, and loads one segment
+;  of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this program adds three:
+;  the depth, the occlusion, the blur (ao_rsp.n64rsp). Each is loaded once a picture, after the scene has been drawn.
+;  Skinned meshes and draw lists are left out of the pipeline.
+; ======================================================================
+XIncludeFile "ao_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #AO_SEG_DEPTH) | (1 << #AO_SEG_OCCLUDE) | (1 << #AO_SEG_BLUR)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "ao_rsp.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #AO_CMD_DEPTH
+      If RspqSegment(#AO_SEG_DEPTH) : AoDepth() : EndIf
+    Case #AO_CMD_OCCLUDE
+      If RspqSegment(#AO_SEG_OCCLUDE) : AoOcclude() : EndIf
+    Case #AO_CMD_BLUR
+      If RspqSegment(#AO_SEG_BLUR) : AoBlur() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()
