@@ -1,0 +1,596 @@
+; ======================================================================
+;  distance_text.n64 - PureMetal tech demo: distance-field text (Nintendo 64)
+; ======================================================================
+;  The technique is Chris Green's (Valve): "Improved Alpha-Tested Magnification for Vector Textures and Special Effects",
+;  2007. The font is Lato. dt_draw.n64 explains how a text is drawn; dt_assets.py makes the pictures and lays the texts out.
+;
+;  A TITLE CARD of two pages, then FOUR SCENES, a tour of a minute that begins again
+;    0  the zoom    one line from a few pixels to letters larger than the screen, beside the same line from ordinary pictures
+;    1  the crawl   lines of text that go away into the distance
+;    2  the ring    three rings of words turning in space
+;    3  the effects outline, glow, shadow and weight, all from the one picture of a letter
+;  FIVE VIEWS, by A or Z
+;    0 the distance text   1 split: left distance, right ordinary   2 the ordinary pictures   3 the distance as it is
+;    4 three ways to make the edge: one cut, the combiner's ramp, three cuts
+;
+;  THE PACE. Every picture stays two fields, 30 pictures a second. The load controller (Balance) follows the time of the whole
+;  picture, CPU and RDP together, and gives up first cuts at the edges, for every scene and view apart, then the crawl's
+;  farthest lines.
+;
+;  THE MEMORY, 4 MB
+;    $80000400            the program, its variables, the blocks, the fonts (below $80200000)
+;    $A0200000 .. 270FFF  three pictures of 320 x 240, 16 bit, and what the display keeps with them
+;    $A0271000 .. 306FFF  four backgrounds, 614,400 bytes
+;    $A0307000 .. 335FFF  the glyphs' pictures, 192,512 bytes: 94 distance pictures, 94 ordinary ones
+;    $80336000 .. 345FFF  the texts, laid out (cached)
+;    $A03B0000 .. 3B00FF  the result words
+;    $A03C0000 .. 3FFFFF  the library's: RDP lists, tables; the last 4 KB are left alone
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written when the first round of the tour ends (magic last)
+;    +00 "DTXT", or "FAIL"    +04 the steps that worked, a bit each: 127 all   +08 LpmRdpErrors    +0C LpmRdpDropped
+;    +10 draws or loads refused here   +14 LpmFontError   +18 pictures of the tour
+;    and printed, not judged: +1C pictures late, +20 by more than one field   +24 fields the tour took
+;    +28 / +2C the CPU's time a picture, average / most, microseconds   +30 / +34 the drawing's   +38 / +3C the whole picture's
+;    +40 / +44 glyphs a picture, average / most   +48 texture loads recorded   +4C LpmDisplayLateFields   +50 cuts, average x 100
+;    +54 fewest cuts   +58, +5C, +60 the effects drawn with 1, 2, 3 cuts, microseconds   +64 fields until the first picture
+;    +68 .. +74 the longest whole picture of scene 0 .. 3   +78 .. +84 late pictures of scene 0 .. 3
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "dt_draw.n64"
+
+ASM
+  .cartfile "dt_small.pmft"               ; 0: Lato 11
+  .cartfile "dt_glyphs.bin"               ; 1: the glyphs' pictures
+  .cartfile "dt_text.bin"                 ; 2: the texts
+  .cartfile "dt_back.bin"                 ; 3: the backgrounds
+EndASM
+
+#PICTURES = $A0200000
+#BACKS = $A0271000
+#GLYPHS = $A0307000
+#TEXTS = $80336000 : #TEXTS_ROOM = $10000
+#OUT = $A03B0000
+#ALL_STEPS = 127
+
+#PACE = 2                                 ; fields a picture
+#CARD = 120                               ; pictures a page of the title card stays
+#ALONE = 300                              ; pictures without a hand on the controller before the tour goes on
+#FOOT = 188                               ; the scenes end here, the small print begins
+#MIDDLE = 95.0
+#TIME_HIGH = 30000                        ; microseconds of a picture's 33,333: more, and something is given up
+#TIME_LOW = 22500                         ; less, and a cut more is tried: it adds between a tenth and two fifths
+#FAR = 3.6                                ; the crawl's farthest line; the controller may bring it down to
+#FAR_LEAST = 2.4
+
+; The texts, as dt_assets.py orders them (FIXED).
+#R_LINE = 0 : #R_OUTLINE = 1 : #R_GLOW = 2 : #R_SHADOW = 3 : #R_WEIGHT = 4 : #R_64 = 5 : #R_S = 6 : #R_ALL = 7
+
+; How a part of the picture draws its text.
+#K_CUTS = 0 : #K_PLAIN = 1 : #K_RAW = 2 : #K_ONE = 3 : #K_RAMP = 4 : #K_THREE = 5
+
+Global small.i, steps.i
+Global Dim fontA.q[3072], Dim cardA.q[2048], Dim cardB.q[2048]        ; the font; the title card's texts laid out
+Global Dim backs.q[2400]                  ; four blocks of 4,800 bytes: the backgrounds' commands
+Global Dim length.i[4]                    ; a scene's pictures
+Global scene.i, at.i, view.i, kind.i      ; the scene, its picture; the view; how the part being drawn draws
+Global byHand.i, idle.i, held.i, paused.i, turnX.d, turnY.d, zoom.d = 1.0
+Global Dim cutsFor.i[20]                  ; the controller's cuts for scene x 5 + view
+Global cutsMost.i = 3, forced.i, far.d = #FAR, calm.i, high.i           ; the load controller
+Global picture.i, sent.i, startAt.i, drawnAt.i, cpuDone.i
+Global cpuUs.i, drawUs.i, wholeUs.i, late.i, tooLate.i
+Global s_scene.i, s_view.i, s_round.i, s_cuts.i, s_forced.i, s_draws.i, s_glyphs.i, s_ticks.i       ; the picture on its way
+Global round.i = 1, t_done.i              ; the first round of the tour; its result written
+Global t_pictures.i, t_fields.i, t_first.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i
+Global t_glyphs.i, t_glyphsMost.i, t_cuts.i, t_cutsLeast.i = 4
+Global Dim byCuts.i[4], Dim sceneMost.i[4], Dim sceneLate.i[4]
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; Background k's commands, recorded once: copy mode, six rows at a time, 3,840 bytes, which fit the texture memory. Only inside
+; a picture: the library refuses copy mode as long as it does not know the picture's depth.
+Procedure.i MakeBack(k.i)
+  Protected y.i, from.i = #BACKS + k * 153600, ok.i
+  If LpmRdpBlockBegin(@backs[k * 600], 4800) = 0 : ProcedureReturn 0 : EndIf
+  ok = LpmRdpModeCopy(0)
+  While y < 240
+    If LpmRdpLoadTextureSub(from, 320, 0, y, 320, 6, #LPM_TEX_RGBA16) = 0 : ok = 0 : EndIf
+    LpmRdpTextureRect(0, y, 320, y + 6, 0, y, 1024, 1024)
+    y = y + 6
+  Wend
+  If LpmRdpBlockEnd() = 0 : ok = 0 : EndIf
+  ProcedureReturn ok
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  A TEXT IN THE WAY OF THE PART BEING DRAWN
+; ----------------------------------------------------------------------
+Procedure.i Dimmed(rgb.i, a.d)            ; a colour at a part of its light
+  ProcedureReturn (DtNear(((rgb >> 16) & 255) * a) << 16) | (DtNear(((rgb >> 8) & 255) * a) << 8) | DtNear((rgb & 255) * a)
+EndProcedure
+
+; rgb below 0: the gradient of DtColours. An outline (edge below 90) is there only for the cuts: an ordinary picture knows nothing
+; outside the letter, and the ramp's half cannot be moved that far. The ramp has no opacity: its colour is dimmed instead.
+Procedure Text(run.i, edge.d, rgb.i, alpha.d)
+  Protected n.i = dt_cuts, shaded.i = Bool(rgb < 0), near.i = Bool(edge > 90.0)
+  If alpha < 0.03 : ProcedureReturn : EndIf
+  If kind = #K_ONE : n = 1 : ElseIf kind = #K_THREE : n = 3 : EndIf
+  If alpha < 0.5 : n = 1 : ElseIf rgb = 0 And n > 2 : n = 2 : EndIf        ; a dim text's edge shows little, a shadow's not much
+  Select kind
+    Case #K_PLAIN
+      If near : If DtRecord(run, 1, 1, shaded, 1) : DtSoft(rgb, alpha) : EndIf : EndIf
+    Case #K_RAW
+      If near And rgb <> 0 : If DtRecord(run, 0, 1, 0, 0) : DtSoft($FFFFFF, alpha) : EndIf : EndIf
+    Case #K_RAMP
+      If near And rgb <> 0
+        If DtRecord(run, 0, 1, shaded, 1)
+          If shaded : DtRamp(rgb) : Else : DtRamp(Dimmed(rgb, alpha)) : EndIf
+        EndIf
+      EndIf
+    Default
+      If DtRecord(run, 0, 0, shaded, near) : DtCut(edge, rgb, alpha, n) : EndIf
+  EndSelect
+  LpmRdpKickIdle()
+EndProcedure
+
+Procedure Glow(run.i, rgb.i, alpha.d)     ; the distance itself as light round the letter: the distance pictures only
+  If kind = #K_CUTS Or kind = #K_ONE Or kind = #K_THREE
+    If DtRecord(run, 0, 1, 0, 0) : DtSoft(rgb, alpha) : EndIf
+  EndIf
+EndProcedure
+
+Procedure Flat(x.d, y.d, s.d)             ; a text's middle at pixel (x, y) from the view's middle, s pixels a texel
+  DtPlace(x / #DT_FOCAL, y / #DT_FOCAL, 1.0, s * zoom / #DT_FOCAL, 0.0)
+EndProcedure
+
+Procedure.d Ease(t.d)                     ; 0 to 1, slow at both ends
+  If t < 0.0 : t = 0.0 : EndIf
+  If t > 1.0 : t = 1.0 : EndIf
+  ProcedureReturn t * t * (3.0 - 2.0 * t)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SCENES, t their picture
+; ----------------------------------------------------------------------
+
+; From 0.12 pixels a texel to 9 and back to 1.8: 26 pixels for the line, then nearly 2,000. While it grows the first letter comes
+; to the middle.
+Procedure SceneZoom(t.d)
+  Protected s.d, f.d, half.d = DtGetF(DtRun(#R_LINE) + 16) * 0.5
+  If t < 300.0
+    s = 0.12 * Pow(75.0, t / 300.0) : f = Ease((s - 0.6) / 3.0)
+  ElseIf t < 345.0
+    s = 9.0 : f = 1.0
+  Else
+    s = 9.0 * Pow(0.2, (t - 345.0) / 195.0) : f = 1.0
+  EndIf
+  DtTurn(turnX + 0.30 * Sin(t * 0.021), turnY + 0.22 * Sin(t * 0.027), 0.12 * Sin(t * 0.017))
+  DtPlace(0.0, 0.0, 1.0, s * zoom / #DT_FOCAL, f * (6.4 - half))
+  Text(#R_LINE, 128.0, $FFF4D8, 1.0)
+EndProcedure
+
+; Lines on a plane that rises away from the viewer by 30 degrees; d is a line's distance along it. The page turns about a point
+; three units ahead.
+Procedure SceneCrawl(t.d)
+  Protected k.d = 0.0105, k0.i = PeekL(dt_text + 36), n.i = PeekL(dt_text + 40), i.i
+  Protected a.d = 0.5236 + turnY, s.d = Sin(a), c.d = Cos(a), sy.d = Sin(turnX), cy.d = Cos(turnX), d.d, y.d, z.d, b.d, move.d = 3.0 / zoom
+  For i = k0 To k0 + n - 1
+    d = (5.0 + t * 0.055 - PeekL(DtRun(i) + 36)) * 30.0 * k
+    If d > -0.45 And d < far
+      y = 0.8 - d * s : z = d * c - 1.0
+      DtVec(0, z * sy, y, move + z * cy)
+      DtVec(1, k * cy, 0.0, -k * sy)
+      DtVec(2, -k * c * sy, k * s, -k * c * cy)
+      DtVec(3, 0.0, 0.0, 0.0)
+      b = (far - d) / 1.4 : If b > 1.0 : b = 1.0 : EndIf
+      Text(i, 120.0, $FFD75A, b)
+    EndIf
+  Next
+EndProcedure
+
+; Does word run of a ring turned by yaw have a letter that shows its front (side 1), or its back (side 0)? An angle of 0 looks at
+; the viewer. Beyond a quarter turn no front shows. A back shows from 67 degrees at the tour's distance; when the hand has moved the
+; ring near or tilted it, every word is asked for (DtQuadsAsm decides for every letter in any case).
+Procedure.i Shows(run.i, side.i, yaw.d)
+  Protected a.d = DtGetF(DtRun(run) + 40) - yaw, h.d = DtGetF(DtRun(run) + 44)
+  a = a - 6.2831853 * DtNear(a / 6.2831853) : If a < 0.0 : a = -a : EndIf
+  If side : ProcedureReturn Bool(a - h < 1.58) : EndIf
+  If zoom > 1.15 Or turnY > 0.25 Or turnY < -0.75 : ProcedureReturn 1 : EndIf
+  ProcedureReturn Bool(a + h > 0.98)
+EndProcedure
+
+; Three rings, a word a run. First the halves behind, their words from inside and dim, then the number in the middle, then the
+; halves in front.
+Procedure SceneRing(t.d)
+  Protected pass.i, r.i, w.i, run.i, k.d, a.d, rgb.i
+  For pass = 0 To 1
+    dt_xf[20] = 2 - pass                  ; the cells that show their back, then those that show their front
+    run = PeekL(dt_text + 8)
+    For r = 0 To 2
+      k = 1.25 / DtGetF(dt_text + 24 + r * 4)
+      a = t * 0.019 : If r = 1 : a = -t * 0.015 : EndIf
+      If r = 0 : rgb = $FFC850 : ElseIf r = 1 : rgb = $FFFFFF : Else : rgb = $78DCFF : EndIf
+      DtTurn(turnX + a, turnY + 0.24 + 0.14 * Sin(t * 0.014), 0.12 * Sin(t * 0.011))
+      DtPlace(0.0, (r - 1) * 0.44, 3.2 / zoom, k, 0.0)
+      For w = 1 To PeekL(dt_text + 12 + r * 4)
+        If Shows(run, pass, turnX + a)
+          If pass : Text(run, 122.0, rgb, 1.0) : Else : Text(run, 122.0, Dimmed(rgb, 0.6), 0.45) : EndIf
+        EndIf
+        run = run + 1
+      Next
+    Next
+    If pass = 0
+      dt_xf[20] = 0
+      DtTurn(turnX + 0.5 * Sin(t * 0.02), turnY, 0.0)
+      DtPlace(0.0, 0.0, 3.2 / zoom, 0.040, 0.0)
+      DtColours($FFFFFF, $FF9040)
+      Glow(#R_64, $FF6030, 0.8)
+      Text(#R_64, 60.0, $301030, 1.0)
+      Text(#R_64, 128.0, -1, 1.0)
+    EndIf
+  Next
+  dt_xf[20] = 0
+EndProcedure
+
+Procedure SceneEffects(t.d)
+  Protected o.d = 64.0 - 22.0 * Sin(t * 0.06), g.d = 0.62 + 0.38 * Sin(t * 0.08), a.d = t * 0.04
+  DtTurn(turnX + 0.10 * Sin(t * 0.02), turnY, 0.0)
+  DtColours($FFF0A0, $FF7020)
+  Flat(-70.0, -58.0, 1.7)
+  Text(#R_OUTLINE, o, $10143C, 1.0) : Text(#R_OUTLINE, 128.0, -1, 1.0)
+  Flat(74.0, -58.0, 1.7)
+  Glow(#R_GLOW, $30D0FF, g) : Text(#R_GLOW, 128.0, $F0FFFF, 1.0)
+  Flat(-70.0 + 5.0 * Cos(a), -2.0 + 5.0 * Sin(a), 1.7) : Text(#R_SHADOW, 112.0, 0, 0.55)
+  Flat(-70.0, -6.0, 1.7) : Text(#R_SHADOW, 128.0, $FF8878, 1.0)
+  Flat(74.0, -6.0, 1.7) : Text(#R_WEIGHT, 116.0 - 19.0 * Cos(t * 0.05), $FFFFFF, 1.0)
+  Flat(3.0, 55.0, 1.3) : Text(#R_ALL, 100.0, 0, 0.5)
+  DtColours($FFFFFF, $58C8FF)
+  Flat(0.0, 50.0, 1.3)
+  Glow(#R_ALL, $4060FF, g) : Text(#R_ALL, 72.0, $081030, 1.0) : Text(#R_ALL, 124.0, -1, 1.0)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  A PICTURE
+; ----------------------------------------------------------------------
+
+; The scene in one part of the picture. The zoom has its middle in every part's, so that the parts show the same text at the
+; same size; the other scenes are cut apart where they are.
+Procedure Part(how.i, x0.i, x1.i)
+  Protected cx.d = 160.0
+  kind = how
+  If scene = 0 : cx = (x0 + x1) * 0.5 : EndIf
+  DtBox(x0, 0, x1, #FOOT, cx, #MIDDLE)
+  Select scene
+    Case 0 : SceneZoom(at)
+    Case 1 : SceneCrawl(at)
+    Case 2 : SceneRing(at)
+    Default : SceneEffects(at)
+  EndSelect
+EndProcedure
+
+Procedure Scenery()
+  Select view
+    Case 0 : Part(#K_CUTS, 0, 320)
+    Case 1 : Part(#K_CUTS, 0, 160) : Part(#K_PLAIN, 160, 320)
+    Case 2 : Part(#K_PLAIN, 0, 320)
+    Case 3 : Part(#K_RAW, 0, 320)
+    Default : Part(#K_ONE, 0, 107) : Part(#K_RAMP, 107, 214) : Part(#K_THREE, 214, 320)
+  EndSelect
+  LpmRdpScissor(0, 0, 320, 240)
+EndProcedure
+
+Procedure.s Tenth(v.i)                    ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(255, 255, 255, 110)
+  If view = 1 : LpmRdpFillRect(160, 0, 161, #FOOT) : EndIf
+  If view = 4 : LpmRdpFillRect(107, 0, 108, #FOOT) : LpmRdpFillRect(214, 0, 215, #FOOT) : EndIf
+  LpmRdpModeFlat(0, 0, 0, 160)
+  LpmRdpFillRect(0, #FOOT, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If view = 1
+    LpmTextPrint(small, 80, 172, "^1distance") : LpmTextPrint(small, 240, 172, "^1ordinary")
+  ElseIf view = 4
+    LpmTextPrint(small, 54, 172, "^1one cut") : LpmTextPrint(small, 160, 172, "^1the ramp") : LpmTextPrint(small, 266, 172, "^1three cuts")
+  EndIf
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  Select scene
+    Case 0 : a = "^1The zoom^0   "
+    Case 1 : a = "^1The crawl^0   "
+    Case 2 : a = "^1The ring^0   "
+    Default : a = "^1The effects^0   "
+  EndSelect
+  Select view
+    Case 0 : a = a + "distance text"
+    Case 1 : a = a + "distance, ordinary"
+    Case 2 : a = a + "ordinary text"
+    Case 3 : a = a + "the distance as it is"
+    Default : a = a + "three edges"
+  EndSelect
+  LpmTextPrint(small, 20, 190, a + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s")
+  a = "cuts " + Str(dt_cuts) + " of " + Str(cutsMost) + "   glyphs " + Str(dt_quads) + "   draws " + Str(dt_draws) + ", sent in " + Tenth(Us(dt_ticks) / 100) + " ms"
+  LpmTextPrint(small, 20, 203, a)
+  If scene = 3 And byCuts[3] And byCuts[2] And byCuts[1]
+    a = "drawing with 1, 2, 3 cuts: " + Tenth(byCuts[1] / 100) + ", " + Tenth(byCuts[2] / 100) + ", " + Tenth(byCuts[3] / 100) + " ms   late " + Str(late)
+  Else
+    a = "CPU " + Tenth(cpuUs / 100) + "   drawing " + Tenth(drawUs / 100) + "   picture " + Tenth(wholeUs / 100) + " ms   late " + Str(late)
+  EndIf
+  LpmTextPrint(small, 20, 216, a)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TOUR AND THE HAND
+; ----------------------------------------------------------------------
+Procedure TourAgain()
+  scene = 0 : at = 0 : byHand = 0 : idle = 0 : paused = 0 : turnX = 0.0 : turnY = 0.0 : zoom = 1.0
+EndProcedure
+
+; The tour's view of this picture, and how many cuts it asks for (0: what the controller has). The effects end with one, two and
+; three cuts, 30 pictures each, on the same letters: what a cut costs, measured.
+Procedure Tour()
+  view = 0 : forced = 0
+  Select scene
+    Case 0
+      If at < 300 : view = 1 : ElseIf at < 345 : view = 3 : Else : view = 4 : EndIf
+    Case 1
+      If at >= 130 And at < 210 : view = 1 : ElseIf at >= 210 And at < 260 : view = 2 : ElseIf at >= 260 And at < 310 : view = 4 : EndIf
+    Case 2
+      If at >= 180 And at < 250 : view = 1 : ElseIf at >= 250 And at < 290 : view = 3 : EndIf
+    Default
+      If at >= 170 And at < 215 : view = 2 : ElseIf at >= 215 And at < 250 : view = 3 : ElseIf at >= 330 : forced = (at - 330) / 30 + 1 : EndIf
+  EndSelect
+EndProcedure
+
+Procedure Forward()                       ; the next picture's place
+  If paused : ProcedureReturn : EndIf
+  at = at + 1
+  If at >= length[scene]
+    at = 0
+    If byHand = 0
+      scene = scene + 1
+      If scene > 3 : scene = 0 : round = round + 1 : EndIf
+    EndIf
+  EndIf
+EndProcedure
+
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                 ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0 : forced = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 4 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_B : paused = 1 - paused : EndIf
+  If p & #LPM_PAD_RIGHT : scene = (scene + 1) & 3 : at = 0 : EndIf
+  If p & #LPM_PAD_LEFT : scene = (scene + 3) & 3 : at = 0 : EndIf
+  If p & #LPM_PAD_R : cutsMost = cutsMost + 1 : If cutsMost > 4 : cutsMost = 4 : EndIf : EndIf
+  If p & #LPM_PAD_L : cutsMost = cutsMost - 1 : If cutsMost < 1 : cutsMost = 1 : EndIf : EndIf
+  turnX = turnX + x * 0.0006 : turnY = turnY - y * 0.0006
+  If turnX > 1.2 : turnX = 1.2 : EndIf : If turnX < -1.2 : turnX = -1.2 : EndIf
+  If turnY > 1.0 : turnY = 1.0 : EndIf : If turnY < -1.0 : turnY = -1.0 : EndIf
+  If b & #LPM_PAD_C_UP : zoom = zoom * 1.03 : If zoom > 4.0 : zoom = 4.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : zoom = zoom / 1.03 : If zoom < 0.3 : zoom = 0.3 : EndIf : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TIMES
+; ----------------------------------------------------------------------
+
+; The load controller, for the scene and view of the picture that has ended. Two pictures in a row over the limit: one cut fewer,
+; and at one cut the crawl ends nearer. Half a second well below it: back, the crawl first. The two limits lie so far apart that a
+; cut taken back is not given up again at once.
+Procedure Balance()
+  Protected c.i = s_scene * 5 + s_view
+  If s_forced : high = 0 : calm = 0 : ProcedureReturn : EndIf
+  If wholeUs > #TIME_HIGH
+    calm = 0 : high = high + 1
+    If high >= 2
+      high = 0
+      If s_cuts > 1 : cutsFor[c] = s_cuts - 1 : ElseIf s_scene = 1 And far > #FAR_LEAST : far = far - 0.3 : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  high = 0
+  If wholeUs >= #TIME_LOW : calm = 0 : ProcedureReturn : EndIf
+  calm = calm + 1
+  If calm > 15
+    calm = 0
+    If s_scene = 1 And far < #FAR : far = far + 0.1 : ElseIf cutsFor[c] < cutsMost : cutsFor[c] = cutsFor[c] + 1 : EndIf
+  EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures, i.i
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, dt_refused)
+  PokeL(#OUT + $14, LpmFontError()) : PokeL(#OUT + $18, t_pictures) : PokeL(#OUT + $1C, late) : PokeL(#OUT + $20, tooLate)
+  PokeL(#OUT + $24, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $28, t_cpu / k) : PokeL(#OUT + $2C, t_cpuMost)
+  PokeL(#OUT + $30, t_draw / k) : PokeL(#OUT + $34, t_drawMost) : PokeL(#OUT + $38, t_whole / k) : PokeL(#OUT + $3C, t_wholeMost)
+  PokeL(#OUT + $40, t_glyphs / k) : PokeL(#OUT + $44, t_glyphsMost) : PokeL(#OUT + $48, LpmRdpTextureLoads()) : PokeL(#OUT + $4C, LpmDisplayLateFields())
+  PokeL(#OUT + $50, t_cuts * 100 / k) : PokeL(#OUT + $54, t_cutsLeast)
+  For i = 1 To 3 : PokeL(#OUT + $54 + i * 4, byCuts[i]) : Next
+  PokeL(#OUT + $64, t_first)
+  For i = 0 To 3 : PokeL(#OUT + $68 + i * 4, sceneMost[i]) : PokeL(#OUT + $78 + i * 4, sceneLate[i]) : Next
+  If steps = #ALL_STEPS : PokeL(#OUT, $44545854) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("DISTANCETEXT DONE")
+EndProcedure
+
+; The picture before has ended: its times and counts.
+;   cpuUs    from its start until the CPU had sent it all, waits for room in the RDP's lists among it
+;   drawUs   from its start to the RDP's last pixel
+;   wholeUs  the longer of the two: what must fit in #PACE fields
+Procedure Ended()
+  Protected d.i = LpmDisplayDeltaFields()
+  cpuUs = Us(cpuDone - startAt) : drawUs = Us(drawnAt - startAt)
+  wholeUs = cpuUs : If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  If picture > 3
+    If d > #PACE : late = late + 1 : sceneLate[s_scene] = sceneLate[s_scene] + 1 : EndIf
+    If d > #PACE + 1 : tooLate = tooLate + 1 : EndIf
+  EndIf
+  If s_forced : byCuts[s_forced] = drawUs : EndIf
+  If s_round = 1 And t_done = 0
+    t_pictures = t_pictures + 1
+    t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+    t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+    t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+    If wholeUs > sceneMost[s_scene] : sceneMost[s_scene] = wholeUs : EndIf
+    t_glyphs = t_glyphs + s_glyphs : If s_glyphs > t_glyphsMost : t_glyphsMost = s_glyphs : EndIf
+    t_cuts = t_cuts + s_cuts : If s_cuts < t_cutsLeast : t_cutsLeast = s_cuts : EndIf
+  EndIf
+  Balance()
+  If round > 1 And t_done = 0 : Result() : t_done = 1 : EndIf
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; What is made once and needs a picture attached: the modes' words and the backgrounds' blocks.
+Procedure InsidePicture()
+  Protected k.i, n.i
+  DtModes()
+  For k = 0 To 3 : If MakeBack(k) : n = n + 1 : EndIf : Next
+  Ran(5, Bool(n = 4))
+EndProcedure
+
+Procedure DrawPicture()
+  Protected fb.i = NextBuffer()
+  If picture : Ended() : EndIf
+  Hand()
+  If byHand = 0 : Tour() : EndIf
+  If scene <> s_scene Or view <> s_view : calm = 0 : high = 0 : EndIf
+  dt_cuts = cutsFor[scene * 5 + view] : If dt_cuts > cutsMost : dt_cuts = cutsMost : EndIf
+  If forced : dt_cuts = forced : EndIf
+  s_scene = scene : s_view = view : s_round = round : s_cuts = dt_cuts : s_forced = forced
+  startAt = LpmCpuCount()
+  dt_quads = 0 : dt_draws = 0 : dt_ticks = 0
+  LpmRdpAttach(fb)
+  If LpmRdpBlockRun(@backs[scene * 600]) = 0 : dt_refused = dt_refused + 1 : EndIf
+  LpmRdpKickIdle()
+  Scenery()
+  HeadUp()
+  LpmRdpDetachShow(fb)
+  sent = sent + 1
+  cpuDone = LpmCpuCount()
+  s_glyphs = dt_quads
+  picture = picture + 1
+  Forward()
+EndProcedure
+
+; The title card, two pages; a button turns the page. The title is distance text like all the rest.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i, t.i
+  kind = #K_CUTS : dt_cuts = 3
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      If t = 0 : InsidePicture() : EndIf
+      t = t + 1
+      If LpmRdpBlockRun(@backs[page * 1800]) = 0 : dt_refused = dt_refused + 1 : EndIf
+      DtBox(0, 0, 320, 240, 160.0, 120.0)
+      DtTurn(0.22 * Sin(t * 0.04), 0.0, 0.0)
+      DtColours($FFFFFF, $58C8FF)
+      Flat(0.0, -84.0, 1.3)
+      Glow(#R_ALL, $4060FF, 0.7 + 0.3 * Sin(t * 0.08)) : Text(#R_ALL, 70.0, $081030, 1.0) : Text(#R_ALL, 124.0, -1, 1.0)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page : LpmTextDraw(@cardB[0], 20, 62) : Else : LpmTextDraw(@cardA[0], 20, 62) : EndIf
+      LpmTextPrint(small, 160, 212, "^1PureMetal Forge   LibPureMetal64")
+      LpmRdpDetachShow(fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10), pp.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #BACKS, $A0400000, $A0800000)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(0, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  Ran(1, small)
+  Ran(2, LoadFile(1, #GLYPHS, #DT_GLYPHS * #DT_CELL * 2))
+  LpmCacheWritebackInvalidateData(#TEXTS, #TEXTS_ROOM)
+  k = LoadFile(2, #TEXTS, #TEXTS_ROOM)
+  If k : Ran(3, DtOpen(#GLYPHS, #TEXTS)) : EndIf
+  Ran(4, LoadFile(3, #BACKS, 614400))
+  LpmTextParams(280, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "The technique is Chris Green's (Valve): " + q + "Improved Alpha-Tested Magnification for Vector Textures and Special Effects" + q + ", 2007." + pp + "This program is an independent implementation in PureMetal, made from the idea's description. It contains none of his code." + pp + "The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1One picture a letter^0: 32 by 32 texels that hold the distance to the letter's outline." + nl + "^1Sharp at every size^0: the RDP's alpha compare cuts the edge out of the filtered distance." + nl + "^1Smooth^0: three cuts side by side, each a third of the edge." + nl + "^1Outline, weight, shadow, glow^0: the same picture with other thresholds.")
+  Ran(6, Bool(n <> 0 And k <> 0))
+  For k = 0 To 19 : cutsFor[k] = 3 : Next
+  cutsFor[6] = 1 : cutsFor[11] = 1 : cutsFor[15] = 2       ; the costliest start lower: the crawl's and the ring's split, the effects
+  length[0] = 540 : length[1] = 420 : length[2] = 420 : length[3] = 420
+  If steps <> #ALL_STEPS - 32
+    Result()                              ; and the reason on the debug log
+    LpmDebugPrint("DISTANCETEXT: steps " + Str(steps) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  LpmPadScan()
+  t_first = LpmDisplayFrames()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+Main()

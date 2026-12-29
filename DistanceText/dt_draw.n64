@@ -1,0 +1,650 @@
+; ======================================================================
+;  dt_draw.n64 - DISTANCE-FIELD TEXT: placing a text in space, cutting its letters out with the RDP's alpha compare
+; ======================================================================
+;  The technique is Chris Green's (Valve): "Improved Alpha-Tested Magnification for Vector Textures and Special Effects",
+;  2007. This is an implementation of it for the Nintendo 64's RDP, made from the idea's description.
+;
+;  THE PICTURES. A glyph is a picture of 32 x 32 bytes whose texels say how far the letter's outline is: 128 on it, 32 more
+;  for every texel inside, 32 less for every texel outside (dt_assets.py makes them). Between two texels the RDP's bilinear
+;  filter blends, and a distance blended between two places is still very nearly the distance there. So "128 or more"
+;  is the letter, with an edge as sharp as the screen's pixels at any size.
+;
+;  THE CUT. One cycle, the texel as the combiner's alpha. ALPHA COMPARE writes only pixels whose alpha reaches the threshold,
+;  the blend colour's alpha. The blender takes the fog colour's alpha for how much of the pixel is written, so the texel
+;  decides where and never how much. Other thresholds give an outline (lower: the letter grown), a thin letter (higher) or a
+;  bold one (lower); a second draw moved aside gives the shadow.
+;
+;  THE SMOOTH EDGE. A cut has no half pixels: its edge is a staircase. It is made smooth by cutting several times:
+;  n cuts whose thresholds lie side by side over one pixel's width of distance, each covering a little less than the one
+;  before, and each blended so that after cut k a pixel inside all k has k / n of the colour. A pixel's width is 32 / s of the
+;  texel's 256 steps when the text is s pixels a texel. The last cut writes the full colour. It works at every size, for n
+;  times the pixels. (The combiner alone cannot do it: README.md, "A smooth edge".)
+;
+;  THE SOFT WAY, for the glow, the ordinary letters and the raw distance: the texel's alpha times the primitive colour's is
+;  how much of the colour is blended in. One draw.
+;
+;  THE STEPS OF A TEXT
+;    DtPlace or DtVec     where it stands: four vectors
+;    DtRecord             every glyph's cell to two triangles (DtQuadsAsm), and their commands and texture loads into a block
+;    DtCut / DtSoft       the block replayed: once a cut, with another threshold; the triangles are worked out once
+; ======================================================================
+
+#DT_CELL = 1024                           ; a glyph's bytes
+#DT_GLYPHS = 94
+#DT_EDGE = 128                            ; the outline's value
+#DT_FOCAL = 240.0                         ; pixels: a thing 1 wide and 1 away is this wide on the screen
+#DT_NEAR = 0.2                            ; nothing nearer than this is drawn
+#DT_LONGEST = 32                          ; glyphs of a run at most
+#DT_BLOCK_BYTES = 16384                   ; 32 glyphs of two triangles (192 bytes) and a load, and the block's own head
+
+Structure DtFloat Align #PB_Structure_AlignC
+  f.f
+EndStructure
+
+Global dt_sets.i, dt_text.i               ; the glyphs' pictures (uncached), the texts (cached)
+Global Dim dt_xf.l[24]                    ; DtQuadsAsm's numbers (listed there)
+Global Dim dt_verts.q[#DT_LONGEST * 42]   ; its triangles: 2 a glyph, 3 records of 56 bytes each
+Global Dim dt_block.q[#DT_BLOCK_BYTES / 8]
+Global dt_cutHi.i, dt_cutLo.i, dt_softHi.i, dt_softLo.i     ; the two modes' words
+Global dt_cx.d, dt_cy.d                   ; the picture's middle
+Global dt_cuts.i = 3                      ; cuts an edge gets in this picture
+Global dt_width.d                         ; the steps of distance under one pixel, for the text recorded last
+Global dt_quads.i, dt_draws.i             ; counted: glyphs whose triangles were made, blocks replayed
+Global dt_refused.i                       ; counted: loads or blocks the library refused
+Global dt_ticks.i                         ; counted: what sending the replays took the CPU
+Global dt_m0.d, dt_m1.d, dt_m2.d, dt_m3.d, dt_m4.d, dt_m5.d, dt_m6.d, dt_m7.d, dt_m8.d       ; DtTurn's matrix, by rows
+
+ProcedureNaked.d DtRoot(x.d)
+  ASM
+    dmtc1 a0, $f0
+    nop
+    sqrt.d $f0, $f0
+    dmfc1 a0, $f0
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+Procedure DtPutF(at.i, v.f)
+  Protected *p.DtFloat = at
+  *p\f = v
+EndProcedure
+
+Procedure.d DtGetF(at.i)
+  Protected *p.DtFloat = at
+  ProcedureReturn *p\f
+EndProcedure
+
+Procedure.i DtNear(v.d)                   ; the nearest whole number
+  If v < 0.0 : ProcedureReturn -Int(0.5 - v) : EndIf
+  ProcedureReturn Int(v + 0.5)
+EndProcedure
+
+; A run's head in the text file (dt_assets.py, write_text, lists its fields).
+Macro DtRun(run)
+  (dt_text + 64 + (run) * 48)
+EndMacro
+
+; The files in memory: 1 when they are what this program expects.
+Procedure.i DtOpen(glyphs.i, texts.i)
+  Protected k.i
+  dt_sets = glyphs : dt_text = texts
+  If PeekL(texts) <> $44545854 : ProcedureReturn 0 : EndIf
+  For k = 0 To PeekL(texts + 4) - 1
+    If PeekL(DtRun(k) + 4) > #DT_LONGEST : ProcedureReturn 0 : EndIf
+  Next
+  DtPutF(@dt_xf[12], #DT_NEAR) : DtPutF(@dt_xf[13], 32767.0) : DtPutF(@dt_xf[23], 1.0)
+  dt_xf[20] = 0 : dt_xf[21] = -1 : dt_xf[22] = -1
+  ProcedureReturn 1
+EndProcedure
+
+; The two modes' words, once, inside the first picture: the library makes them, and the perspective bit is added here.
+Procedure DtModes()
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)      ; no dither on the alpha: it would fray the cut
+  LpmRdpAlphaCompare(128)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY_CONST)
+  dt_cutHi = LpmRdpModeWords(0) | #LPM_RDP_PERSP : dt_cutLo = LpmRdpModeWords(1)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  dt_softHi = LpmRdpModeWords(0) | #LPM_RDP_PERSP : dt_softLo = LpmRdpModeWords(1)
+EndProcedure
+
+; The part of the picture drawn into, x1 and y1 one past it, and where the view's middle is.
+Procedure DtBox(x0.i, y0.i, x1.i, y1.i, cx.d, cy.d)
+  LpmRdpScissor(x0, y0, x1, y1)
+  dt_xf[16] = x0 * 4 : dt_xf[17] = x1 * 4 : dt_xf[18] = y0 * 4 : dt_xf[19] = y1 * 4
+  dt_cx = cx : dt_cy = cy
+EndProcedure
+
+; Vector k (0 a point O, 1 along the text U, 2 down V, 3 to the front N) from the view's space - x right, y down, z away
+; from the eye - to the screen's: x and y in quarter pixels, still to be divided by w, which is z.
+Procedure DtVec(k.i, x.d, y.d, z.d)
+  Protected at.i = @dt_xf[0] + k * 12
+  DtPutF(at, 4.0 * (dt_cx * z + #DT_FOCAL * x))
+  DtPutF(at + 4, 4.0 * (dt_cy * z + #DT_FOCAL * y))
+  DtPutF(at + 8, z)
+EndProcedure
+
+; A turn: about the upright axis, then the level one, then the line of sight, in radians.
+Procedure DtTurn(yaw.d, pitch.d, roll.d)
+  Protected sa.d = Sin(yaw), ca.d = Cos(yaw), sb.d = Sin(pitch), cb.d = Cos(pitch), sc.d = Sin(roll), cc.d = Cos(roll)
+  dt_m0 = cc * ca - sc * sb * sa : dt_m1 = -sc * cb : dt_m2 = cc * sa + sc * sb * ca
+  dt_m3 = sc * ca + cc * sb * sa : dt_m4 = cc * cb : dt_m5 = sc * sa - cc * sb * ca
+  dt_m6 = -cb * sa : dt_m7 = sb : dt_m8 = cb * ca
+EndProcedure
+
+; A text's middle at (x, y, z), a texel k long, turned as DtTurn has it; the text's point qx (texels) in that middle.
+Procedure DtPlace(x.d, y.d, z.d, k.d, qx.d)
+  DtVec(0, x - dt_m0 * k * qx, y - dt_m3 * k * qx, z - dt_m6 * k * qx)
+  DtVec(1, dt_m0 * k, dt_m3 * k, dt_m6 * k)
+  DtVec(2, dt_m1 * k, dt_m4 * k, dt_m7 * k)
+  DtVec(3, -dt_m2 * k, -dt_m5 * k, -dt_m8 * k)
+EndProcedure
+
+; Pixels a texel at a run's middle: the root of the area a texel covers. A text seen from the side keeps at least half of what
+; its height gives, so that its cuts do not spread over the whole letter.
+Procedure.d DtScale(run.i)
+  Protected h.i = DtRun(run), f.i = @dt_xf[0]
+  Protected px.d = DtGetF(h + 20), pz.d = DtGetF(h + 24), tx.d = DtGetF(h + 28), tz.d = DtGetF(h + 32)
+  Protected x.d, y.d, w.d, ux.d, uy.d, uw.d, vx.d, vy.d, vw.d, a.d, b.d
+  x = DtGetF(f) + px * DtGetF(f + 12) + pz * DtGetF(f + 36)
+  y = DtGetF(f + 4) + px * DtGetF(f + 16) + pz * DtGetF(f + 40)
+  w = DtGetF(f + 8) + px * DtGetF(f + 20) + pz * DtGetF(f + 44)
+  If w < #DT_NEAR : w = #DT_NEAR : EndIf
+  x = x / w : y = y / w
+  uw = tx * DtGetF(f + 20) + tz * DtGetF(f + 44) : vw = DtGetF(f + 32)
+  ux = (tx * DtGetF(f + 12) + tz * DtGetF(f + 36) - x * uw) / w : uy = (tx * DtGetF(f + 16) + tz * DtGetF(f + 40) - y * uw) / w
+  vx = (DtGetF(f + 24) - x * vw) / w : vy = (DtGetF(f + 28) - y * vw) / w
+  a = ux * vy - uy * vx : If a < 0.0 : a = -a : EndIf
+  a = DtRoot(a) * 0.25
+  b = DtRoot(vx * vx + vy * vy) * 0.125
+  If a < b : a = b : EndIf
+  If a < 0.05 : a = 0.05 : EndIf
+  ProcedureReturn a
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  DtQuadsAsm(recs, n, xf, out) - EVERY GLYPH'S CELL TO TWO TRIANGLES, documented VR4300 assembly
+; ----------------------------------------------------------------------
+; WHAT. n glyph records at recs (cached, 40 bytes each: dt_assets.py, write_text) -> the vertex records of their triangles at
+; out (cached; LpmRdpTrianglesV's: x, y, rgba, s, t, w, z, eight bytes each; z is not written, nobody reads it). A cell is a
+; rectangle of the text's surface: corner (px, y, pz) stands at O + px U + y V + pz N. ANSWER: how many triangles.
+; LEFT OUT: a cell with a corner nearer than the least w, with a corner outside the triangle call's range, wholly beside the
+; box, or with its other side to the viewer than asked for.
+; xf, 96 bytes: +0 O, +12 U, +24 V, +36 N, each x, y, w as DtVec makes them (.f)  +48 the least w  +52 32767.0
+; +56 eight bytes not used  +64 the box: left, right, top, bottom, quarter pixels (.l)  +80 0 both sides, 1 the front,
+; 2 the back  +84 / +88 the colour at the top / bottom, $RRGGBBAA  +92 1.0
+; HOW. The four corners share the two upright edges and the two ways down, so each is one sum (steps 2 and 3); one divide
+; a corner gives 1 / w for the rest (step 4). The perspective numbers are the triangle call's: r = (the cell's least w) / w, at
+; most 1; it takes 32767 r and the texture coordinates times r. The triangles are the corners 0 1 2 and 0 2 3 (0 top left,
+; clockwise); the records are written before the tests of step 5 and written over when the cell is left out.
+; REGISTERS. a0 the glyph, a1 how many left, a2 xf, a3 out; t0 .. t3 the corners' x, a4 .. a7 their y; s0 .. s3 the box, s4 the
+; side, s5 / s6 the colours, s7 the answer (saved, frame 80 bytes); v0 v1 t8 t9 scratch. $f8 .. $f19 O U V N, $f20, $f21 and
+; $f31 the constants, the other FPRs scratch (compiled code keeps nothing in $f8 and up across a call).
+; HAZARDS. After every mul.s two instructions that are neither a multiply nor a branch; no mult within two of an mflo. No
+; conversion can trap: w is at least the least w, and x and y there are far below 2^31.
+; WHY ASSEMBLY. It runs for every letter of every text: 4 corners x 3 sums, 4 divides, 24 stored numbers.
+ProcedureNaked.i DtQuadsAsm(recs.i, n.i, xf.i, out.i)
+  ASM
+    daddiu sp, sp, -80
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    sd s2, 16(sp)
+    sd s3, 24(sp)
+    sd s4, 32(sp)
+    sd s5, 40(sp)
+    sd s6, 48(sp)
+    sd s7, 56(sp)
+    sll a0, a0, 0                           ; the addresses as 32-bit ones
+    sll a2, a2, 0
+    sll a3, a3, 0
+    ; 1. the constants
+    lwc1 $f8, 0(a2)                         ; O.x
+    lwc1 $f9, 4(a2)                         ; O.y
+    lwc1 $f10, 8(a2)                        ; O.w
+    lwc1 $f11, 12(a2)                       ; U.x
+    lwc1 $f12, 16(a2)                       ; U.y
+    lwc1 $f13, 20(a2)                       ; U.w
+    lwc1 $f14, 24(a2)                       ; V.x
+    lwc1 $f15, 28(a2)                       ; V.y
+    lwc1 $f16, 32(a2)                       ; V.w
+    lwc1 $f17, 36(a2)                       ; N.x
+    lwc1 $f18, 40(a2)                       ; N.y
+    lwc1 $f19, 44(a2)                       ; N.w
+    lwc1 $f20, 48(a2)                       ; the least w
+    lwc1 $f21, 52(a2)                       ; 32767.0
+    lwc1 $f31, 92(a2)                       ; 1.0
+    lw s0, 64(a2)                           ; the box: left
+    lw s1, 68(a2)                           ; the box: right
+    lw s2, 72(a2)                           ; the box: top
+    lw s3, 76(a2)                           ; the box: bottom
+    lw s4, 80(a2)                           ; which side: 0 both, 1 front, 2 back
+    lwu s5, 84(a2)                          ; the colour at the top
+    lwu s6, 88(a2)                          ; at the bottom
+    daddu s7, zero, zero                    ; triangles written
+    blez a1, dtq_done
+    nop
+dtq_next:
+    ; 2. the cell's two upright edges at y = 0: O + px U + pz N
+    lwc1 $f0, 0(a0)                         ; px left
+    lwc1 $f1, 4(a0)                         ; pz left
+    lwc1 $f2, 8(a0)                         ; px right
+    lwc1 $f3, 12(a0)                        ; pz right
+    lwc1 $f4, 16(a0)                        ; y top
+    lwc1 $f5, 20(a0)                        ; y bottom
+    mul.s $f6, $f0, $f11
+    nop
+    nop
+    mul.s $f7, $f1, $f17
+    add.s $f24, $f8, $f6
+    nop
+    mul.s $f6, $f0, $f12
+    add.s $f24, $f24, $f7                   ; left.x
+    nop
+    mul.s $f7, $f1, $f18
+    add.s $f25, $f9, $f6
+    nop
+    mul.s $f6, $f0, $f13
+    add.s $f25, $f25, $f7                   ; left.y
+    nop
+    mul.s $f7, $f1, $f19
+    add.s $f26, $f10, $f6
+    nop
+    mul.s $f6, $f2, $f11
+    add.s $f26, $f26, $f7                   ; left.w
+    nop
+    mul.s $f7, $f3, $f17
+    add.s $f27, $f8, $f6
+    nop
+    mul.s $f6, $f2, $f12
+    add.s $f27, $f27, $f7                   ; right.x
+    nop
+    mul.s $f7, $f3, $f18
+    add.s $f28, $f9, $f6
+    nop
+    mul.s $f6, $f2, $f13
+    add.s $f28, $f28, $f7                   ; right.y
+    nop
+    mul.s $f7, $f3, $f19
+    add.s $f29, $f10, $f6
+    nop
+    ;    and the two ways down: y top V, y bottom V
+    mul.s $f0, $f4, $f14
+    add.s $f29, $f29, $f7                   ; right.w
+    nop
+    mul.s $f1, $f4, $f15
+    nop
+    nop
+    mul.s $f2, $f4, $f16
+    nop
+    nop
+    mul.s $f3, $f5, $f14
+    nop
+    nop
+    mul.s $f6, $f5, $f15
+    nop
+    nop
+    mul.s $f7, $f5, $f16
+    nop
+    nop
+    ; 3. the four corners' w; a cell with one too near is left out; the least of them
+    add.s $f4, $f26, $f2                    ; top left
+    add.s $f5, $f29, $f2                    ; top right
+    add.s $f30, $f29, $f7                   ; bottom right
+    add.s $f26, $f26, $f7                   ; bottom left
+    c.lt.s $f4, $f20
+    bc1t dtq_skip
+    nop
+    c.lt.s $f5, $f20
+    bc1t dtq_skip
+    nop
+    c.lt.s $f30, $f20
+    bc1t dtq_skip
+    nop
+    c.lt.s $f26, $f20
+    bc1t dtq_skip
+    nop
+    mov.s $f29, $f4
+    c.lt.s $f5, $f29
+    bc1f dtq_w0
+    nop
+    mov.s $f29, $f5
+dtq_w0:
+    c.lt.s $f30, $f29
+    bc1f dtq_w1
+    nop
+    mov.s $f29, $f30
+dtq_w1:
+    c.lt.s $f26, $f29
+    bc1f dtq_w2
+    nop
+    mov.s $f29, $f26
+dtq_w2:
+    ; 4. the corners: x / w and y / w in quarter pixels, r = least w / w, then 32767 r, s r, t r; into their records
+    ; top left
+    div.s $f2, $f31, $f4                    ; 1 / w
+    add.s $f7, $f24, $f0
+    add.s $f4, $f25, $f1
+    mul.s $f7, $f7, $f2
+    lwc1 $f22, 24(a0)                       ; its s
+    lwc1 $f23, 32(a0)                       ; its t
+    mul.s $f4, $f4, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f2, $f29                    ; r
+    mfc1 t0, $f7                            ; x
+    cvt.w.s $f4, $f4
+    mul.s $f7, $f21, $f2
+    mfc1 a4, $f4                            ; y
+    nop
+    mul.s $f4, $f22, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f23, $f2
+    cvt.w.s $f4, $f4
+    mfc1 v0, $f7                            ; w
+    cvt.w.s $f2, $f2
+    mfc1 v1, $f4                            ; s
+    mfc1 t9, $f2                            ; t
+    sd t0, 0(a3)
+    sd a4, 8(a3)
+    sd s5, 16(a3)
+    sd v1, 24(a3)
+    sd t9, 32(a3)
+    sd v0, 40(a3)
+    sd t0, 168(a3)
+    sd a4, 176(a3)
+    sd s5, 184(a3)
+    sd v1, 192(a3)
+    sd t9, 200(a3)
+    sd v0, 208(a3)
+    ; top right
+    div.s $f2, $f31, $f5                    ; 1 / w
+    add.s $f7, $f27, $f0
+    add.s $f5, $f28, $f1
+    mul.s $f7, $f7, $f2
+    lwc1 $f22, 28(a0)                       ; its s
+    lwc1 $f23, 32(a0)                       ; its t
+    mul.s $f5, $f5, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f2, $f29                    ; r
+    mfc1 t1, $f7                            ; x
+    cvt.w.s $f5, $f5
+    mul.s $f7, $f21, $f2
+    mfc1 a5, $f5                            ; y
+    nop
+    mul.s $f5, $f22, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f23, $f2
+    cvt.w.s $f5, $f5
+    mfc1 v0, $f7                            ; w
+    cvt.w.s $f2, $f2
+    mfc1 v1, $f5                            ; s
+    mfc1 t9, $f2                            ; t
+    sd t1, 56(a3)
+    sd a5, 64(a3)
+    sd s5, 72(a3)
+    sd v1, 80(a3)
+    sd t9, 88(a3)
+    sd v0, 96(a3)
+    ; bottom right
+    div.s $f2, $f31, $f30                   ; 1 / w
+    add.s $f7, $f27, $f3
+    add.s $f30, $f28, $f6
+    mul.s $f7, $f7, $f2
+    lwc1 $f22, 28(a0)                       ; its s
+    lwc1 $f23, 36(a0)                       ; its t
+    mul.s $f30, $f30, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f2, $f29                    ; r
+    mfc1 t2, $f7                            ; x
+    cvt.w.s $f30, $f30
+    mul.s $f7, $f21, $f2
+    mfc1 a6, $f30                           ; y
+    nop
+    mul.s $f30, $f22, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f23, $f2
+    cvt.w.s $f30, $f30
+    mfc1 v0, $f7                            ; w
+    cvt.w.s $f2, $f2
+    mfc1 v1, $f30                           ; s
+    mfc1 t9, $f2                            ; t
+    sd t2, 112(a3)
+    sd a6, 120(a3)
+    sd s6, 128(a3)
+    sd v1, 136(a3)
+    sd t9, 144(a3)
+    sd v0, 152(a3)
+    sd t2, 224(a3)
+    sd a6, 232(a3)
+    sd s6, 240(a3)
+    sd v1, 248(a3)
+    sd t9, 256(a3)
+    sd v0, 264(a3)
+    ; bottom left
+    div.s $f2, $f31, $f26                   ; 1 / w
+    add.s $f7, $f24, $f3
+    add.s $f26, $f25, $f6
+    mul.s $f7, $f7, $f2
+    lwc1 $f22, 24(a0)                       ; its s
+    lwc1 $f23, 36(a0)                       ; its t
+    mul.s $f26, $f26, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f2, $f29                    ; r
+    mfc1 t3, $f7                            ; x
+    cvt.w.s $f26, $f26
+    mul.s $f7, $f21, $f2
+    mfc1 a7, $f26                           ; y
+    nop
+    mul.s $f26, $f22, $f2
+    cvt.w.s $f7, $f7
+    nop
+    mul.s $f2, $f23, $f2
+    cvt.w.s $f26, $f26
+    mfc1 v0, $f7                            ; w
+    cvt.w.s $f2, $f2
+    mfc1 v1, $f26                           ; s
+    mfc1 t9, $f2                            ; t
+    sd t3, 280(a3)
+    sd a7, 288(a3)
+    sd s6, 296(a3)
+    sd v1, 304(a3)
+    sd t9, 312(a3)
+    sd v0, 320(a3)
+    ; 5. kept? every corner within the triangle call's range, ...
+    daddiu v0, t0, 8192
+    daddiu v1, t1, 8192
+    or v0, v0, v1
+    daddiu v1, t2, 8192
+    or v0, v0, v1
+    daddiu v1, t3, 8192
+    or v0, v0, v1
+    daddiu v1, a4, 8192
+    or v0, v0, v1
+    daddiu v1, a5, 8192
+    or v0, v0, v1
+    daddiu v1, a6, 8192
+    or v0, v0, v1
+    daddiu v1, a7, 8192
+    or v0, v0, v1
+    dsrl v0, v0, 14
+    bne v0, zero, dtq_skip
+    nop
+    ;    ... not all of them beyond one side of the box, ...
+    dsubu v0, t0, s0
+    dsubu v1, t1, s0
+    and v0, v0, v1
+    dsubu v1, t2, s0
+    and v0, v0, v1
+    dsubu v1, t3, s0
+    and v0, v0, v1
+    bltz v0, dtq_skip
+    nop
+    dsubu v0, s1, t0
+    dsubu v1, s1, t1
+    and v0, v0, v1
+    dsubu v1, s1, t2
+    and v0, v0, v1
+    dsubu v1, s1, t3
+    and v0, v0, v1
+    bltz v0, dtq_skip
+    nop
+    dsubu v0, a4, s2
+    dsubu v1, a5, s2
+    and v0, v0, v1
+    dsubu v1, a6, s2
+    and v0, v0, v1
+    dsubu v1, a7, s2
+    and v0, v0, v1
+    bltz v0, dtq_skip
+    nop
+    dsubu v0, s3, a4
+    dsubu v1, s3, a5
+    and v0, v0, v1
+    dsubu v1, s3, a6
+    and v0, v0, v1
+    dsubu v1, s3, a7
+    and v0, v0, v1
+    bltz v0, dtq_skip
+    nop
+    ;    ... and the side that is wanted: (right - left) x (bottom - top) of the turned cell, above 0 from the front
+    beq s4, zero, dtq_keep
+    nop
+    dsubu v0, t1, t0
+    dsubu v1, a7, a4
+    mult v0, v1
+    mflo t8
+    dsubu v0, t3, t0
+    dsubu v1, a5, a4
+    mult v0, v1
+    mflo v0
+    subu t8, t8, v0
+    daddiu v1, zero, 2
+    bne s4, v1, dtq_front
+    nop
+    subu t8, zero, t8
+dtq_front:
+    blez t8, dtq_skip
+    nop
+dtq_keep:
+    daddiu a3, a3, 336                      ; two triangles more
+    daddiu s7, s7, 2
+dtq_skip:
+    daddiu a1, a1, -1
+    daddiu a0, a0, 40                       ; (harmless after the last)
+    bgtz a1, dtq_next
+    nop
+dtq_done:
+    daddu a0, s7, zero
+    ld s0, 0(sp)
+    ld s1, 8(sp)
+    ld s2, 16(sp)
+    ld s3, 24(sp)
+    ld s4, 32(sp)
+    ld s5, 40(sp)
+    ld s6, 48(sp)
+    ld s7, 56(sp)
+    jr ra
+    daddiu sp, sp, 80                       ; (delay slot)
+  EndASM
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  A TEXT
+; ----------------------------------------------------------------------
+
+; A run as it is placed now into the block: set 0 the distance pictures, 1 the ordinary ones; soft 1 the soft mode, 0 the cut;
+; shaded 1: the colours of DtColours at its corners; near 1: only the letters themselves and two texels round them, for thresholds
+; of 90 and more (the RDP's time is the pixels it looks at, drawn or not). A turn of the loop is one different letter: its picture loaded, all its
+; copies made and drawn. The block holds its mode, so the replays need only the combiner and the colours. 1, or 0: nothing of
+; it is in the box.
+Procedure.i DtRecord(run.i, set.i, soft.i, shaded.i, near.i)
+  Protected h.i = DtRun(run), at.i = dt_text + PeekL(DtRun(run)), g.i = dt_text + PeekL(DtRun(run) + 8), e.i, n.i, all.i, fmt.i = #LPM_TRIV_TEX | #LPM_TRIV_PERSP
+  If near : at = at + PeekL(h + 4) * 40 : EndIf
+  dt_width = 32.0 / DtScale(run) : If dt_width > 96.0 : dt_width = 96.0 : EndIf
+  If shaded : fmt = fmt | #LPM_TRIV_SHADE : EndIf
+  e = g + PeekL(h + 12) * 8
+  If LpmRdpBlockBegin(@dt_block[0], #DT_BLOCK_BYTES) = 0 : dt_refused = dt_refused + 1 : ProcedureReturn 0 : EndIf
+  If soft : LpmRdpOtherModes(dt_softHi, dt_softLo) : Else : LpmRdpOtherModes(dt_cutHi, dt_cutLo) : EndIf
+  While g < e
+    n = DtQuadsAsm(at, PeekL(g + 4), @dt_xf[0], @dt_verts[0])
+    If n
+      If LpmRdpLoadTexture(dt_sets + (set * #DT_GLYPHS + PeekL(g)) * #DT_CELL, 32, 32, #LPM_TEX_I8) = 0 : dt_refused = dt_refused + 1 : EndIf
+      LpmRdpTrianglesV(fmt, @dt_verts[0], n)
+      all = all + n
+    EndIf
+    at = at + PeekL(g + 4) * 40 : g = g + 8
+  Wend
+  If LpmRdpBlockEnd() = 0 : dt_refused = dt_refused + 1 : ProcedureReturn 0 : EndIf
+  dt_quads = dt_quads + (all >> 1)
+  ProcedureReturn Bool(all > 0)
+EndProcedure
+
+Procedure DtReplay()
+  Protected t.i = LpmCpuCount()
+  If LpmRdpBlockRun(@dt_block[0]) = 0 : dt_refused = dt_refused + 1 : EndIf
+  dt_draws = dt_draws + 1
+  dt_ticks = dt_ticks + ((LpmCpuCount() - t) & $FFFFFFFF)
+EndProcedure
+
+Procedure DtColours(top.i, bottom.i)      ; $RRGGBB, for the texts recorded shaded
+  dt_xf[21] = (top << 8) | 255 : dt_xf[22] = (bottom << 8) | 255
+EndProcedure
+
+; The text recorded, cut out at edge (128 its outline, less a bolder letter, more a thinner one) in one colour (rgb below 0: the
+; corners' colours), alpha 0 to 1 of it, its edge smoothed with n cuts.
+; HOW MUCH EACH CUT BLENDS. After cut k (from 1) a pixel inside it must have c = alpha x k / n of the colour. It had the cut
+; before's, b, so the new cut adds the share 1 - (1 - c) / (1 - b) of what is left. With alpha 1 that is 1 / (n - k + 1), and
+; the last cut writes the whole colour.
+Procedure DtCut(edge.d, rgb.i, alpha.d, n.i)
+  Protected k.i, t.i, b.d, c.d
+  If rgb < 0
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  Else
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+    LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
+  EndIf
+  For k = 1 To n
+    t = DtNear(edge + dt_width * ((k - 0.5) / n - 0.5))
+    If t < 2 : t = 2 : EndIf
+    If t > 254 : t = 254 : EndIf
+    c = alpha * k / n
+    LpmRdpBlendColour(0, 0, 0, t)
+    LpmRdpFogColour(0, 0, 0, DtNear(255.0 * (1.0 - (1.0 - c) / (1.0 - b))))
+    b = c
+    DtReplay()
+  Next
+EndProcedure
+
+; The text recorded with soft 1, once: its texel times alpha is how much of the colour is blended in (rgb below 0: the corners').
+Procedure DtSoft(rgb.i, alpha.d)
+  If rgb < 0
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  Else
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  EndIf
+  LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, DtNear(alpha * 255.0))
+  LpmRdpBlendColour(0, 0, 0, 4)           ; the threshold: a cell's empty part is not blended
+  DtReplay()
+EndProcedure
+
+; The same with the steepest ramp the combiner has in one cycle: alpha = (texel - 128) x 1 + texel, half on the outline. The RDP
+; keeps -128 to 383 before it clamps, and 2 x 0 - 128 to 2 x 255 - 128 just fits; steeper would wrap round.
+Procedure DtRamp(rgb.i)
+  If rgb < 0
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0)
+  Else
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0)
+  EndIf
+  LpmRdpPrimColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 128)
+  LpmRdpEnvColour(0, 0, 0, 255)
+  LpmRdpBlendColour(0, 0, 0, 4)
+  DtReplay()
+EndProcedure

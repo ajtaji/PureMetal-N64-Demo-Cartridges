@@ -23,3 +23,4 @@ dist/
 mega.other
 MegaTexture/*.z64
 GrandHall/*.z64
+DistanceText/*.z64
