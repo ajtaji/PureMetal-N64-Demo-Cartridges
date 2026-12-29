@@ -1,0 +1,33 @@
+;======================================================================
+;  mt_prog.n64rsp - the RSP program of "PureMetal tech demo: LoD and mega textures"
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  WHAT IT IS. The library's RSP queue (rspq_program.n64rsp) and its 3D pipeline (lpm_t3d.n64rsp), and the one
+;  command they need here, T3D_DRAW: a mesh drawn with an object block and a frame block, and the CPU's own RDP
+;  commands (a tile's texture load) copied into the RDP's list between two meshes.
+;  HOW IT WORKS. The CPU writes commands into the queue's ring in RDRAM. The RSP reads them in order, fetches the mesh
+;  by DMA, transforms it, clips it, sets its triangles up and writes the RDP's commands into the pipeline's two
+;  buffers in RDRAM, which the RDP reads.
+;  MEMORY. It lies on the cartridge as a file and is copied once to $A03B1000 (mega_texture.n64, its memory map). On
+;  the RSP it has the 4 KB of instructions and the 4 KB of data to itself.
+;  THE WORK SPLIT. CPU: which tiles, the tiles' loads, the commands. RSP: every vertex. RDP: every pixel, every copy
+;  into TMEM. PI: the tiles from the cartridge.
+;  PARTS OF THE PIPELINE. Textured triangles and the clipper; skinned meshes are left out (nothing here bends).
+; ======================================================================
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW : T3dDraw()
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

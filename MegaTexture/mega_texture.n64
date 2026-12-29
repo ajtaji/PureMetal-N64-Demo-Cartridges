@@ -1,0 +1,384 @@
+; ======================================================================
+;  mega_texture.n64 - PureMetal tech demo: LoD and mega textures (Nintendo 64)
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  WHAT IT IS. One hall, 64 x 16 x 64 units, whose floor, ceiling and four walls are six pictures of up to 1,985 x 1,985
+;  texels: 25 MB, on a console whose texture memory is 4 KB. Three ways to look at it:
+;    0  the mega texture
+;    1  the same with every tile tinted by the level it was drawn from
+;    2  the plain way: every surface from its coarsest level alone, a 32 x 32 texture stretched over it
+;
+;  HOW IT WORKS. mt_engine.n64 does the work and explains it. This file is the hall, the camera, the controller, the
+;  text and the picture loop:
+;    1. the controller read, the camera moved (by hand, or along the tour)
+;    2. the frame block and the frustum; MtChoose
+;    3. the wait for the RDP to finish the picture before and for a free buffer, with MtPump at every turn
+;    4. the picture: the clear, MtDraw, the head-up lines; handed over with LpmRspqRdpDetachShow
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. The cross up /
+;  down: the LoD bias (more: coarser, fewer tiles). A or Z: the next view. Start: the tour again. With no hand on it for
+;  ten seconds the tour goes on by itself.
+;
+;  THE MEMORY MAP (4 MB; every fixed address is the uncached view)
+;    $80000400  the program, its variables (the library's, the font's and the engine's tables, the unit meshes 128 KB,
+;               the two fonts), then the stack: below $80200000                                     the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  512 tiles of 2,048 bytes, 1 MB, to $A0371000         written by the PI, read by the RDP
+;    $A0371000  the Z buffer, 153,600 bytes, to $A0396800            the RDP's; in another 1 MB bank than the pictures
+;    $A0397000  1,024 object blocks of 96 bytes, to $A03AF000        written by the CPU, read by the RSP
+;    $A03AF000  two frame blocks of 768 bytes                        written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 128 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory
+;
+;  THE WORK SPLIT. CPU: the camera, the choice of tiles, the cache, the lists. RSP: every vertex, the clipping, the
+;  triangles' set-up. RDP: every pixel, every load into TMEM. PI: the tiles, straight from the cartridge to their places.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the tour's last picture:
+;    +00 "MEGA" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran (63: all)          +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 draws or textures the engine saw refused                     +18 the tour's pictures
+;    +1C tiles drawn in the tour   +20 most in a picture    +24 tiles loaded in the tour    +28 most in a picture
+;    +2C cache misses in the tour  +30 most in a picture    +34 late pictures (up for more than 2 fields)
+;    +38 fields the tour took      +3C the CPU's time a picture, average, and +40 most, in microseconds
+;    +44 the drawing's time a picture (from the first hand-over to the RDP's last pixel), average, and +48 most
+;    +4C pictures over the budget  +50 tiles given up       +54 times no slot could be taken +58 the RDP's texture loads
+;    +5C LpmDisplayLateFields      +60 the automatic bias at the end (256 is 1)              +64 pinned tiles
+;    +68 the pack's bytes          +6C cache hits in the tour
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "mt_engine.n64"
+
+ASM
+  .rspfile "mt_prog.n64rsp"               ; cartridge file 0
+  .cartfile "mt_small.pmft"               ; 1: Lato 11
+  .cartfile "mt_title.pmft"               ; 2: Lato 14
+  .cartfile "mega.mtx"                    ; 3: the pictures
+EndASM
+
+#PICTURES = $A0200000
+#TILES = $A0271000
+#ZBUFFER = $A0371000
+#BLOCKS = $A0397000
+#FRAMES = $A03AF000
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+#P = 0                                    ; matrix slots: the projection, the view
+#V = 1
+#FOV = 60.0                               ; degrees up and down
+#PIXELS = 207.846                         ; 240 / (2 x tan 30): MtChoose's pixels
+#NEAR = 0.25
+#FAR = 100.0                              ; the hall's longest diagonal is 92
+#SHOW_HOLES = 0                           ; 1: the picture is cleared to magenta, not blue-black, so a hole in the hall shows
+#CARD = 180                               ; pictures the title card stays
+#ALONE = 300                              ; pictures without a hand on the controller before the tour goes on
+#HOLD = 6                                 ; #TOUR fields: pictures, x, y, z, yaw, pitch, view, 0 - see Tour
+#TOUR = 8
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardText.q[2048]     ; the two fonts; the card's text laid out
+Global Dim meshes.q[(#MT_MESH_BYTES + 16) / 8]
+Global Dim frustum.l[48]
+Global Dim fence.i[2]
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d, view.i     ; the eye; degrees: yaw 0 looks north, 90 east; pitch up
+Global tourAt.i, tourLeg.i, byHand.i, idle.i, picture.i
+Global sent.i, startAt.i, drawnAt.i
+Global t_pictures.i, t_tiles.i, t_tilesMost.i, t_loads.i, t_loadsMost.i, t_misses.i, t_missesMost.i, t_hits.i
+Global t_fields.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_done.i
+Global cpuUs.i, drawUs.i, loadsShown.i, late.i
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has finished a picture. Its time, for the drawing's figure.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+Procedure.i LoadFont(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, bytes))
+  ProcedureReturn LpmFontLoad(at, bytes)
+EndProcedure
+
+; The hall: where the six surfaces stand. Seen from inside, a wall's tile (0, 0) is its top left. The floor has U = +x and
+; V = +z. The ceiling is seen from below, so its V runs the other way, -z from the corner at z = 64: its print is not
+; mirrored, and it reads upright for one who faces north, where the tour opens.
+Procedure Hall()
+  MtPlace(0, 0, 0, 0, 1, 0, 0, 0, 0, 1)             ; the floor
+  MtPlace(1, 0, 16, 64, 1, 0, 0, 0, 0, -1)          ; the ceiling
+  MtPlace(2, 0, 16, 0, 1, 0, 0, 0, -1, 0)           ; the north wall, z = 0
+  MtPlace(3, 64, 16, 0, 0, 0, 1, 0, -1, 0)          ; the east wall, x = 64
+  MtPlace(4, 64, 16, 64, -1, 0, 0, 0, -1, 0)        ; the south wall, z = 64
+  MtPlace(5, 0, 16, 64, 0, 0, -1, 0, -1, 0)         ; the west wall, x = 0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The tour's place at picture tourAt: between two stops the way is eased at both ends. 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, f.d, g.d
+  a = ?stops + tourLeg * (#TOUR * 4) : b = a + #TOUR * 4
+  n = PeekL(b)
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = tourAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  ex = PeekL(a + 4) * g + PeekL(b + 4) * f
+  ey = PeekL(a + 8) * g + PeekL(b + 8) * f
+  ez = PeekL(a + 12) * g + PeekL(b + 12) * f
+  yaw = PeekL(a + 16) * g + PeekL(b + 16) * f
+  pitch = PeekL(a + 20) * g + PeekL(b + 20) * f
+  view = PeekL(b + 24)
+  tourAt = tourAt + 1
+  If tourAt >= n : tourAt = 0 : tourLeg = tourLeg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  tourAt = 0 : tourLeg = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 2 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_UP : mt_bias = mt_bias + 32 : If mt_bias > 1024 : mt_bias = 1024 : EndIf : EndIf
+  If p & #LPM_PAD_DOWN : mt_bias = mt_bias - 32 : If mt_bias < 128 : mt_bias = 128 : EndIf : EndIf
+  yaw = yaw + x * 0.03
+  If b & #LPM_PAD_C_UP : pitch = pitch + 1.5 : If pitch > 85.0 : pitch = 85.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 1.5 : If pitch < -85.0 : pitch = -85.0 : EndIf : EndIf
+  f = y * 0.003 : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.18 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.18 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + LpmT3dSin(LpmT3dRad(pitch)) * f          ; walking the way one looks: up to the ceiling too
+  If ex < 0.6 : ex = 0.6 : EndIf : If ex > 63.4 : ex = 63.4 : EndIf
+  If ey < 0.6 : ey = 0.6 : EndIf : If ey > 15.4 : ey = 15.4 : EndIf
+  If ez < 0.6 : ez = 0.6 : EndIf : If ez > 63.4 : ez = 63.4 : EndIf
+EndProcedure
+
+; The frame block at fr and the frustum, from the camera.
+Procedure Look(fr.i)
+  Protected cp.d, dx.d, dy.d, dz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex, ey, ez, ex + dx, ey + dy, ez + dz, 0.0, 1.0, 0.0)
+  LpmT3dFrame(fr, #P, #V)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Waits until the RDP has finished every picture handed over and a buffer is free, and gives the PI its work meanwhile.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI)
+    MtPump()
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 160)
+  LpmRdpFillRect(0, 190, 320, 230)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If view = 0 : a = "^1Mega texture^0" : ElseIf view = 1 : a = "^1LoD colours^0" : Else : a = "^1Plain: coarsest tiles^0" : EndIf
+  a = a + "   pack " + Tenth((mt_pack_bytes + 50000) / 100000) + " MB   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s"
+  LpmTextPrint(small, 20, 190, a)
+  a = "tiles " + Str(mt_nodes) + "   loaded " + Str(loadsShown) + "   hits " + Str(mt_hits) + "   misses " + Str(mt_misses)
+  LpmTextPrint(small, 20, 203, a)
+  a = "bias " + Tenth(mt_bias * mt_auto * 10 / 65536) + "   CPU " + Tenth(cpuUs / 100) + " ms   drawing " + Tenth(drawUs / 100) + " ms   late " + Str(late)
+  LpmTextPrint(small, 20, 216, a)
+EndProcedure
+
+; One picture. card 1: the title card (the hall's tiles are fetched behind it). drawIt: the camera's picture.
+Procedure DrawPicture(card.i)
+  Protected k.i = picture & 1, fr.i, fb.i, t0.i, t1.i, t2.i
+  LpmRspqWait(fence[k])                              ; the RSP is done with this frame block and set of object blocks
+  t0 = LpmCpuCount()
+  fr = #FRAMES + k * 768
+  Look(fr)
+  mt_cost = cpuUs                                    ; what the picture before cost the CPU: the automatic bias follows it
+  MtChoose(ex, ey, ez, @frustum[0], #PIXELS, Bool(view = 2))
+  MtPump()
+  t1 = LpmCpuCount()
+  fb = NextBuffer()
+  If picture : drawUs = Us(drawnAt - startAt) : EndIf
+  t2 = LpmCpuCount() : startAt = t2
+  LpmRdpAttach(fb)
+  If card
+    LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 44, 304, 45)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(title, 160, 20, "PureMetal tech demo: LoD and mega textures")
+    LpmTextDraw(@cardText[0], 16, 54)
+    LpmTextPrint(small, 160, 216, "^1PureMetal Forge   LibPureMetal64")
+  Else
+    If #SHOW_HOLES : LpmRdpModeFill(LpmRgb16(255, 0, 255)) : Else : LpmRdpModeFill(LpmRgb16(8, 10, 24)) : EndIf
+    LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+    LpmRdpMode3D(1, 1, 0)
+    LpmRdpDepth(#LPM_Z_ON)
+    LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    MtDraw(rq, fr, Bool(view = 1))
+    LpmRdpDepth(#LPM_Z_OFF)
+    HeadUp()
+  EndIf
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuUs = Us(t1 - t0) + Us(LpmCpuCount() - t2)
+  loadsShown = mt_loads
+  picture = picture + 1
+  If LpmDisplayDeltaFields() > 2 : late = late + 1 : EndIf
+EndProcedure
+
+; The tour's counts, a picture at a time.
+Procedure Count()
+  t_pictures = t_pictures + 1
+  t_tiles = t_tiles + mt_nodes : If mt_nodes > t_tilesMost : t_tilesMost = mt_nodes : EndIf
+  t_misses = t_misses + mt_misses : If mt_misses > t_missesMost : t_missesMost = mt_misses : EndIf
+  t_hits = t_hits + mt_hits
+  t_loads = t_loads + loadsShown : If loadsShown > t_loadsMost : t_loadsMost = loadsShown : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, mt_refused) : PokeL(#OUT + $18, t_pictures) : PokeL(#OUT + $1C, t_tiles) : PokeL(#OUT + $20, t_tilesMost)
+  PokeL(#OUT + $24, t_loads) : PokeL(#OUT + $28, t_loadsMost) : PokeL(#OUT + $2C, t_misses) : PokeL(#OUT + $30, t_missesMost)
+  PokeL(#OUT + $34, late) : PokeL(#OUT + $38, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $3C, t_cpu / k) : PokeL(#OUT + $40, t_cpuMost)
+  PokeL(#OUT + $44, t_draw / k) : PokeL(#OUT + $48, t_drawMost) : PokeL(#OUT + $4C, mt_over) : PokeL(#OUT + $50, mt_gone)
+  PokeL(#OUT + $54, mt_noroom) : PokeL(#OUT + $58, LpmRdpTextureLoads()) : PokeL(#OUT + $5C, LpmDisplayLateFields()) : PokeL(#OUT + $60, mt_auto)
+  PokeL(#OUT + $64, mt_pins) : PokeL(#OUT + $68, mt_pack_bytes) : PokeL(#OUT + $6C, t_hits)
+  If steps = 63 : PokeL(#OUT, $4D454741) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("MEGATEXTURE DONE")
+EndProcedure
+
+Procedure Main()
+  Protected k.i, q.s
+  LpmHwRequire()
+  For k = 0 To 31 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #TILES, $A0400000, $A0800000)     ; the pictures below the tiles
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(2)
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  small = LoadFont(1, @fontA[0], 3072 * 8) : title = LoadFont(2, @fontB[0], 4096 * 8)
+  Ran(2, Bool(small <> 0 And title <> 0))
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dFlags(#T3D_F_Z)                             ; no shade: a tile's colour is its texel's
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Hall()
+  Ran(3, MtOpen(LpmCartFile(3), #TILES, #BLOCKS, (@meshes[0] + 15) & ~15))
+  If mt_error = #MT_OK : Ran(4, MtPin()) : EndIf
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  q = Chr(34)
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  Ran(5, LpmTextLayout(@cardText[0], 2048 * 8, small, "The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real hardware by James Lambert in " + q + "megatextures" + q + ", his entry for the 2023 N64brew game jam (video: " + q + "How I implemented MegaTextures on real Nintendo 64 hardware" + q + "). This program is an independent implementation in PureMetal, made from the public description of the idea. It contains none of his code, tools or art."))
+  If steps <> 63
+    Result()                                        ; and the reason on the debug log
+    LpmDebugPrint("MEGATEXTURE: steps " + Str(steps) + ", mt_error " + Str(mt_error) + ", font " + Str(LpmFontError()) + ", mesh " + Str(LpmMeshError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  Tour() : TourAgain()                              ; the camera at the tour's start
+  For k = 1 To #CARD
+    DrawPicture(1)
+    LpmPadRead()
+    If LpmPadPressed(0) & #LPM_PAD_START : Break : EndIf
+  Next
+  mt_over = 0 : mt_gone = 0 : mt_noroom = 0 : late = 0 : t_fields = LpmDisplayFrames()
+  Repeat
+    Hand()
+    If byHand = 0
+      If Tour()
+        If t_done = 0 : Result() : t_done = 1 : EndIf
+        TourAgain() : Tour()
+      EndIf
+    EndIf
+    DrawPicture(0)
+    If t_done = 0 And byHand = 0 : Count() : EndIf
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: pictures from the stop before, x y z in hundredths of a unit, yaw and pitch in hundredths of a
+; degree, the view on the way there. A 0 for the pictures ends it.
+stops:
+  Data.l 1, 3200, 600, 6000, 0, -600, 0, 0
+  Data.l 120, 3200, 500, 3600, 0, -400, 0, 0          ; the hall, looking north
+  Data.l 120, 3200, 600, 4000, 18000, 0, 0, 0         ; round to the south wall
+  Data.l 90, 4270, 850, 5300, 18000, 0, 0, 0          ; up to the plaque
+  Data.l 120, 1500, 310, 5900, 18000, 0, 0, 0         ; to the small print at its right
+  Data.l 90, 800, 310, 5900, 18000, 0, 0, 0           ; and along its lines
+  Data.l 120, 4000, 130, 5000, 30500, -300, 0, 0      ; down
+  Data.l 150, 1600, 100, 2400, 30500, -300, 0, 0      ; low along the floor
+  Data.l 90, 520, 700, 2000, 27000, 0, 0, 0           ; up at the test chart
+  Data.l 120, 520, 800, 4400, 27000, 0, 0, 0          ; along it
+  Data.l 90, 4600, 900, 4600, 31500, -1500, 1, 0      ; back into the hall, the levels in colour
+  Data.l 120, 4000, 500, 3600, 40500, -1000, 1, 0
+  Data.l 90, 3200, 600, 5000, 36000, -600, 2, 0       ; the plain way
+  Data.l 60, 3200, 600, 6000, 36000, -600, 0, 0       ; and the same place again
+  Data.l 0, 0, 0, 0, 0, 0, 0, 0
+EndDataSection
+
+Main()

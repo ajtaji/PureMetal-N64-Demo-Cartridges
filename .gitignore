@@ -18,3 +18,7 @@ SphereUV/*.z64
 _preview_*.png
 dist/
 *.bin.layout
+*.bin.layout
+*.mtx
+mega.other
+MegaTexture/*.z64
