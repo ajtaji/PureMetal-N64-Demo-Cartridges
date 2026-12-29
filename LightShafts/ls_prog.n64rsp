@@ -1,0 +1,32 @@
+; ======================================================================
+;  ls_prog.n64rsp - the RSP program of the light shafts: the 3D pipeline, the mask, the blur
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays (the
+;  queue itself, the parts the 3D pipeline calls all the time, RspqCommand below) and loads one SEGMENT of up to 2,560
+;  bytes above it when a command needs it: one DMA, and none when it is there already. The 3D pipeline has eight segments;
+;  this program adds two (ls_shafts.n64rsp):
+;     1  the mask, 840 bytes
+;     2  one pass of the blur, 2,024 bytes
+;  MEMORY. It lies on the cartridge as a file and is copied once to $A03B1000 (light_shafts.n64, its memory map).
+;  PARTS OF THE PIPELINE. Textured triangles, lights and the clipper; skinned meshes are left out.
+; ======================================================================
+XIncludeFile "ls_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #LS_SEG_MASK) | (1 << #LS_SEG_BLUR)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "ls_shafts.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #LS_CMD_MASK
+      If RspqSegment(#LS_SEG_MASK) : LsMask() : EndIf
+    Case #LS_CMD_BLUR
+      If RspqSegment(#LS_SEG_BLUR) : LsBlur() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

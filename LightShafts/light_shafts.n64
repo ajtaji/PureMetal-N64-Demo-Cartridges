@@ -1,0 +1,785 @@
+; ======================================================================
+;  light_shafts.n64 - PureMetal tech demo: light shafts (Nintendo 64)
+; ======================================================================
+;  The technique is Kenny Mitchell's: "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007. The finished picture's
+;  open sky, bright towards the sun, is blurred along the rays to the sun's place on the screen, and added over the picture:
+;  the sun's light in dusty air, cut by whatever stands before it. This program is an independent implementation for the
+;  Nintendo 64's RSP and RDP.
+;
+;  HOW A PICTURE IS MADE.
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free.
+;    2. DrawPicture sends the scene: the sky (without the Z buffer), the sun, then everything solid with the Z buffer, then the
+;       dust, which is tested against the Z buffer but not written into it.
+;    3. While the RSP and the RDP draw it, Prepare makes the next one: controller or tour, the load controller, camera, sun,
+;       blocks, the blur's numbers.
+;    4. Shafts waits for the scene's end, then the RSP makes the mask from the Z buffer and blurs it in three passes
+;       (ls_shafts.n64rsp explains both), and the RDP draws the result over the picture, stretched and smoothed.
+;  THE MASK COMES FROM THE Z BUFFER because it is there already: the sky and the sun do not write depth, so where the clear's value
+;  still stands there is open sky, and no second drawing of the scene is needed.
+;  ADDING. The RDP does not stop at full brightness when it adds; it wraps to dark. So the shafts are laid over with the ordinary
+;  blend: a pixel is taken towards the sun's colour by t x (2 - t), where t is how bright the shaft is there, 0 to 1. It never
+;  passes that colour, and the rise grows flat towards 1, so that the light falls off smoothly from the sun's own disc.
+;  The blend keeps 5 bits of that number; the RDP's alpha dither spreads the steps, which would show as rings in the faint light.
+;  THE SUN LEAVES THE SCREEN without a jump: its place on the screen may lie outside, the blur works from any place, and the shafts
+;  fade with the angle between the view and the sun (Sunlight): full to 53 degrees, which is past the picture's corners, nothing from 78.
+;
+;  THE SCENE is a ruined nave, made by ls_assets.py: 28 meshes, each with its box, so that those out of sight are not
+;  sent. Some have a rule besides, by the eye's place (Solid): the walls' faces to the aisles are sent only to an eye that stands
+;  there, the far columns are plainer ones, the tracery's edges and the arches' far faces come when they are near enough to show.
+;  THE DUST is one small mesh of specks in a box of 6 x 6 x 6 units, drawn eight times side by side round a point before the eye; the
+;  boxes drift, and stand always where the eye goes, so that the air has dust everywhere.
+;  THE LOAD. One controller (Load) follows the whole picture's time, CPU, RSP and RDP together. When it runs short half the dust goes,
+;  then all, then the mask is made at 80 x 60, a quarter of the work; with time to spare for 20 pictures it comes back.
+;  Three fields a picture, 20 a second: with this scene the large mask does not fit two.
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. The cross: moves the
+;  sun. L / R: thinner air, denser. A or Z: the next view. Start: the tour again. With no hand on it for ten seconds the tour
+;  goes on by itself.
+;  THE START. A title card of two pages, six seconds each; any button goes on.
+;  THE VIEWS: 0 the light shafts, 1 without them, 2 the mask alone, 3 the shafts alone, 4 the left half without and the right with.
+;  THE TOUR, 45 seconds: up the nave to the great window with the sun behind its tracery, through the views, close under it; round
+;  to the right, where the wall has fallen and the sun goes behind the columns; along the side aisle and back to the door.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the Z buffer, 153,600 bytes, to $A0296800            written by the RDP, read by both
+;    $A0297000  the mask, 160 x 120, 19,200 bytes, and the blur's second picture
+;    $A029C000  the blur's first and third: the shafts, 19,200 bytes               written by the RSP, read by both
+;    $A02A1000  the 3D pipeline's two RDP lists, 2 x 128 KB          written by the RSP, read by the RDP
+;               (before the first picture: the scene's file, while its meshes are built)
+;    $A02E1000  the 3D pipeline's work buffer, 64 KB, to $A02F1000   the RSP's
+;    $802F1000  the meshes, 640 KB, to $80391000                     built by the CPU, read by the RSP
+;    $A0391000  the pictures of ls_tex.bin, 16 KB                    written by the PI, read by the RDP
+;    $A0396000  two sets of frame blocks, 4 KB each                  written by the CPU, read by the RSP
+;    $A0398000  two sets of object blocks, 2 KB each                 written by the CPU, read by the RSP
+;    $A0399000  two sets of the mask's and the passes' numbers, 2,560 bytes each            written by the CPU, read by the RSP
+;    $A039B000  the RSP's answers, 4 x 16 bytes                      written by the RSP, read by the CPU
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;  With the Expansion Pak nothing of it is used: the last 4 KB before $80800000 in particular are left alone.
+;
+;  THE WORK SPLIT. CPU: the camera, the sun, the lists, the blur's numbers. RSP: every vertex, every texel of the mask and
+;  the blur. RDP: every pixel of the picture. No compiled loop goes over pixels or vertices while pictures are shown.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the tour's last picture:
+;    +00 "SHFT" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran (255: all)         +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 mesh errors (this program's count x 256 + LpmMeshError)      +18 LpmFontError      +1C draws or textures refused
+;    +20 "LSM1" when the mask's command has run    +24 "LSB1" when the last pass's has      +28 the tour's pictures
+;    +2C late pictures (up for more than three fields)
+;    and in microseconds, average a picture and then the most:   +30 the CPU's time   +38 the whole picture's (from the start of its
+;    sending until both the CPU and the RDP are done)   +40 the scene's, from the same start to its last pixel   +48 the mask's and
+;    +50 the blur's on the RSP, both by the RSP's own clock and at the size they were made
+;    +58 the three passes of the last blur     +64 LpmDisplayLateFields
+;    +68 pictures with the mask of 160 x 120   +6C pictures with less than all the dust     +70 the most parts drawn in a picture
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "ls_ids.pmi"
+
+ASM
+  .rspfile "ls_prog.n64rsp"               ; cartridge file 0
+  .cartfile "ls_small.pmft"               ; 1: Lato 11
+  .cartfile "ls_title.pmft"               ; 2: Lato 14
+  .cartfile "ls_scene.bin"                ; 3: the meshes
+  .cartfile "ls_tex.bin"                  ; 4: the pictures
+EndASM
+
+#PICTURES = $A0200000 : #PICTURES_END = $A0271000
+#ZBUFFER = $A0271000
+#MASK = $A0297000
+#SHAFTS = $A029C000
+#LISTS = $A02A1000 : #LISTS_ROOM = $40000
+#CART = $A02A1000
+#WORK = $A02E1000 : #WORK_ROOM = $10000
+#MESHES = $802F1000 : #MESHES_END = $80391000
+#TEXTURES = $A0391000 : #TEXTURES_ROOM = $4000
+#TEX_SUN = #TEXTURES + 6144
+#TEX_DUST = #TEXTURES + 10240
+#FRAMES = $A0396000                       ; a set: $1000 ($300 each: the solid things, the sky, the dust)
+#OBJECTS = $A0398000                      ; a set: $800 ($80 an object: 0 the building, 1 the sky, 2 - 9 the dust)
+#NUMBERS = $A0399000                      ; a set: $A00 (the mask's 64 bytes, then from + $40 three passes of 800)
+#ANSWERS = $A039B000                      ; 16 bytes each: the mask, the three passes
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#FOV = 60.0                               ; degrees up and down
+#NEAR = 0.25
+#FAR = 200.0
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second
+#PARTS_MOST = 40
+#DUST_BOX = 6.0                           ; the side of a box of dust (ls_assets.py)
+#ALONE = 200                              ; pictures without a hand on the controller before the tour goes on
+#LEG = 9                                  ; fields of a stop - see Tour
+#ALL_STEPS = 255
+#CARD = 120                               ; pictures a page of the title card stays
+; THE MASK'S LIGHT, of 1: the sun's narrow bell, the glow's wide one, the sky everywhere; the bells' radius in texels of 160.
+#SUN_WIDE = 46.0 : #SUN_NARROW = 12.0
+#LIGHT_WIDE = 0.27 : #LIGHT_NARROW = 0.16 : #LIGHT_SKY = 0.01
+#DENSITY = 225                            ; the shafts' strength, of 255: a part of the last pass's shares
+#STEP = 0.05                              ; a picture's time in seconds
+; THE LOAD, microseconds of a whole picture; three fields are 50,050.
+#TIME_FULL = 48000                        ; more: give something up at once
+#TIME_HIGH = 46000                        ; more: give something up, but let the last gift show first
+#TIME_DUST = 42000                        ; less, for #CALM pictures: take back some dust ...
+#TIME_WIDE = 32000                        ; ... or, from the small mask, the large one: it costs 10,000 more
+#CALM = 20
+#LEAST = 3                                ; the levels: 0 everything, 1 half the dust, 2 no dust, 3 the small mask
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]        ; the two fonts; the title card's texts laid out
+Global Dim part.i[#PARTS_MOST], Dim partTex.i[#PARTS_MOST], Dim partWhen.i[#PARTS_MOST], Dim partEdge.d[#PARTS_MOST], parts.i
+Global Dim frustum.l[48]
+Global Dim fence.i[2]
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d              ; the eye; degrees: yaw 0 looks to - z, 90 to + x; pitch up
+Global fx.d, fy.d, fz.d                              ; the way it looks
+Global seconds.d, sunAz.d, sunEl.d                   ; the sun's bearing (0: - z) and height, degrees
+Global sdx.d, sdy.d, sdz.d, sunX.d, sunY.d, fade.i   ; the way to it; its place in the picture; the shafts' strength by the angle, 256 is 1
+Global view.i, density.i = #DENSITY, wide.i = 160, level.i, calm.i    ; what is shown; the shafts' strength; texels a line of the mask; the load's level
+Global s_view.i, s_fade.i, s_wide.i, s_density.i, s_level.i     ; the same, of the picture being drawn
+Global legAt.i, leg.i, tourAt.i, byHand.i, idle.i, held.i, n_round.i, s_round.i, t_end.i
+Global made.i, picture.i, sent.i                     ; pictures prepared, pictures sent, SYNC_FULLs sent
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i     ; Count: this picture's start, the RDP's last end, the CPU's; ticks the CPU waited
+Global cpuUs.i, wholeUs.i, sceneUs.i, maskUs.i, blurUs.i, late.i, meshErrs.i, drawErrs.i, drawnParts.i
+Global Dim passUs.i[3]
+Global t_pictures.i, t_cpu.i, t_cpuMost.i, t_whole.i, t_wholeMost.i, t_mask.i, t_maskMost.i, t_blur.i, t_blurMost.i, t_scene.i, t_sceneMost.i, t_done.i, t_wide.i, t_less.i, t_partsMost.i
+; THE BLUR'S TAPS: for each pass how many besides the first; for each tap its zoom and how many loads eight texels need.
+Global Dim tapsOf.i[3], Dim zoom.d[12], Dim loads.i[12], Dim share.d[15]
+
+Procedure Ran(k.i, ok.i)                             ; a step of the setting up: its bit when it ran
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+Procedure.i Down(x.d)                                ; the whole number below x, for x over -16,384
+  ProcedureReturn LpmT3dTrunc(x + 16384.0) - 16384
+EndProcedure
+
+Procedure.i Part16(x.d)                              ; a part of 1 in 65,536ths, 1 itself as 65,535
+  Protected k.i = LpmT3dTrunc(x * 65536.0)
+  If k > 65535 : k = 65535 : EndIf
+  If k < 0 : k = 0 : EndIf
+  ProcedureReturn k
+EndProcedure
+
+; Cartridge file n copied to at. Its length, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; The scene's file (ls_assets.py lists it) as meshes, one behind the other.
+Procedure LoadScene()
+  Protected n.i, k.i, i.i, p.i, vs.i, ts.i, at.i = #MESHES, q.i
+  If LoadFile(3, #CART, #LISTS_ROOM) = 0 : meshErrs = 1 : ProcedureReturn : EndIf
+  parts = PeekL(#CART)
+  If parts > #PARTS_MOST : meshErrs = 1 : ProcedureReturn : EndIf
+  For k = 0 To parts - 1
+    p = #CART + 8 + k * 32
+    partTex[k] = PeekL(p + 16) : partWhen[k] = PeekL(p + 20) : partEdge[k] = PeekL(p + 24) / 256.0
+    vs = PeekL(p) : ts = PeekL(p + 4) : q = #CART + PeekL(p + 12) : p = #CART + PeekL(p + 8)
+    LpmMeshBegin(at, #MESHES_END - at, 8)
+    For i = 1 To vs
+      LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), PeekL(p + 12), PeekW(p + 16), PeekW(p + 18))
+      p = p + 20
+    Next
+    For i = 1 To ts
+      LpmMeshTriangle(PeekW(q) & $FFFF, PeekW(q + 2) & $FFFF, PeekW(q + 4) & $FFFF)
+      q = q + 6
+    Next
+    part[k] = LpmMeshEnd()
+    If part[k] = 0 : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+    at = (at + LpmMeshUsed() + 63) & ~63
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SHAFTS' NUMBERS
+; ----------------------------------------------------------------------
+
+; Three passes. Tap k of a pass shows the picture made smaller towards the sun by zoom k; the passes' steps are 1/64, 4/64 and
+; about 16/64, so that together they reach from a texel to under a third of the way to the sun. A pass's taps all have the same
+; share, so that a shaft stays bright far from the sun with dark beside it; the shares add up to more than 1, because a shaft is to be
+; brighter than the sky's average along it. They are kept so low that in an open arch only the sun's own disc comes near full
+; brightness: a result stays at 255, and a wide part of it there would show as a flat disc with an edge.
+Procedure Taps()
+  Protected p.i, k.i
+  Protected Dim gain.d[3]
+  For k = 0 To 2 : tapsOf[k] = 3 : Next : tapsOf[2] = 4
+  zoom[0] = 63.0 / 64.0 : zoom[1] = 62.0 / 64.0 : zoom[2] = 61.0 / 64.0
+  zoom[4] = 15.0 / 16.0 : zoom[5] = 14.0 / 16.0 : zoom[6] = 13.0 / 16.0
+  zoom[8] = 12.0 / 16.0 : zoom[9] = 10.0 / 16.0 : zoom[10] = 8.0 / 16.0 : zoom[11] = 6.0 / 16.0
+  loads[4] = 4 : loads[5] = 4 : loads[6] = 4 : loads[8] = 4 : loads[9] = 5 : loads[10] = 6 : loads[11] = 7
+  gain[0] = 1.4 : gain[1] = 1.5 : gain[2] = 1.224      ; the last at the full density; 1.08 at #DENSITY
+  For p = 0 To 2
+    For k = 0 To tapsOf[p] : share[p * 5 + k] = gain[p] / (tapsOf[p] + 1) : Next
+  Next
+EndProcedure
+
+; The mask's 64 bytes at at: the sun stands at (sx, sy) in texels of a mask of w x h.
+Procedure MaskNumbers(at.i, sx.d, sy.d, w.i)
+  Protected i.i, size.d = 160.0 / w, x.i
+  For i = 0 To 7 : PokeW(at + i * 2, Down((i - sx) * 8.0 + 0.5) & $FFFF) : Next
+  PokeW(at + 16, 64) : PokeW(at + 18, LpmT3dTrunc(4096.0 * size / #SUN_WIDE)) : PokeW(at + 20, LpmT3dTrunc(4096.0 * size / #SUN_NARROW))
+  PokeW(at + 22, LpmT3dTrunc(#LIGHT_WIDE * 32767.0)) : PokeW(at + 24, LpmT3dTrunc(#LIGHT_NARROW * 32767.0)) : PokeW(at + 26, LpmT3dTrunc(#LIGHT_SKY * 32767.0))
+  PokeW(at + 28, 32767) : PokeW(at + 30, $8000)
+  PokeW(at + 32, $FFFC) : PokeW(at + 34, 32640) : PokeW(at + 36, 128) : PokeW(at + 38, 256) : PokeQ(at + 40, 0)
+  x = Bool(w = 80)
+  PokeW(at + 48, w >> 3) : PokeW(at + 50, w * 3 / 4) : PokeW(at + 52, x) : PokeW(at + 54, Down(0.5 - sy * 8.0) & $FFFF)
+  PokeL(at + 56, 1280 << x) : PokeL(at + 60, 640 << x)
+EndProcedure
+
+; The 800 bytes of pass p at at, for the same sun and size (ls_shafts.n64rsp lists them). The last pass's shares carry the density
+; and the fade.
+Procedure PassNumbers(at.i, p.i, sx.d, sy.d, w.i)
+  Protected k.i, g.i, i.i, n.i, j.i, b.i, m.i, to.i, places.i, w0.i = 352, low.i, l.i, z.d, x0.d, x.d, f.d, much.d = 1.0
+  If p = 2 : much = density * fade / 65280.0 : EndIf
+  PokeW(at, w >> 3) : PokeW(at + 2, w * 3 / 4) : PokeW(at + 4, tapsOf[p]) : PokeW(at + 6, Bool(p > 0)) : PokeW(at + 8, w) : PokeW(at + 10, Bool(w = 160)) : PokeL(at + 12, 0)
+  PokeW(at + 16, 64) : PokeW(at + 18, 1) : PokeW(at + 20, Part16(share[p * 5] * much)) : PokeW(at + 22, 0) : PokeQ(at + 24, 0)
+  PokeQ(at + 32, 0) : PokeQ(at + 40, 0)
+  For k = 0 To tapsOf[p] - 1
+    z = zoom[p * 4 + k] : l = loads[p * 4 + k]
+    n = Part16(share[p * 5 + k + 1] * much) : PokeW(at + 32 + k * 4, n) : PokeW(at + 34 + k * 4, n)
+    x = sy * (1.0 - z) : n = Down(x) : f = x - n
+    b = at + 64 + k * 24
+    PokeL(b, (n << 16) + LpmT3dTrunc(f * 65535.0)) : PokeL(b + 4, LpmT3dTrunc(z * 65536.0)) : PokeL(b + 8, n - 1)
+    PokeW(b + 12, l) : PokeW(b + 14, w0) : PokeW(b + 16, 800 + k * 320) : PokeW(b + 18, 160 + k * 48) : PokeL(b + 20, 0)
+    x0 = sx * (1.0 - z) : places = at + 160 + k * 48 : low = 2 - l
+    If l = 0                                         ; the finest: one place and two weights for a group, taken at its middle
+      x = x0 + z * 3.5 - 3.5
+      For g = 0 To 23
+        n = Down(x) : f = x - n : x = x + z * 8.0
+        If n < -16 : n = -16 : EndIf : If n > w : n = w : EndIf
+        PokeW(places + g * 2, n & $FFFF)
+        If g < 20
+          to = at + w0 + (g >> 2) * 16 + (g & 3) * 2
+          PokeW(to, Part16(1.0 - f)) : PokeW(to + 8, Part16(f))
+        EndIf
+      Next
+      w0 = w0 + 80
+    Else
+      x = x0
+      For g = 0 To 23
+        n = Down(x) + low : x = x + z * 8.0
+        If n < -16 : n = -16 : EndIf : If n > w : n = w : EndIf
+        PokeW(places + g * 2, n & $FFFF)
+      Next
+      For g = 0 To Bool(l = 4)                       ; the weights: j is which load holds a texel's left neighbour
+        to = at + w0
+        For i = 0 To l * 2 - 1 : PokeQ(to + i * 8, 0) : Next
+        x = x0 + z * 8.0 * g : m = Down(x)
+        For i = 0 To 7
+          n = Down(x) : f = x - n : x = x + z
+          j = to + (n - m - i - low) * 16 + i * 2
+          PokeW(j, Part16(1.0 - f)) : PokeW(j + 16, Part16(f))
+        Next
+        w0 = w0 + l * 16
+      Next
+    EndIf
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA AND THE SUN
+; ----------------------------------------------------------------------
+
+; Where the sun stands in the picture and how strong its shafts are. d is the cosine of the angle between the view and the sun.
+Procedure Sunlight()
+  Protected d.d, r.d, u.d
+  LpmT3dSinCos(LpmT3dRad(sunEl)) : sdy = lpm_t3d_sin : r = lpm_t3d_cos
+  LpmT3dSinCos(LpmT3dRad(sunAz)) : sdx = lpm_t3d_sin * r : sdz = -lpm_t3d_cos * r
+  d = fx * sdx + fy * sdy + fz * sdz
+  If d < 0.2
+    fade = 0 : sunX = -1000.0 : sunY = 60.0
+  Else
+    LpmT3dProject(#P, #V, ex + sdx * 100.0, ey + sdy * 100.0, ez + sdz * 100.0)
+    sunX = lpm_t3d_px : sunY = lpm_t3d_py
+    u = (d - 0.2) * 2.5 : If u > 1.0 : u = 1.0 : EndIf
+    fade = LpmT3dTrunc(u * u * (3.0 - 2.0 * u) * 256.0)
+  EndIf
+EndProcedure
+
+; The tour's place at picture legAt of leg leg: between two stops the way is eased at both ends. The views change at pictures of
+; the whole tour. 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d, x.d, y.d, z.d
+  Protected Dim at.d[8]
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + leg * (#LEG * 4) : b = a + #LEG * 4
+  n = PeekL(b)
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  For k = 0 To 7 : at[k] = PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f : Next
+  ex = at[0] : ey = at[1] : ez = at[2] : sunAz = at[6] : sunEl = at[7]
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  legAt = legAt + 1 : tourAt = tourAt + 1
+  If legAt >= n : legAt = 0 : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0 : density = #DENSITY
+EndProcedure
+
+; The controller: any use of it takes the camera and the sun out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 4 : view = 0 : EndIf : EndIf
+  If b & #LPM_PAD_R : density = density + 4 : If density > 255 : density = 255 : EndIf : EndIf
+  If b & #LPM_PAD_L : density = density - 4 : If density < 0 : density = 0 : EndIf : EndIf
+  If b & #LPM_PAD_RIGHT : sunAz = sunAz + 0.75 : EndIf
+  If b & #LPM_PAD_LEFT : sunAz = sunAz - 0.75 : EndIf
+  If b & #LPM_PAD_UP : sunEl = sunEl + 0.45 : If sunEl > 60.0 : sunEl = 60.0 : EndIf : EndIf
+  If b & #LPM_PAD_DOWN : sunEl = sunEl - 0.45 : If sunEl < 1.0 : sunEl = 1.0 : EndIf : EndIf
+  yaw = yaw + x * 0.045
+  If b & #LPM_PAD_C_UP : pitch = pitch + 2.25 : If pitch > 80.0 : pitch = 80.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 2.25 : If pitch < -60.0 : pitch = -60.0 : EndIf : EndIf
+  f = y * 0.0024 : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.15 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.15 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  If ex < -8.2 : ex = -8.2 : EndIf : If ex > 8.2 : ex = 8.2 : EndIf
+  If ez < 0.9 : ez = 0.9 : EndIf : If ez > 44.0 : ez = 44.0 : EndIf
+EndProcedure
+
+; Once a picture, from the whole time of the last one that has ended - of the views that make shafts: the others are cheap, and what
+; they leave over is not there when the shafts come back.
+Procedure Load()
+  If s_view = 1 Or s_view = 2 : ProcedureReturn : EndIf
+  If wholeUs > #TIME_FULL
+    If level < #LEAST : level = level + 1 : EndIf
+    calm = 0
+  ElseIf wholeUs > #TIME_HIGH
+    If level < #LEAST And calm >= 3 : level = level + 1 : calm = 0 : EndIf               ; (3: until what was given up shows)
+    calm = calm + 1
+    If calm > 3 : calm = 3 : EndIf
+  ElseIf level > 0 And ((level < #LEAST And wholeUs < #TIME_DUST) Or wholeUs < #TIME_WIDE)
+    calm = calm + 1
+    If calm > #CALM : level = level - 1 : calm = 0 : EndIf
+  Else
+    calm = 3
+  EndIf
+  wide = 160 : If level = #LEAST : wide = 80 : EndIf
+EndProcedure
+
+; The frame blocks of set k, the frustum, the sky's object, and the shafts' numbers, from the camera and the sun.
+Procedure Look(k.i)
+  Protected cp.d, fr.i = #FRAMES + k * $1000, ob.i = #OBJECTS + k * $800, nu.i = #NUMBERS + k * $A00, p.i, size.d, sx.d, sy.d, bx.d, by.d, bz.d, ox.d, oy.d, oz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : fy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : fx = lpm_t3d_sin * cp : fz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex, ey, ez, ex + fx, ey + fy, ez + fz, 0.0, 1.0, 0.0)
+  Sunlight()
+  LpmT3dAmbient(0.42, 0.44, 0.55)
+  LpmT3dLights(1)
+  LpmT3dLightDir(0, sdx, sdy, sdz, 0.95, 0.66, 0.40, 0.0, 0.0, 0.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK)
+  LpmT3dFrame(fr, #P, #V)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_SHADE)
+  LpmT3dFrame(fr + $300, #P, #V)
+  LpmT3dFlags(#T3D_F_Z)
+  LpmT3dFrame(fr + $600, #P, #V)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+  LpmT3dIdentity(#M) : LpmT3dObject(ob, #M)
+  LpmT3dTranslate(#M, ex, ey, ez) : LpmT3dRotate(#M, -sunAz, 0.0, 1.0, 0.0) : LpmT3dScale(#M, 100.0, 100.0, 100.0)
+  LpmT3dObject(ob + $80, #M)
+  ox = 0.8 * LpmT3dSin(seconds * 0.21) : oy = seconds * -0.09 : oz = seconds * 0.05      ; the dust: how far the boxes have drifted, and
+  bx = Down((ex + fx * 3.0 - ox) / #DUST_BOX - 0.5) * #DUST_BOX + ox                     ; the first of two each way round a point
+  by = Down((ey + fy * 3.0 - oy) / #DUST_BOX - 0.5) * #DUST_BOX + oy                     ; three units before the eye
+  bz = Down((ez + fz * 3.0 - oz) / #DUST_BOX - 0.5) * #DUST_BOX + oz
+  For p = 0 To 7
+    LpmT3dIdentity(#M) : LpmT3dTranslate(#M, bx + #DUST_BOX * (p & 1), by + #DUST_BOX * ((p >> 1) & 1), bz + #DUST_BOX * (p >> 2))
+    LpmT3dObject(ob + $100 + p * $80, #M)
+  Next
+  size = 320 / wide                                  ; a texel of the mask is the middle of size x size pixels, its line the one read
+  sx = (sunX - (size - 1.0) * 0.5) / size : sy = (sunY - size * 0.5) / size
+  MaskNumbers(nu, sx, sy, wide)
+  For p = 0 To 2 : PassNumbers(nu + $40 + p * 800, p, sx, sy, wide) : Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i
+  t = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the round
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  seconds = seconds + #STEP
+  Load()
+  Look(k)
+  made = made + 1
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure.i AnswerUs(k.i)                            ; the RSP's own time for command k of the shafts (its clock: 62.5 MHz)
+  ProcedureReturn ((PeekL(#ANSWERS + k * 16 + 4) - PeekL(#ANSWERS + k * 16)) & $FFFFFF) * 2 / 125
+EndProcedure
+
+; The picture before has ended: its times.
+;   cpuUs    what the CPU did for it, its waits for the RSP and the RDP left out
+;   sceneUs  from the start of its sending to the end of the scene, before the shafts
+;   wholeUs  from the same start until the CPU and the RDP were both done: the time a picture must fit in #PACE fields
+Procedure Ended()
+  Protected d.i = Us(drawnAt - startAt), k.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt)
+  If d > wholeUs : wholeUs = d : EndIf
+  If s_view <> 1
+    maskUs = AnswerUs(0)
+    If s_view <> 2 : blurUs = 0 : For k = 0 To 2 : passUs[k] = AnswerUs(k + 1) : blurUs = blurUs + passUs[k] : Next : EndIf
+  EndIf
+  If picture > 1 And LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+  If s_round = 0 : ProcedureReturn : EndIf
+  t_pictures = t_pictures + 1
+  If s_wide = 160 : t_wide = t_wide + 1 : EndIf
+  If s_level > 0 : t_less = t_less + 1 : EndIf
+  If drawnParts > t_partsMost : t_partsMost = drawnParts : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_scene = t_scene + sceneUs : If sceneUs > t_sceneMost : t_sceneMost = sceneUs : EndIf
+  t_mask = t_mask + maskUs : If maskUs > t_maskMost : t_maskMost = maskUs : EndIf
+  t_blur = t_blur + blurUs : If blurUs > t_blurMost : t_blurMost = blurUs : EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, PeekL(#ANSWERS + 12)) : PokeL(#OUT + $24, PeekL(#ANSWERS + 60)) : PokeL(#OUT + $28, t_pictures) : PokeL(#OUT + $2C, late)
+  PokeL(#OUT + $30, t_cpu / k) : PokeL(#OUT + $34, t_cpuMost) : PokeL(#OUT + $38, t_whole / k) : PokeL(#OUT + $3C, t_wholeMost)
+  PokeL(#OUT + $40, t_scene / k) : PokeL(#OUT + $44, t_sceneMost) : PokeL(#OUT + $48, t_mask / k) : PokeL(#OUT + $4C, t_maskMost)
+  PokeL(#OUT + $50, t_blur / k) : PokeL(#OUT + $54, t_blurMost) : PokeL(#OUT + $58, passUs[0]) : PokeL(#OUT + $5C, passUs[1]) : PokeL(#OUT + $60, passUs[2])
+  PokeL(#OUT + $64, LpmDisplayLateFields()) : PokeL(#OUT + $68, t_wide) : PokeL(#OUT + $6C, t_less) : PokeL(#OUT + $70, t_partsMost)
+  If steps = #ALL_STEPS : PokeL(#OUT, $53484654) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("LIGHTSHAFTS DONE")
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 140)
+  LpmRdpFillRect(0, 191, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1Light shafts^0" : ElseIf s_view = 1 : a = "^1No shafts^0" : ElseIf s_view = 2 : a = "^1The mask^0" : ElseIf s_view = 3 : a = "^1The shafts alone^0" : Else : a = "^1Without | with^0" : EndIf
+  a = a + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(late)
+  LpmTextPrint(small, 16, 191, a)
+  a = "CPU " + Tenth(cpuUs / 100) + " ms   scene " + Tenth(sceneUs / 100) + " ms   picture " + Tenth(wholeUs / 100) + " ms"
+  LpmTextPrint(small, 16, 204, a)
+  a = "mask " + Str(s_wide) + " x " + Str(s_wide * 3 / 4) + "  " + Tenth(maskUs / 100) + " ms   blur " + Tenth(blurUs / 100) + " ms   density " + Str(s_density * 100 / 255) + "%"
+  LpmTextPrint(small, 16, 217, a)
+EndProcedure
+
+; The small picture at from, w texels a line, over the screen from column x0 on, in strips that fit the texture memory (4 KB).
+; Each strip brings one line more than it covers, for the smoothing between its last line and the next strip's first.
+Procedure Stretch(from.i, w.i, x0.i)
+  Protected k.i, n.i, lines.i = 24, y.i, more.i = 1, h.i = w * 3 / 4, z.i = 320 / w
+  If w = 80 : lines = 30 : EndIf
+  LpmRdpTextureForget(from)                          ; TMEM may still hold the last picture's under this address
+  n = h / lines
+  For k = 0 To n - 1
+    If k = n - 1 : more = 0 : EndIf
+    y = k * lines
+    If LpmRdpLoadTextureSub(from, w, 0, y, w, lines + more, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x0, y * z, 320, (y + lines) * z, x0 * 32 / z, y * 32, 1024 / z, 1024 / z)
+  Next
+EndProcedure
+
+; The shafts over the scene, which target (LpmRdpDetachTarget's answer) says when it is finished; k is the set of numbers.
+Procedure Shafts(k.i, target.i)
+  Protected t.i = LpmCpuCount(), nu.i = (#NUMBERS + k * $A00) & $7FFFFF, p.i, a.i = #MASK & $7FFFFF, b.i = #SHAFTS & $7FFFFF
+  LpmRdpTargetDone(target)
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  sceneUs = Us(LpmCpuCount() - startAt)
+  LpmRspqCmd7(rq, #LS_CMD_MASK, #ZBUFFER & $7FFFFF, a, nu, #ANSWERS & $7FFFFF, 0, 0, 0)
+  If s_view <> 2
+    For p = 0 To 2
+      LpmRspqCmd7(rq, #LS_CMD_BLUR, a, b, nu + $40 + p * 800, (#ANSWERS + 16 + p * 16) & $7FFFFF, 0, 0, 0)
+      t = a : a = b : b = t                          ; mask to shafts to mask to shafts
+    Next
+  EndIf
+  t = LpmCpuCount()
+  LpmRspqSync()
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  LpmRdpDepth(#LPM_Z_OFF)
+  If s_view = 2
+    LpmRdpModeOneCycle(0)
+    LpmRdpFilter(#LPM_FILTER_BILINEAR)
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    Stretch(#MASK, s_wide, 0)
+  Else
+    If s_view = 3
+      LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, 0, 320, 240)
+    EndIf
+    If s_density > 0 And s_fade > 0
+      LpmRdpModeOneCycle(1)
+      LpmRdpFilter(#LPM_FILTER_BILINEAR)
+      LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_SAME)
+      LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ONE, #LPM_CC_TEX0, #LPM_CC_TEX0, #LPM_CC_TEX0)
+      LpmRdpPrimColour(255, 240, 206, 255)           ; a bright shaft's colour
+      LpmRdpEnvColour(255, 168, 92, 255)             ; a faint one's
+      Stretch(#SHAFTS, s_wide, 160 * Bool(s_view = 4))
+    EndIf
+    If s_view = 4 : LpmRdpModeFlat(255, 220, 150, 255) : LpmRdpFillRect(159, 0, 161, 240) : EndIf
+  EndIf
+  LpmRdpKick()                                       ; the RDP draws it while the CPU writes the lines
+EndProcedure
+
+; The sky and the sun: they leave the Z buffer alone.
+Procedure Sky(k.i)
+  Protected x.i, y.i
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, #FRAMES + k * $1000 + $300, #OBJECTS + k * $800 + $80, part[0]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If sunX > -64.0 And sunX < 384.0 And sunY > -64.0 And sunY < 304.0
+    If LpmRdpLoadTexture(#TEX_SUN, 64, 64, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpModeOneCycle(1)
+    LpmRdpFilter(#LPM_FILTER_BILINEAR)
+    LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+    LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+    LpmRdpPrimColour(255, 250, 225, 255)
+    LpmRdpEnvColour(255, 170, 90, 255)
+    x = Down(sunX) : y = Down(sunY)                  ; two pixels a texel; the part of a pixel goes into the texture's place
+    LpmRdpTextureRectSub(x - 63, y - 63, x + 63, y + 63, LpmT3dTrunc((x + 1 - sunX) * 16.0), LpmT3dTrunc((y + 1 - sunY) * 16.0), 512, 512)
+  EndIf
+EndProcedure
+
+; The building and the ground: part n of the scene's file with its picture (0 masonry, 1 column stone, 2 flagstones).
+; Its rule: drawn always (0), with the eye's x below (1) or over (2) a number, with its z below (3) or over (4) one.
+Procedure Solid(k.i, n.i, x.d, z.d)
+  Protected h.i, ob.i = #OBJECTS + k * $800, w.i = partWhen[n], e.d = partEdge[n]
+  If (w = 1 And x >= e) Or (w = 2 And x <= e) Or (w = 3 And z >= e) Or (w = 4 And z < e) : ProcedureReturn : EndIf
+  If LpmT3dVisible(@frustum[0], ob, part[n]) = 0 : ProcedureReturn : EndIf
+  h = LpmRdpLoadTexture(#TEXTURES + partTex[n] * 2048, 64, 64, #LPM_TEX_I4 | #LPM_TEX_WRAP)
+  LpmT3dRdpFlush(rq)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, #FRAMES + k * $1000, ob, part[n]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  drawnParts = drawnParts + 1
+EndProcedure
+
+; The dust: eight boxes of one or two meshes, the scene's last two parts, laid over the picture by the speck's own softness.
+Procedure Dust(k.i)
+  Protected h.i, i.i, n.i, ob.i
+  If level > 1 : ProcedureReturn : EndIf
+  h = LpmRdpLoadTexture(#TEX_DUST, 16, 16, #LPM_TEX_I8)
+  LpmRdpMode3D(1, 1, 1)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpPrimColour(255, 226, 178, 225)
+  LpmT3dRdpFlush(rq)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  For i = 0 To 7
+    ob = #OBJECTS + k * $800 + $100 + i * $80
+    For n = parts - 2 To parts - 1 - level
+      If LpmT3dVisible(@frustum[0], ob, part[n])
+        If LpmT3dDrawObject(rq, #FRAMES + k * $1000 + $600, ob, part[n]) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+    Next
+  Next
+EndProcedure
+
+; One picture: the one Prepare made last. The next one is prepared inside it, while the RSP and the RDP draw this one's scene.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, target.i, i.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+  s_view = view : s_fade = fade : s_wide = wide : s_density = density : s_level = level : s_round = n_round : drawnParts = 0
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpAttach(fb)
+  If s_view <> 1 : LpmRdpAttachTarget(fb, 320, 240, 16, 320) : EndIf      ; the RSP reads its Z buffer: the scene needs an end of its own
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  Sky(k)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For i = 1 To parts - 3 : Solid(k, i, ex, ez) : Next
+  Dust(k)
+  If s_view <> 1
+    target = LpmRdpDetachTarget()
+    sent = sent + 1                                  ; the target's end counts as one more SYNC_FULL
+    Prepare()
+    Shafts(k, target)
+  Else
+    Prepare()
+  EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  HeadUp()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages; a button turns the page.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(34, 24, 30)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 190, 110, 255) : LpmRdpFillRect(16, 36, 304, 37)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 15, "PureMetal tech demo: light shafts")
+        LpmTextDraw(@cardA[0], 16, 48)
+      Else
+        LpmTextPrint(title, 160, 15, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, 46)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, $A0600000, $A07FF000)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(1, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(2, rq)
+  LoadScene()
+  Ran(3, Bool(meshErrs = 0))
+  Ran(4, LoadFile(4, #TEXTURES, #TEXTURES_ROOM))
+  Ran(5, LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM))
+  Ran(6, LpmT3dWork(#WORK, #WORK_ROOM))
+  For k = 0 To 15 : PokeL(#ANSWERS + k * 4, 0) : Next
+  Taps()
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "The technique is Kenny Mitchell's: " + q + "Volumetric Light Scattering as a Post-Process" + q + ", GPU Gems 3, 2007." + nl + "The open sky in the finished picture, bright towards the sun, is blurred along the rays to the sun and laid over the picture: light in dusty air, cut by whatever stands before it." + nl + "This program is an independent implementation for the Nintendo 64. The nave and its pictures were made for it. The font is Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The mask^0: the RSP finds the open sky in the Z buffer and lights it towards the sun." + nl + "^1The blur^0: three passes on the RSP, each with four times the reach of the one before." + nl + "^1The shafts^0: laid over the picture by the RDP, stretched and smoothed." + nl + "^1A or Z^0 the next view   ^1L, R^0 thinner air, denser" + Chr(10) + "^1Stick, C^0 walk, look   ^1Cross^0 moves the sun")
+  Ran(7, Bool(n <> 0 And k <> 0))
+  If steps <> #ALL_STEPS
+    Result()                                         ; and the reason on the debug log
+    LpmDebugPrint("LIGHTSHAFTS: steps " + Str(steps) + ", font " + Str(LpmFontError()) + ", mesh " + Str(LpmMeshError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: pictures from the stop before; then in hundredths the eye, x y z, the point looked at, x y z, and the sun's
+; bearing and height in degrees. A 0 for the pictures ends it.
+stops:
+  Data.l 1, 50, 190, 4100, 0, 550, 0, -200, 900             ; by the door: the window far off, the sun behind it
+  Data.l 140, 20, 180, 2800, 0, 600, 0, 200, 1050           ; up the nave
+  Data.l 140, -150, 170, 1700, 50, 650, 0, 500, 1500        ; before the window, through the views
+  Data.l 100, -100, 160, 1100, 0, 760, 0, -300, 2400        ; close under it, the sun rising
+  Data.l 140, -250, 180, 1600, 900, 320, 600, 5000, 1200    ; round to the fallen side: the sun leaves the window for the arches
+  Data.l 140, -300, 170, 2700, 800, 280, 1900, 7400, 1100   ; back along the columns, the sun behind them
+  Data.l 113, 740, 210, 3300, 0, 500, 400, -600, 1300       ; across to the side aisle: the sun leaves the picture and comes back
+  Data.l 134, 50, 190, 4100, 0, 550, 0, -200, 900           ; back to the door
+  Data.l 0, 0, 0, 0, 0, 0, 0, 0, 0
+; The views: from this picture of the tour on, this one.
+marks:
+  Data.l 0, 0, 160, 2, 200, 3, 240, 1, 273, 4, 320, 0, 587, 4, 633, 0, $7FFFFFFF, 0
+EndDataSection
+
+Main()

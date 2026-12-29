@@ -1,0 +1,805 @@
+; ======================================================================
+;  ls_shafts.n64rsp - the light shafts: the mask of the open sky, and its blur along the rays towards the sun
+; ======================================================================
+;  The technique is Kenny Mitchell's, "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007; this code is an
+;  independent implementation for the RSP's vector unit.
+;
+;  TWO COMMANDS, each a code segment of its own.
+;
+;  #LS_CMD_MASK (LsMask): the scene's Z buffer into a small picture of one byte a texel, 160 x 120 or 80 x 60.
+;    A texel is the sky's brightness there times how much of its place is open. OPEN is a Z word that still holds the value the
+;    clear left, $FFFC: nothing was drawn there. One line of the Z buffer in two is read (in four for the small mask), all its 320
+;    words; two (four) neighbours across make one texel, so an edge has steps between open and closed.
+;    THE BRIGHTNESS falls with the distance from the sun's place on the screen: two bells, (1 - d d / r r) squared, a narrow bright
+;    one for the sun and a wide one for the glow round it, and a little for the sky everywhere.
+;    RspqArg 0 the Z buffer, 1 the mask, 2 its 64 bytes of numbers (MaskNumbers in ls_shafts.n64), 3 the 16 bytes it answers with.
+;    SCRATCH: 0 two Z lines of 640 (one worked on, one coming in); 1280 the line's openness, 320 bytes, then 160, then 80, in
+;    place; 1600 two lines of the result, 160 each; 2176 the numbers; 2240 a vector to add up; 2432 the saved registers.
+;
+;  #LS_CMD_BLUR (LsBlur): one pass of the blur, from one small picture to another.
+;    THE IDEA. "Blurred along the rays to the sun" is the picture added to itself again and again, each time made smaller towards the
+;    sun's place S: tap k shows at x what stands at S + (x - S) x zoom k. So a tap needs no address for every pixel: a
+;    whole line of it is ONE line of the picture (well, two, mixed) squeezed by one factor. Three passes, each with steps four times as
+;    long as the one before, reach as far as 80 taps in one pass would.
+;    ACROSS. A line of 8 texels of a tap comes from 8 x zoom + 1 neighbours. The RSP has no table look-up in the vector unit, but
+;    it can load 8 bytes from any address: loads at the same place + 0, + 1 .. + (J - 1), each times a vector of weights, are the
+;    exact bilinear answer for all 8 at once. The zooms are eighths and sixteenths, so the weights come back every group of 8 or
+;    every other one, and stay in registers for a line. The finest pass moves so little inside a group of 8 that two loads and one
+;    weight for the whole group do. The squeezed line is kept: the next line of the result mostly needs it again.
+;    DOWN. The two squeezed lines a tap needs for the line in hand are mixed by the fraction of its place, all taps in one sum.
+;    RspqArg 0 from, 1 to, 2 the pass's 800 bytes of numbers (PassNumbers in ls_shafts.n64), 3 the 16 bytes it answers with.
+;    SCRATCH: 0 the numbers, in this order:
+;        0 groups of 8 across, lines, taps besides the first (3 or 4), which kind (0 fine, 1 others), bytes a line,
+;          1 for 160 bytes a line and 0 for 80 (16 bits each)
+;       16 64 (half a step of the result), 1, the first tap's share    32 the other taps' shares, each twice
+;       48 the lines' mix, made here                                   64 four taps of 24 bytes:
+;            + 0 the line it needs, 16.16   + 4 its step a line   + 8 the last line squeezed   + 12 which loop: 0 fine, 4 - 7 the loads
+;            + 14 its weights   + 16 its two lines   + 18 its places (all from the scratch's start)   + 20 the two lines' addresses, made here
+;      160 the places: for each tap 24 numbers of 16 bits, where in the line a group's first load is (- 16 to the line's length)
+;      352 the weights, up to 448 bytes
+;      800 the squeezed lines, two of 160 for each tap    2080 the line in hand, 16 bytes more on both sides (its ends carried on)
+;      2272 the first tap's line, and the result in its place    2432 the saved registers
+;    A result is rounded, and stays at 255 when the shares add up to more.
+;  THE ANSWER of both: the RCP's clock (24 bits, 62.5 MHz) at the start and at the end, a sum (the mask: its openness), a word.
+; ======================================================================
+#RSP_SEGMENT_LsMask = #LS_SEG_MASK
+ProcedureNaked LsMask()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2432(zero)
+    sw s0, global_rspq_scratch+2436(zero)
+    sw s1, global_rspq_scratch+2440(zero)
+    sw s2, global_rspq_scratch+2444(zero)
+    sw s3, global_rspq_scratch+2448(zero)
+    sw s4, global_rspq_scratch+2452(zero)
+    sw s5, global_rspq_scratch+2456(zero)
+    sw s6, global_rspq_scratch+2460(zero)
+    sw s7, global_rspq_scratch+2464(zero)
+    mfc0 t0, $12                            ; the clock
+    sw t0, global_rspq_scratch+2480(zero)
+
+    addiu k0, zero, global_rspq_scratch+2176
+    lw k1, global_rspqarg+8(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 63
+    addiu t0, zero, global_rspq_scratch+2176
+    lqv $v28[0], 0(t0)                      ; (x - sun) x 8 of the first eight texels
+    lqv $v31[0], 16(t0)                     ; 64, 1 / wide, 1 / narrow, wide's light, narrow's light, the sky's, 32767, half
+    lqv $v29[0], 32(t0)                     ; $FFFC, 255 << 7, 128, 256
+    vxor $v30, $v30, $v30
+    lh s6, 48(t0)                           ; groups of 8 across
+    lh s2, 50(t0)                           ; lines
+    lh s7, 52(t0)                           ; 1: the small mask
+    lh s4, 54(t0)                           ; (y - sun) x 8
+    lw s5, 56(t0)                           ; bytes of the Z buffer from one line used to the next
+    lw t1, 60(t0)                           ; and to the first one
+    vadd $v26, $v30, $v29[1]                ; eight times 255 << 7
+    vadd $v25, $v30, $v31[6]                ; eight times 32767
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    addu s0, s0, t1
+    addu s3, zero, zero                     ; which of the two buffers
+    addu a7, zero, zero                     ; the sum
+    addiu k0, zero, global_rspq_scratch
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 639
+
+lsm_row:
+    ; the next Z line on its way while this one is worked on
+    slti at, s2, 2
+    bne at, zero, lsm_last
+    xori t1, s3, 1
+    sll k0, t1, 9
+    sll t1, t1, 7
+    addu k0, k0, t1
+    addiu k0, k0, global_rspq_scratch
+    addu k1, s0, s5
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+lsm_last:
+    addu s0, s0, s5
+    ; 320 Z words: 255 where the word is the clear's, 0 elsewhere
+    sll t0, s3, 9
+    sll t1, s3, 7
+    addu t0, t0, t1
+    addiu t0, t0, global_rspq_scratch
+    addiu t1, zero, global_rspq_scratch+1280
+    addiu a4, zero, 10
+lsm_open:
+    lqv $v0[0], 0(t0)
+    lqv $v1[0], 16(t0)
+    lqv $v2[0], 32(t0)
+    lqv $v3[0], 48(t0)
+    addiu t0, t0, 64
+    veq $v8, $v0, $v29[0]
+    addiu a4, a4, -1
+    vmrg $v4, $v26, $v30
+    veq $v8, $v1, $v29[0]
+    vmrg $v5, $v26, $v30
+    veq $v8, $v2, $v29[0]
+    vmrg $v6, $v26, $v30
+    suv $v4[0], 0(t1)
+    veq $v8, $v3, $v29[0]
+    suv $v5[0], 8(t1)
+    vmrg $v7, $v26, $v30
+    suv $v6[0], 16(t1)
+    suv $v7[0], 24(t1)
+    bne a4, zero, lsm_open
+    addiu t1, t1, 32
+    ; two neighbours into one, in place: 320 to 160, and for the small mask 160 to 80
+    addiu a4, zero, 10
+    addu a5, s7, zero
+lsm_halve:
+    addiu t1, zero, global_rspq_scratch+1280
+    addiu t2, zero, global_rspq_scratch+1281
+    addiu t3, zero, global_rspq_scratch+1280
+lsm_pair:
+    lhv $v0[0], 0(t1)                       ; the even bytes
+    lhv $v1[0], 0(t2)                       ; the odd ones
+    lhv $v2[0], 16(t1)
+    lhv $v3[0], 16(t2)
+    addiu t1, t1, 32
+    vmudm $v4, $v0, $v31[7]
+    addiu t2, t2, 32
+    vmadm $v4, $v1, $v31[7]
+    addiu a4, a4, -1
+    vmudm $v5, $v2, $v31[7]
+    vmadm $v5, $v3, $v31[7]
+    suv $v4[0], 0(t3)
+    suv $v5[0], 8(t3)
+    bgtz a4, lsm_pair
+    addiu t3, t3, 16
+    bne a5, zero, lsm_again
+    addiu a4, zero, 5
+    j lsm_light
+    nop
+lsm_again:
+    j lsm_halve
+    addu a5, zero, zero
+lsm_light:
+    ; the light: 16 texels a turn, two groups beside each other
+    mtc2 s4, $v20[0]
+    vxor $v27, $v27, $v27                   ; the line's sum
+    vmudh $v21, $v31, $v20[0]               ; lane 1 and 2: down, as a part of the wide and the narrow radius, held to 1
+    vadd $v19, $v30, $v28                   ; across, the first group
+    vmulf $v22, $v21, $v21                  ; squared
+    vadd $v18, $v28, $v31[0]                ; the second
+    addiu t0, zero, global_rspq_scratch+1280
+    sll t1, s3, 7
+    sll t2, s3, 5
+    addu t1, t1, t2
+    addiu t1, t1, global_rspq_scratch+1600
+    addu a5, t1, zero
+    addu a4, s6, zero
+lsm_px:
+    vmudh $v0, $v19, $v31[1]
+    luv $v4[0], 0(t0)                       ; how open
+    vmudh $v1, $v19, $v31[2]
+    luv $v5[0], 8(t0)
+    vmudh $v2, $v18, $v31[1]
+    addiu t0, t0, 16
+    vmudh $v3, $v18, $v31[2]
+    addiu a4, a4, -2
+    vmulf $v0, $v0, $v0
+    vmulf $v1, $v1, $v1
+    vmulf $v2, $v2, $v2
+    vmulf $v3, $v3, $v3
+    vadd $v0, $v0, $v22[1]                  ; d d / r r, held to 1
+    vadd $v1, $v1, $v22[2]
+    vadd $v2, $v2, $v22[1]
+    vadd $v3, $v3, $v22[2]
+    vsub $v0, $v25, $v0
+    vsub $v1, $v25, $v1
+    vsub $v2, $v25, $v2
+    vsub $v3, $v25, $v3
+    vmulf $v0, $v0, $v0                     ; the bells
+    vmulf $v1, $v1, $v1
+    vmulf $v2, $v2, $v2
+    vmulf $v3, $v3, $v3
+    vadd $v19, $v19, $v29[2]                ; 16 texels on
+    vadd $v18, $v18, $v29[2]
+    vmulf $v6, $v0, $v31[3]
+    vmacf $v6, $v1, $v31[4]
+    vmulf $v7, $v2, $v31[3]
+    vmacf $v7, $v3, $v31[4]
+    vmudm $v16, $v4, $v29[3]                ; the openness, 0 to 127, for the sum
+    vadd $v6, $v6, $v31[5]
+    vmudm $v17, $v5, $v29[3]
+    vadd $v7, $v7, $v31[5]
+    vadd $v27, $v27, $v16
+    vmulf $v6, $v6, $v4                     ; the light where it is open
+    vadd $v27, $v27, $v17
+    vmulf $v7, $v7, $v5
+    nop
+    nop
+    suv $v6[0], 0(t1)
+    suv $v7[0], 8(t1)
+    bgtz a4, lsm_px
+    addiu t1, t1, 16
+    ; the line's sum
+    addiu t0, zero, global_rspq_scratch+2240
+    sqv $v27[0], 0(t0)
+    lhu t1, 0(t0) : lhu t2, 2(t0) : addu a7, a7, t1 : addu a7, a7, t2
+    lhu t1, 4(t0) : lhu t2, 6(t0) : addu a7, a7, t1 : addu a7, a7, t2
+    lhu t1, 8(t0) : lhu t2, 10(t0) : addu a7, a7, t1 : addu a7, a7, t2
+    lhu t1, 12(t0) : lhu t2, 14(t0) : addu a7, a7, t1 : addu a7, a7, t2
+    ; the line out; it is written behind the Z line that is coming in
+    addu k0, a5, zero
+    addu k1, s1, zero
+    sll v0, s6, 3
+    addu s1, s1, v0
+    jal rspqk_dma_out_async
+    addiu v0, v0, -1
+    jal rspqk_dma_idle                      ; the next Z line is there
+    nop
+    addiu s4, s4, 8
+    addiu s2, s2, -1
+    bne s2, zero, lsm_row
+    xori s3, s3, 1
+
+    sw a7, global_rspq_scratch+2488(zero)
+    lui t0, 0x4C53
+    ori t0, t0, 0x4D31                      ; "LSM1"
+    sw t0, global_rspq_scratch+2492(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2484(zero)
+    addiu k0, zero, global_rspq_scratch+2480
+    lw k1, global_rspqarg+12(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 15
+    lw s7, global_rspq_scratch+2464(zero)
+    lw s6, global_rspq_scratch+2460(zero)
+    lw s5, global_rspq_scratch+2456(zero)
+    lw s4, global_rspq_scratch+2452(zero)
+    lw s3, global_rspq_scratch+2448(zero)
+    lw s2, global_rspq_scratch+2444(zero)
+    lw s1, global_rspq_scratch+2440(zero)
+    lw s0, global_rspq_scratch+2436(zero)
+    lw ra, global_rspq_scratch+2432(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+#RSP_SEGMENT_LsBlur = #LS_SEG_BLUR
+ProcedureNaked LsBlur()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2432(zero)
+    sw s0, global_rspq_scratch+2436(zero)
+    sw s1, global_rspq_scratch+2440(zero)
+    sw s2, global_rspq_scratch+2444(zero)
+    sw s3, global_rspq_scratch+2448(zero)
+    sw s4, global_rspq_scratch+2452(zero)
+    sw s5, global_rspq_scratch+2456(zero)
+    sw s6, global_rspq_scratch+2460(zero)
+    sw s7, global_rspq_scratch+2464(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2480(zero)
+
+    addiu s7, zero, global_rspq_scratch     ; s7: the scratch, for good
+    addu k0, s7, zero
+    lw k1, global_rspqarg+8(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 799
+    lqv $v31[0], 16(s7)                     ; 64, 1, the first tap's share
+    vxor $v30, $v30, $v30
+    lw s0, global_rspqarg+0(zero)           ; s0: from
+    lw s1, global_rspqarg+4(zero)           ; s1: to, the line in hand
+    addu s2, zero, zero                     ; s2: the line's number
+    lh s4, 2(s7)                            ; s4: lines
+    lh s5, 8(s7)                            ; s5: bytes a line
+    lh s6, 4(s7)                            ; s6: taps besides the first
+    addu t9, s0, zero                       ; t9: the first tap's line
+    vadd $v26, $v30, $v31[0]                ; eight times 64
+
+lsb_row:
+    addiu k0, s7, 2272                      ; the line itself: the first tap
+    addu k1, t9, zero
+    jal rspqk_dma_in_async
+    addiu v0, s5, -1
+    addiu s3, s7, 64                        ; s3: the tap's numbers
+    addu t8, s6, zero                       ; t8: taps to do
+lsb_tap:
+    lw t0, 0(s3)
+    lw t1, 8(s3)
+    sra t0, t0, 16
+    addiu t0, t0, 1                         ; the lower of the two lines it needs
+lsb_need:
+    slt at, t1, t0
+    beq at, zero, lsb_ready                 ; squeezed already
+    addiu t1, t1, 1
+    ; one line more: fetched (the picture's first and last carry on above and below) ...
+    sw t1, 8(s3)
+    bgez t1, lsb_top
+    addu t2, t1, zero
+    addu t2, zero, zero
+lsb_top:
+    slt at, t2, s4
+    bne at, zero, lsb_bottom
+    sll t0, t2, 6
+    addiu t2, s4, -1
+    sll t0, t2, 6
+lsb_bottom:
+    sll t2, t2, 4
+    addu t0, t0, t2                         ; x 80
+    lh at, 10(s7)
+    sllv t0, t0, at                         ; or x 160
+    addu k1, s0, t0
+    addiu k0, s7, 2096
+    jal rspqk_dma_in
+    addiu v0, s5, -1
+    ; ... its two ends carried on ...
+    addiu a2, s7, 2096                      ; a2: its first texel
+    addu t2, a2, s5
+    lbu t0, 0(a2)
+    lbu t3, -1(t2)
+    sll at, t0, 8
+    or t0, t0, at
+    sll at, t0, 16
+    or t0, t0, at
+    sw t0, -16(a2)
+    sw t0, -12(a2)
+    sw t0, -8(a2)
+    sw t0, -4(a2)
+    sll at, t3, 8
+    or t3, t3, at
+    sll at, t3, 16
+    or t3, t3, at
+    sw t3, 0(t2)
+    sw t3, 4(t2)
+    sw t3, 8(t2)
+    sw t3, 12(t2)
+    ; ... and squeezed into one of the tap's two lines: the even ones into the first, the odd ones into the second
+    andi t0, t1, 1
+    lh a1, 16(s3)
+    sll at, t0, 7
+    sll t0, t0, 5
+    addu a1, a1, s7
+    addu a1, a1, at
+    addu a1, a1, t0                         ; a1: where it goes
+    lh a0, 18(s3)
+    lh a3, 14(s3)
+    lh t0, 12(s3)                           ; which loop
+    addu a0, a0, s7                         ; a0: the places
+    addu a3, a3, s7                         ; a3: the weights
+    beq t0, zero, lsb_two
+    lh a6, 0(s7)                            ; a6: groups
+    lqv $v16[0], 0(a3)
+    lqv $v17[0], 16(a3)
+    lqv $v18[0], 32(a3)
+    lqv $v19[0], 48(a3)
+    lqv $v20[0], 64(a3)
+    lqv $v21[0], 80(a3)
+    lqv $v22[0], 96(a3)
+    addiu at, zero, 4
+    beq t0, at, lsb_j4
+    lqv $v23[0], 112(a3)
+    addiu at, zero, 5
+    beq t0, at, lsb_j5
+    addiu at, zero, 6
+    beq t0, at, lsb_j6
+    nop
+    j lsb_j7
+    nop
+    ; THE LOOPS. Every one mixes loads and sums so that the RSP can do one of each at a time, and a load is used four lines later or
+    ; more. lsb_two: the finest pass, 32 texels a turn, two loads for eight, the group's two weights in lanes g and g + 4 of $v16.
+lsb_two:
+    lh a4, 0(a0)
+    vmudh $v24, $v26, $v31[1]
+    lh a5, 2(a0)
+    lh t2, 4(a0)
+    lh t3, 6(a0)
+    lqv $v16[0], 0(a3)
+    addu a4, a4, a2
+    addu a5, a5, a2
+    addu t2, t2, a2
+    addu t3, t3, a2
+    luv $v0[0], 0(a4)
+    addiu a4, a4, 1
+    luv $v1[0], 0(a4)
+    luv $v2[0], 0(a5)
+    vmadm $v24, $v0, $v16[0]
+    addiu a5, a5, 1
+    vmadm $v24, $v1, $v16[4]
+    luv $v3[0], 0(a5)
+    vmudh $v25, $v26, $v31[1]
+    luv $v4[0], 0(t2)
+    vmadm $v25, $v2, $v16[1]
+    addiu t2, t2, 1
+    vmadm $v25, $v3, $v16[5]
+    luv $v5[0], 0(t2)
+    vmudh $v20, $v26, $v31[1]
+    luv $v6[0], 0(t3)
+    vmadm $v20, $v4, $v16[2]
+    addiu t3, t3, 1
+    vmadm $v20, $v5, $v16[6]
+    luv $v7[0], 0(t3)
+    vmudh $v21, $v26, $v31[1]
+    addiu a6, a6, -4
+    vmadm $v21, $v6, $v16[3]
+    addiu a0, a0, 8
+    vmadm $v21, $v7, $v16[7]
+    addiu a3, a3, 16
+    suv $v24[0], 0(a1)
+    suv $v25[0], 8(a1)
+    suv $v20[0], 16(a1)
+    suv $v21[0], 24(a1)
+    bgtz a6, lsb_two
+    addiu a1, a1, 32
+    j lsb_have
+    nop
+    ; lsb_j4 to lsb_j7: 16 texels a turn, 4 to 7 loads for eight. lsb_j4 has weights of its own for the second eight.
+lsb_j4:
+    lh a4, 0(a0)
+    vmudh $v24, $v26, $v31[1]
+    lh a5, 2(a0)
+    addiu a6, a6, -2
+    addu a4, a4, a2
+    addu a5, a5, a2
+    luv $v0[0], 0(a4)
+    addiu a4, a4, 1
+    luv $v1[0], 0(a4)
+    addiu a4, a4, 1
+    vmadm $v24, $v0, $v16
+    luv $v2[0], 0(a4)
+    vmadm $v24, $v1, $v17
+    addiu a4, a4, 1
+    luv $v3[0], 0(a4)
+    vmadm $v24, $v2, $v18
+    luv $v8[0], 0(a5)
+    addiu a5, a5, 1
+    vmadm $v24, $v3, $v19
+    luv $v9[0], 0(a5)
+    vmudh $v25, $v26, $v31[1]
+    addiu a5, a5, 1
+    vmadm $v25, $v8, $v20
+    luv $v10[0], 0(a5)
+    vmadm $v25, $v9, $v21
+    addiu a5, a5, 1
+    luv $v11[0], 0(a5)
+    vmadm $v25, $v10, $v22
+    vmadm $v25, $v11, $v23
+    addiu a0, a0, 4
+    suv $v24[0], 0(a1)
+    suv $v25[0], 8(a1)
+    bgtz a6, lsb_j4
+    addiu a1, a1, 16
+    j lsb_have
+    nop
+lsb_j5:
+    lh a4, 0(a0)
+    vmudh $v24, $v26, $v31[1]
+    lh a5, 2(a0)
+    addiu a6, a6, -2
+    addu a4, a4, a2
+    addu a5, a5, a2
+    luv $v0[0], 0(a4)
+    addiu a4, a4, 1
+    luv $v1[0], 0(a4)
+    addiu a4, a4, 1
+    vmadm $v24, $v0, $v16
+    luv $v2[0], 0(a4)
+    vmadm $v24, $v1, $v17
+    addiu a4, a4, 1
+    luv $v3[0], 0(a4)
+    vmadm $v24, $v2, $v18
+    addiu a4, a4, 1
+    luv $v4[0], 0(a4)
+    vmadm $v24, $v3, $v19
+    luv $v8[0], 0(a5)
+    addiu a5, a5, 1
+    vmadm $v24, $v4, $v20
+    luv $v9[0], 0(a5)
+    vmudh $v25, $v26, $v31[1]
+    addiu a5, a5, 1
+    vmadm $v25, $v8, $v16
+    luv $v10[0], 0(a5)
+    vmadm $v25, $v9, $v17
+    addiu a5, a5, 1
+    luv $v11[0], 0(a5)
+    vmadm $v25, $v10, $v18
+    addiu a5, a5, 1
+    luv $v12[0], 0(a5)
+    vmadm $v25, $v11, $v19
+    vmadm $v25, $v12, $v20
+    addiu a0, a0, 4
+    suv $v24[0], 0(a1)
+    suv $v25[0], 8(a1)
+    bgtz a6, lsb_j5
+    addiu a1, a1, 16
+    j lsb_have
+    nop
+lsb_j6:
+    lh a4, 0(a0)
+    vmudh $v24, $v26, $v31[1]
+    lh a5, 2(a0)
+    addiu a6, a6, -2
+    addu a4, a4, a2
+    addu a5, a5, a2
+    luv $v0[0], 0(a4)
+    addiu a4, a4, 1
+    luv $v1[0], 0(a4)
+    addiu a4, a4, 1
+    vmadm $v24, $v0, $v16
+    luv $v2[0], 0(a4)
+    vmadm $v24, $v1, $v17
+    addiu a4, a4, 1
+    luv $v3[0], 0(a4)
+    vmadm $v24, $v2, $v18
+    addiu a4, a4, 1
+    luv $v4[0], 0(a4)
+    vmadm $v24, $v3, $v19
+    addiu a4, a4, 1
+    luv $v5[0], 0(a4)
+    vmadm $v24, $v4, $v20
+    luv $v8[0], 0(a5)
+    addiu a5, a5, 1
+    vmadm $v24, $v5, $v21
+    luv $v9[0], 0(a5)
+    vmudh $v25, $v26, $v31[1]
+    addiu a5, a5, 1
+    vmadm $v25, $v8, $v16
+    luv $v10[0], 0(a5)
+    vmadm $v25, $v9, $v17
+    addiu a5, a5, 1
+    luv $v11[0], 0(a5)
+    vmadm $v25, $v10, $v18
+    addiu a5, a5, 1
+    luv $v12[0], 0(a5)
+    vmadm $v25, $v11, $v19
+    addiu a5, a5, 1
+    luv $v13[0], 0(a5)
+    vmadm $v25, $v12, $v20
+    vmadm $v25, $v13, $v21
+    addiu a0, a0, 4
+    suv $v24[0], 0(a1)
+    suv $v25[0], 8(a1)
+    bgtz a6, lsb_j6
+    addiu a1, a1, 16
+    j lsb_have
+    nop
+lsb_j7:
+    lh a4, 0(a0)
+    vmudh $v24, $v26, $v31[1]
+    lh a5, 2(a0)
+    addiu a6, a6, -2
+    addu a4, a4, a2
+    addu a5, a5, a2
+    luv $v0[0], 0(a4)
+    addiu a4, a4, 1
+    luv $v1[0], 0(a4)
+    addiu a4, a4, 1
+    vmadm $v24, $v0, $v16
+    luv $v2[0], 0(a4)
+    vmadm $v24, $v1, $v17
+    addiu a4, a4, 1
+    luv $v3[0], 0(a4)
+    vmadm $v24, $v2, $v18
+    addiu a4, a4, 1
+    luv $v4[0], 0(a4)
+    vmadm $v24, $v3, $v19
+    addiu a4, a4, 1
+    luv $v5[0], 0(a4)
+    vmadm $v24, $v4, $v20
+    addiu a4, a4, 1
+    luv $v6[0], 0(a4)
+    vmadm $v24, $v5, $v21
+    luv $v8[0], 0(a5)
+    addiu a5, a5, 1
+    vmadm $v24, $v6, $v22
+    luv $v9[0], 0(a5)
+    vmudh $v25, $v26, $v31[1]
+    addiu a5, a5, 1
+    vmadm $v25, $v8, $v16
+    luv $v10[0], 0(a5)
+    vmadm $v25, $v9, $v17
+    addiu a5, a5, 1
+    luv $v11[0], 0(a5)
+    vmadm $v25, $v10, $v18
+    addiu a5, a5, 1
+    luv $v12[0], 0(a5)
+    vmadm $v25, $v11, $v19
+    addiu a5, a5, 1
+    luv $v13[0], 0(a5)
+    vmadm $v25, $v12, $v20
+    addiu a5, a5, 1
+    luv $v14[0], 0(a5)
+    vmadm $v25, $v13, $v21
+    vmadm $v25, $v14, $v22
+    addiu a0, a0, 4
+    suv $v24[0], 0(a1)
+    suv $v25[0], 8(a1)
+    bgtz a6, lsb_j7
+    addiu a1, a1, 16
+    j lsb_have
+    nop
+lsb_have:
+    lw t0, 0(s3)
+    lw t1, 8(s3)
+    sra t0, t0, 16
+    j lsb_need
+    addiu t0, t0, 1
+lsb_ready:
+    ; the two squeezed lines, upper and lower, and how much of each
+    lw t1, 0(s3)
+    lh a1, 16(s3)
+    sra t2, t1, 16
+    andi t2, t2, 1                          ; the upper line's number is odd: it is in the second
+    addu a1, a1, s7
+    beq t2, zero, lsb_even
+    addiu a2, a1, 160
+    addu t2, a1, zero
+    addu a1, a2, zero
+    addu a2, t2, zero
+lsb_even:
+    sh a1, 20(s3)
+    sh a2, 22(s3)
+    andi t2, t1, 0xFFFF
+    xori t3, t2, 0xFFFF
+    subu at, s6, t8                         ; the tap's number
+    sll at, at, 2
+    addu at, at, s7
+    sh t3, 48(at)
+    sh t2, 50(at)
+    lw t3, 4(s3)
+    addu t1, t1, t3                         ; the next line of the result
+    sw t1, 0(s3)
+    addiu t8, t8, -1
+    bne t8, zero, lsb_tap
+    addiu s3, s3, 24
+
+    lqv $v29[0], 32(s7)
+    lqv $v28[0], 48(s7)
+    vmudl $v30, $v29, $v28                  ; every line's share: the tap's times the mix
+    jal rspqk_dma_idle                      ; the first tap's line is there
+    nop
+    addiu t0, s7, 2272
+    lhu a0, 84(s7)
+    lhu a1, 86(s7)
+    lhu a2, 108(s7)
+    lhu a3, 110(s7)
+    lhu a4, 132(s7)
+    lhu a5, 134(s7)
+    lh t3, 0(s7)
+    slti at, s6, 4
+    bne at, zero, lsb_v3
+    nop
+    lhu a6, 156(s7)
+    lhu a7, 158(s7)
+    ; the sum of all taps, 16 texels a turn, into the first tap's place: with four other taps ...
+lsb_v4:
+    luv $v0[0], 0(t0)
+    vmudh $v24, $v26, $v31[1]
+    luv $v1[0], 0(a0)
+    luv $v2[0], 0(a1)
+    vmadm $v24, $v0, $v31[2]
+    luv $v3[0], 0(a2)
+    vmadm $v24, $v1, $v30[0]
+    luv $v4[0], 0(a3)
+    vmadm $v24, $v2, $v30[1]
+    luv $v5[0], 0(a4)
+    vmadm $v24, $v3, $v30[2]
+    luv $v6[0], 0(a5)
+    vmadm $v24, $v4, $v30[3]
+    luv $v7[0], 0(a6)
+    vmadm $v24, $v5, $v30[4]
+    luv $v8[0], 0(a7)
+    vmadm $v24, $v6, $v30[5]
+    luv $v9[0], 8(t0)
+    vmadm $v24, $v7, $v30[6]
+    luv $v10[0], 8(a0)
+    vmadm $v24, $v8, $v30[7]
+    addiu a0, a0, 16
+    vmudh $v25, $v26, $v31[1]
+    luv $v11[0], 8(a1)
+    vmadm $v25, $v9, $v31[2]
+    addiu a1, a1, 16
+    vmadm $v25, $v10, $v30[0]
+    luv $v12[0], 8(a2)
+    vmadm $v25, $v11, $v30[1]
+    addiu a2, a2, 16
+    luv $v13[0], 8(a3)
+    vmadm $v25, $v12, $v30[2]
+    addiu a3, a3, 16
+    luv $v14[0], 8(a4)
+    vmadm $v25, $v13, $v30[3]
+    addiu a4, a4, 16
+    luv $v15[0], 8(a5)
+    vmadm $v25, $v14, $v30[4]
+    addiu a5, a5, 16
+    luv $v16[0], 8(a6)
+    vmadm $v25, $v15, $v30[5]
+    addiu a6, a6, 16
+    luv $v17[0], 8(a7)
+    vmadm $v25, $v16, $v30[6]
+    addiu a7, a7, 16
+    addiu t3, t3, -2
+    vmadm $v25, $v17, $v30[7]
+    suv $v24[0], 0(t0)
+    suv $v25[0], 8(t0)
+    bgtz t3, lsb_v4
+    addiu t0, t0, 16
+    j lsb_out
+    nop
+    ; ... and with three
+lsb_v3:
+    luv $v0[0], 0(t0)
+    vmudh $v24, $v26, $v31[1]
+    luv $v1[0], 0(a0)
+    luv $v2[0], 0(a1)
+    vmadm $v24, $v0, $v31[2]
+    luv $v3[0], 0(a2)
+    vmadm $v24, $v1, $v30[0]
+    luv $v4[0], 0(a3)
+    vmadm $v24, $v2, $v30[1]
+    luv $v5[0], 0(a4)
+    vmadm $v24, $v3, $v30[2]
+    luv $v6[0], 0(a5)
+    vmadm $v24, $v4, $v30[3]
+    luv $v9[0], 8(t0)
+    vmadm $v24, $v5, $v30[4]
+    luv $v10[0], 8(a0)
+    vmadm $v24, $v6, $v30[5]
+    addiu a0, a0, 16
+    vmudh $v25, $v26, $v31[1]
+    luv $v11[0], 8(a1)
+    vmadm $v25, $v9, $v31[2]
+    addiu a1, a1, 16
+    vmadm $v25, $v10, $v30[0]
+    luv $v12[0], 8(a2)
+    vmadm $v25, $v11, $v30[1]
+    addiu a2, a2, 16
+    luv $v13[0], 8(a3)
+    vmadm $v25, $v12, $v30[2]
+    addiu a3, a3, 16
+    luv $v14[0], 8(a4)
+    vmadm $v25, $v13, $v30[3]
+    addiu a4, a4, 16
+    luv $v15[0], 8(a5)
+    vmadm $v25, $v14, $v30[4]
+    addiu a5, a5, 16
+    addiu t3, t3, -2
+    vmadm $v25, $v15, $v30[5]
+    suv $v24[0], 0(t0)
+    suv $v25[0], 8(t0)
+    bgtz t3, lsb_v3
+    addiu t0, t0, 16
+lsb_out:
+    addiu k0, s7, 2272
+    addu k1, s1, zero
+    jal rspqk_dma_out_async                 ; the next line comes in behind it
+    addiu v0, s5, -1
+    addu s1, s1, s5
+    addiu s2, s2, 1
+    bne s2, s4, lsb_row
+    addu t9, t9, s5
+
+    jal rspqk_dma_idle
+    nop
+    sw s2, global_rspq_scratch+2488(zero)
+    lui t0, 0x4C53
+    ori t0, t0, 0x4231                      ; "LSB1"
+    sw t0, global_rspq_scratch+2492(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2484(zero)
+    addiu k0, zero, global_rspq_scratch+2480
+    lw k1, global_rspqarg+12(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 15
+    lw s7, global_rspq_scratch+2464(zero)
+    lw s6, global_rspq_scratch+2460(zero)
+    lw s5, global_rspq_scratch+2456(zero)
+    lw s4, global_rspq_scratch+2452(zero)
+    lw s3, global_rspq_scratch+2448(zero)
+    lw s2, global_rspq_scratch+2444(zero)
+    lw s1, global_rspq_scratch+2440(zero)
+    lw s0, global_rspq_scratch+2436(zero)
+    lw ra, global_rspq_scratch+2432(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure

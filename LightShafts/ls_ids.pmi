@@ -1,0 +1,9 @@
+; ======================================================================
+;  ls_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#LS_CMD_MASK = 32                 ; ls_shafts.n64rsp: the open sky out of the Z buffer
+#LS_CMD_BLUR = 33                 ; ls_shafts.n64rsp: one pass of the blur towards the sun
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#LS_SEG_MASK = 1
+#LS_SEG_BLUR = 2
