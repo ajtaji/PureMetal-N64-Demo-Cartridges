@@ -1,0 +1,192 @@
+; ======================================================================
+;  gs_sort.n64 - the splats put in order, farthest first: one routine of VR4300 assembly
+; ======================================================================
+;  WHY. A soft splat is blended over what is behind it, so the farther ones must be drawn before the nearer ones, and
+;  the order changes with every step of the camera. It is made new for every picture.
+;
+;  HOW. A counting sort with 2,048 places, 1/256 of a unit each, which is the finest step the splats' own places have:
+;    1. every splat: is its surface turned away from the eye? Then it is left out. If not, its depth along the way the camera
+;       looks gives its place; the place and the splat's number are kept as a pair, and the place's count goes up by one
+;    2. the counts become starts: the sum of all counts before
+;    3. every pair: the number goes to where its place's start points, and that start moves on by one
+;    4. the last block of eight is filled up with the empty splat, and the list is written back from the cache for the RSP
+;  Every splat is touched twice whatever the order was before, so the time is the same for every view.
+;
+;  ARGUMENTS (all addresses are cached ones, multiples of 16):
+;    facts   the splats as gs_make.py writes gs_facts.bin: 16 bytes each, x, y, z, 0 and the surface's normal
+;    n       how many of them, from the first on, 1 or more
+;    look    seven 32-bit numbers: the eye x, y, z (256ths), the way the camera looks x, y, z (16,384ths), and how far below
+;            zero (eye - place) . normal may go before a splat is left out
+;    pairs   room for n x 4 bytes        counts  4,096 bytes        list  room for n + 7 numbers of 16 bits
+;  RESULT, in a0: how many splats are in the list, without the filling
+;
+;  THE CPU'S RULE FOR mult: none within the two instructions after an mflo. The spaces below are filled with other work or nop.
+; ======================================================================
+ProcedureNaked.i SortSplats(facts.i, n.i, look.i, pairs.i, counts.i, list.i)
+  ASM
+    daddiu sp, sp, -64
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sll   a0, a0, 0                     ; a0 = the splat's facts (addresses as the CPU wants them: sign extended)
+    sll   a1, a1, 0                     ; a1 = n
+    sll   a2, a2, 0
+    sll   a3, a3, 0                     ; a3 = the pairs
+    sll   a4, a4, 0                     ; a4 = the counts
+    sll   a5, a5, 0                     ; a5 = the list
+    lw    s0, 0(a2)                     ; s0 - s2 = the eye
+    lw    s1, 4(a2)
+    lw    s2, 8(a2)
+    lw    s3, 12(a2)                    ; s3 - s5 = the way it looks
+    lw    s4, 16(a2)
+    lw    s5, 20(a2)
+    lw    s6, 24(a2)                    ; s6 = the limit of turning away
+
+    ; the counts to 0; a line of the cache is made without reading memory first, since all of it is written
+    addu  t0, a4, zero
+    addiu t1, a4, 4096
+gsort_clear:
+    cache 0xD, 0(t0)
+    sd    zero, 0(t0)
+    sd    zero, 8(t0)
+    addiu t0, t0, 16
+    bne   t0, t1, gsort_clear
+    nop
+
+    ; 1) every splat
+    addu  a6, zero, zero                ; a6 = its number
+    addu  a7, a3, zero                  ; a7 = where the next pair goes
+gsort_splat:
+    lh    t0, 0(a0)                     ; its place
+    lh    t1, 2(a0)
+    lh    t2, 4(a0)
+    lh    t8, 8(a0)                     ; its normal
+    lh    t9, 10(a0)
+    lh    v1, 12(a0)
+    subu  v0, s0, t0
+    mult  v0, t8
+    subu  t3, s1, t1
+    subu  v0, s2, t2
+    mflo  s7
+    addiu a0, a0, 16
+    nop
+    mult  t3, t9
+    mflo  t3
+    addu  s7, s7, t3
+    nop
+    mult  v0, v1
+    mflo  v0
+    addu  s7, s7, v0                    ; s7 = (eye - place) . normal
+    slt   v0, s7, s6
+    bne   v0, zero, gsort_next          ; turned away
+    nop
+    mult  t0, s3
+    mflo  t0
+    nop
+    nop
+    mult  t1, s4
+    mflo  t1
+    addu  t0, t0, t1
+    nop
+    mult  t2, s5
+    mflo  t2
+    addu  t0, t0, t2
+    sra   t0, t0, 14                    ; the depth from the scene's middle, 256ths
+    addiu v0, zero, 1023
+    subu  t0, v0, t0                    ; the place: 0 is far
+    bgez  t0, gsort_low
+    slti  v1, t0, 2048                  ; (slot)
+    addu  t0, zero, zero
+    addiu v1, zero, 1
+gsort_low:
+    bne   v1, zero, gsort_high
+    nop
+    addiu t0, zero, 2047
+gsort_high:
+    sll   v0, t0, 1
+    addu  v0, a4, v0
+    lhu   v1, 0(v0)
+    sll   t1, t0, 16
+    or    t1, t1, a6
+    sw    t1, 0(a7)
+    addiu a7, a7, 4
+    addiu v1, v1, 1
+    sh    v1, 0(v0)
+gsort_next:
+    addiu a6, a6, 1
+    bne   a6, a1, gsort_splat
+    nop
+
+    ; 2) the counts become starts
+    addu  t0, a4, zero
+    addu  t2, zero, zero                ; t2 = the sum so far, in the end how many there are
+    addiu v1, a4, 4096
+gsort_sum:
+    lhu   v0, 0(t0)
+    sh    t2, 0(t0)
+    addu  t2, t2, v0
+    addiu t0, t0, 2
+    bne   t0, v1, gsort_sum
+    nop
+
+    ; 3) every pair to its place
+    addu  t0, a3, zero
+    beq   t0, a7, gsort_fill
+    nop
+gsort_pair:
+    lw    v0, 0(t0)
+    addiu t0, t0, 4
+    srl   v1, v0, 16
+    sll   v1, v1, 1
+    addu  v1, a4, v1
+    lhu   t1, 0(v1)
+    sll   t3, t1, 1
+    addu  t3, a5, t3
+    sh    v0, 0(t3)
+    addiu t1, t1, 1
+    bne   t0, a7, gsort_pair
+    sh    t1, 0(v1)                     ; (slot)
+
+    ; 4) the last block filled up with number 4096, the empty splat
+gsort_fill:
+    sll   t3, t2, 1
+    addu  t3, a5, t3
+    addu  t1, t2, zero
+    addiu v1, zero, 4096
+gsort_fill1:
+    andi  v0, t1, 7
+    beq   v0, zero, gsort_back
+    nop
+    sh    v1, 0(t3)
+    addiu t3, t3, 2
+    j     gsort_fill1
+    addiu t1, t1, 1                     ; (slot)
+gsort_back:
+    addu  t0, a5, zero
+    beq   t0, t3, gsort_done
+    nop
+gsort_line:
+    cache 0x19, 0(t0)                   ; the list from the cache to memory, where the RSP reads it
+    addiu t0, t0, 16
+    sltu  v0, t0, t3
+    bne   v0, zero, gsort_line
+    nop
+gsort_done:
+    addu  a0, t2, zero                  ; the result: a naked procedure gives it back in a0
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    jr    ra
+    daddiu sp, sp, 64
+  EndASM
+EndProcedure

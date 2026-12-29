@@ -1,0 +1,660 @@
+; ======================================================================
+;  gauss_splats.n64 - PureMetal tech demo: Gaussian splats (Nintendo 64)
+; ======================================================================
+;  The idea shown here - a scene kept as thousands of soft, oriented blobs instead of triangles, each projected to an
+;  ellipse in the picture and blended from back to front - is that of "3D Gaussian Splatting for Real-Time Radiance Field
+;  Rendering", Kerbl, Kopanas, Leimkuehler and Drettakis, 2023. This program uses the idea of the primitive and its projection;
+;  it contains none of their code or data.
+;
+;  WHAT IT IS. A still life of up to 4,096 splats: fruit in a bowl, flowers in a vase, a checked cloth. There is no triangle
+;  mesh of any of it. The splats are fitted to a scene made for this demo (gs_make.py), not trained from photographs. What is
+;  made of ordinary triangles is the room round it: the wooden foot under the cloth, the floor and the wall behind.
+;
+;  HOW IT WORKS, for every picture:
+;    1. the CPU puts the splats in order, farthest first, and leaves out those turned away (gs_sort.n64, in assembly)
+;    2. the RSP projects each splat's centre and three axes and writes one leaning rectangle for it (gs_splats.n64rsp)
+;    3. the RDP draws the rectangles with one small picture of a Gaussian falloff, blended over what is there; the depth of the
+;       foot and the floor is tested, the splats write none
+;  The next picture is prepared by the CPU while the RSP and the RDP draw the present one.
+;  THE LOAD. One controller follows the whole picture's time, CPU and RDP together (Load). It moves the number of splats, 32 at a
+;  time, between 768 and the ceiling, and fewer are drawn larger. Only when the fewest are still too many are they drawn smaller.
+;
+;  THE CONTROLLER. The stick: round the table, up and down. C up / C down: nearer, farther. C left / C right: look lower, higher.
+;  L / R: the ceiling of the number of splats, less and more. A or Z: the next view. Start: the tour again. With no hand
+;  on it for ten seconds the tour goes on by itself.
+;  THE VIEWS: 0 the splats; 1 the same rectangles cut off hard where the falloff passes a quarter: every splat shows as the ellipse
+;  it is; 2 the centres only, one dot each; 3 a split that moves: splats on the left, ellipses on the right.
+;  THE START. A title card of two pages, six seconds each; any button goes on.
+;  THE TOUR, 51 seconds: once round the table and more, near the pear, the bowl and the flowers, through the views, and back.
+;
+;  THE MEMORY MAP (4 MB are enough; $A addresses are the uncached view, $8 the cached one)
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;               (the room's two meshes, 32 KB each, are among its variables)
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the Z buffer, 153,600 bytes, to $A0296800            the RDP's
+;    $A0297000  the splats' RDP list, 573,440 bytes, to $A0323000    written by the RSP, read by the RDP
+;    $A0323000  the splats, 4,097 x 32 bytes, to $A0343020           written by the PI, read by the RSP
+;    $80344000  what the sort needs of them, 4,096 x 16 bytes        written by the PI, read by the CPU
+;    $80354000  the sort's pairs, 16 KB; $80358000 its counts, 4 KB  the CPU's alone
+;    $80359000  the sorted lists, 2 x 8,448 bytes, to $8035D200      written by the CPU, read by the RSP
+;    $A035E000  the camera's numbers, 2 x 256 bytes; $A035E200 the counts of what was drawn, 4 x 16 bytes; $A035E400 the falloff
+;               picture, 32 x 32 x 8; $A035F000 the 3D pipeline's two frame blocks, 1 KB each; $A035F800 its object block
+;    $A0360000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $A0370000  the 3D pipeline's two RDP lists, 2 x 128 KB, to $A03B0000               written by the RSP, read by the RDP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the round's last picture:
+;    +00 "GSPL" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran                +08 LpmRdpErrors       +0C LpmRdpDropped      +10 LpmT3dError
+;    +14 LpmMeshError                      +18 LpmFontError       +1C this program's own count of things refused
+;    +20 the round's pictures              +24 late pictures (up for longer than the pace)     +28 fields the round took
+;    +2C the CPU's time a picture, average, and +30 most, in microseconds (the sort is in it)
+;    +34 the drawing's time a picture (from the start of its sending to the RDP's last pixel), average, and +38 most
+;    +3C the whole picture's time (until both the CPU and the RDP are done), average, and +40 most
+;    +44 the sort's time a picture, average, and +48 most
+;    +4C splats drawn a picture, average, and +50 most             +54 bytes of the RDP's list, most
+;    +58 splats sorted from, fewest and +5C most                   +60 the pace, fields a picture
+;    +64 splats sorted from in the view of splats, average         +68 the ceiling
+;    +6C draws of the room refused         +70 pictures up for more than one field beyond the pace
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "gs_ids.pmi"
+XIncludeFile "gs_sort.n64"
+
+ASM
+  .rspfile "gs_prog.n64rsp"               ; cartridge file 0
+  .cartfile "gs_small.pmft"               ; 1: Lato 11
+  .cartfile "gs_splats.bin"               ; 2: the splats, as the RSP reads them
+  .cartfile "gs_facts.bin"                ; 3: what the sort needs of them
+  .cartfile "gs_dot.bin"                  ; 4: the falloff picture
+  .cartfile "gs_title.pmft"               ; 5: Lato 14
+EndASM
+
+#PICTURES = $A0200000 : #PICTURES_END = $A0271000
+#ZBUFFER = $A0271000
+#RDPLIST = $A0297000 : #RDPLIST_BYTES = $8C000
+#SPLATS = $A0323000 : #SPLATS_ROOM = $20100
+#FACTS = $80344000 : #FACTS_BYTES = $10000
+#PAIRS = $80354000
+#COUNTS = $80358000
+#ORDER = $80359000 : #ORDER_BYTES = $2100    ; a picture
+#CAMERA = $A035E000                          ; a picture: $100
+#DRAWN = $A035E200                           ; a picture: $20, a pass $10
+#DOT = $A035E400
+#FRAMES = $A035F000                          ; a picture: $400
+#OBJECT = $A035F800
+#WORK = $A0360000 : #WORK_ROOM = $10000
+#LISTS = $A0370000 : #LISTS_ROOM = $40000
+#OUT = $A03B0000
+#PROG = $A03B1000
+#POOL2 = $A0600000 : #POOL2_END = $A07FF000  ; the display library's second pool: named, never used at this size
+
+#P = 0                                    ; matrix slots: the projection, the view, projection x view, a model
+#V = 1
+#VP = 2
+#M = 3
+#FOV = 48.0                               ; degrees up and down
+#NEAR = 0.5
+#FAR = 44.0
+#SPLATS_MOST = 4096
+#SPLATS_CEILING = 4096
+#SPLAT_BYTES = 112                        ; a splat's commands in the RDP's list
+#PACE = 2                                 ; fields every picture stays
+#ALL_STEPS = 127
+#CARD = 360 / #PACE                       ; pictures a page of the title card stays: six seconds
+#ALONE = 600 / #PACE                      ; pictures without a hand on the controller before the tour goes on: ten seconds
+#STOP = 7                                 ; numbers a stop of the tour has
+#MESH_ROOM = 32768
+; THE LOAD, microseconds of a whole picture. A field is 16,683.
+#TIME_MOST = #PACE * 16683
+#TIME_OVER = #TIME_MOST * 95 / 100        ; more: give up a lot
+#TIME_HIGH = #TIME_MOST * 88 / 100        ; more: give up a little
+#TIME_LOW = #TIME_MOST * 78 / 100         ; less: take a little back
+#SPLATS_START = 1504
+#SPLATS_LEAST = 768
+#SPLATS_CAREFUL = 1024
+#THIN_LEAST = 70                          ; hundredths of their size, the smallest the splats are drawn
+
+Global rq.i, small.i, title.i, steps.i, errs.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]     ; the two fonts; the title card's texts laid out
+Global Dim fence.i[2]
+Global Dim look.l[8]                                ; SortSplats' seven numbers
+Global ex.d, ey.d, ez.d, ax.d, ay.d, az.d           ; the eye, the point looked at
+Global bear.d, dist.d, high.d                       ; the eye's bearing in degrees, its distance across the floor, its height
+Global view.i, s_view.i, legAt.i, leg.i, tourAt.i, byHand.i, idle.i, held.i
+Global Dim number.i[4], Dim thin.i[4]               ; the load controller's: how many splats and their size, for each view
+Global splats.i, most.i = #SPLATS_CEILING           ; how many of the list the next picture uses; the ceiling
+Global Dim usedOf.i[2], Dim viewOf.i[2], Dim edgeOf.i[2], Dim roundOf.i[2]        ; picture 0 / 1's: splats, view, the split's place, of the tour's round?
+Global Dim meshA.q[(#MESH_ROOM + 16) / 8], Dim meshB.q[(#MESH_ROOM + 16) / 8]
+Global chosen.i, endedView.i, endedUsed.i, s_round.i, s_used.i, s_edge.i, room.i, foot.i, drawErrs.i
+Global made.i, picture.i, sent.i                    ; pictures prepared, pictures sent, SYNC_FULLs sent
+Global Dim sorted.i[2]                              ; in picture 0 / 1's list
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i    ; Count: this picture's start, the RDP's last end, the CPU's; ticks the CPU waited
+Global sortUs.i, cpuUs.i, drawUs.i, wholeUs.i, drawn.i, listBytes.i, late.i
+Global t_pictures.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i, t_sort.i, t_sortMost.i
+Global t_drawn.i, t_drawnMost.i, t_bytes.i, t_least.i = #SPLATS_MOST, t_most.i, t_fields.i, t_done.i, t_end.i, t_soft.i, t_softOf.i, tooLate.i
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at (an uncached address). Its length, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SPLATS
+; ----------------------------------------------------------------------
+
+; How much larger the splats are drawn when only n of the 4,096 are: (4,096 / n) to the power 3/8. A little less than 1/2, which
+; would keep the covered area the same: the object gets a little thinner, not blurred.
+Procedure.d Spread(n.i)
+  Protected r.d
+  r = LpmT3dSqrt(LpmT3dSqrt(4096.0 / n))             ; the power 1/4 ...
+  ProcedureReturn r * LpmT3dSqrt(r)                  ; ... times the power 1/8
+EndProcedure
+
+; The 144 bytes the splats' RSP command wants, at at (gs_splats.n64rsp lists them), from the matrices in the slots #P and #V. size:
+; the splats' size, 1 is the list's own; soft: what is added to every footprint, in 4,096ths of a square pixel. The
+; projection is scaled as the 3D pipeline scales it (4 / near), so that both make the same depth.
+Procedure Camera(at.i, size.d, soft.i)
+  Protected r.i, c.i, fx.i, v.d, scale.d = 4.0 / #NEAR, focal.d = 120.0 * LpmT3dM(#P, 1, 1)
+  LpmT3dMul(#VP, #P, #V)
+  For r = 0 To 3
+    For c = 0 To 3
+      v = LpmT3dM(#VP, r, c) * scale
+      If c < 3 : v = v / 256.0 : EndIf               ; places are in 256ths
+      fx = LpmT3dTrunc(v * 65536.0)
+      PokeW(at + r * 16 + c * 2, (fx >> 16) & $FFFF) : PokeW(at + r * 16 + 8 + c * 2, fx & $FFFF)
+    Next
+  Next
+  ; the picture's scales: x 1 1/4, y -1 + 1/16, of 65,536ths (as the 3D pipeline's), the depth; the axes' size in the picture
+  fx = LpmT3dTrunc(focal * size * 128.0) : If fx > 65535 : fx = 65535 : EndIf
+  PokeW(at + 64, 1) : PokeW(at + 66, $4000) : PokeW(at + 68, -1) : PokeW(at + 70, $1000)
+  PokeW(at + 72, $007F) : PokeW(at + 74, $FE00) : PokeW(at + 76, fx) : PokeW(at + 78, 256)
+  PokeW(at + 80, 160) : PokeW(at + 82, 120) : PokeW(at + 84, 16384) : PokeW(at + 86, 1)
+  PokeW(at + 88, LpmT3dTrunc(256.0 * 160.0 / focal + 0.5)) : PokeW(at + 90, -LpmT3dTrunc(256.0 * 120.0 / focal + 0.5))
+  PokeW(at + 92, soft) : PokeW(at + 94, (soft * soft) >> 16)
+  For c = 0 To 2                                     ; the eye's directions: right, down, away from what is looked at
+    PokeW(at + 96 + c * 2, LpmT3dTrunc(LpmT3dM(#V, 0, c) * 32767.0))
+    PokeW(at + 104 + c * 2, -LpmT3dTrunc(LpmT3dM(#V, 1, c) * 32767.0))
+    PokeW(at + 112 + c * 2, LpmT3dTrunc(LpmT3dM(#V, 2, c) * 32767.0))
+  Next
+  PokeW(at + 102, 0) : PokeW(at + 110, 0)
+  PokeW(at + 118, 16) : PokeW(at + 120, 2048) : PokeW(at + 122, 63488) : PokeW(at + 124, 496) : PokeW(at + 126, 4)
+  PokeL(at + 128, (#RDPLIST + #RDPLIST_BYTES) & $7FFFFF) : PokeL(at + 132, 0) : PokeQ(at + 136, 0)
+EndProcedure
+
+; The first splats of the list in order for picture k, seen from the eye.
+Procedure Sort(k.i)
+  Protected c.i, t.i, dx.d = ax - ex, dy.d = ay - ey, dz.d = az - ez, d.d
+  d = LpmT3dSqrt(dx * dx + dy * dy + dz * dz)
+  look[0] = LpmT3dTrunc(ex * 256.0) : look[1] = LpmT3dTrunc(ey * 256.0) : look[2] = LpmT3dTrunc(ez * 256.0)
+  look[3] = LpmT3dTrunc(dx / d * 16384.0) : look[4] = LpmT3dTrunc(dy / d * 16384.0) : look[5] = LpmT3dTrunc(dz / d * 16384.0)
+  look[6] = -LpmT3dTrunc(d * 419430.0)               ; a tenth of the distance: a splat at the edge still shows its near half
+  t = LpmCpuCount()
+  sorted[k] = SortSplats(#FACTS, splats, @look[0], #PAIRS, #COUNTS, #ORDER + k * #ORDER_BYTES)
+  sortUs = Us(LpmCpuCount() - t)
+EndProcedure
+
+; One pass over the splats of set k, after everything that has depth, in the picture's columns x0 to x1 - 1: tested against the Z
+; buffer, not written into it. how: 0 soft, 1 as hard ellipses, 2 as dots. The mode and the falloff picture must be with the RDP before
+; the RSP hands it its own list (LpmRspqRdpFlush); the tile is the handle's low three bits less one.
+; A second pass's list begins where the first one's cannot reach: a splat across the split is drawn in both.
+Procedure Pass(k.i, n.i, how.i, x0.i, x1.i)
+  Protected h.i = LpmRdpLoadTexture(#DOT, 32, 32, #LPM_TEX_I8), at.i = #RDPLIST
+  If h = 0 : errs = errs + 1 : ProcedureReturn : EndIf
+  If n : at = at + (sorted[k] + 2) * #SPLAT_BYTES : EndIf
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_NOISE, #LPM_DITHER_A_NONE)               ; a fixed pattern would add up, layer over layer, at the same pixels
+  If how = 2
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Else
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  EndIf
+  If how = 0
+    LpmRdpAlphaCompare(8)                           ; the rectangles' clear corners are not blended
+    LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  ElseIf how = 1
+    LpmRdpAlphaCompare(60)                          ; a quarter of a splat's 240
+    LpmRdpBlender(0)
+  Else
+    LpmRdpAlphaCompare(0)
+    LpmRdpBlender(0)
+  EndIf
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpPrimDepth(0)                                 ; the RSP sends a depth with every splat
+  LpmRdpScissor(x0, 0, x1, 240)
+  LpmRspqRdpFlush(rq)
+  LpmRspqCmd7(rq, #GS_CMD_SPLATS, (#ORDER + k * #ORDER_BYTES) & $7FFFFF, (((h & 7) - 1) << 16) | ((sorted[k] + 7) >> 3), (#CAMERA + k * $100) & $7FFFFF, at & $7FFFFF, #SPLATS & $7FFFFF, (x0 << 16) | x1, (#DRAWN + k * $20 + n * $10) & $7FFFFF)
+  LpmRdpSyncPipe()
+  LpmRdpForget()                                     ; the RSP has set the primitive colour: the library must not take its own for set
+  LpmRdpPrimDepth(-1)
+  LpmRdpBlender(0)
+  LpmRdpAlphaCompare(0)
+  LpmRdpScissor(0, 0, 320, 240)
+EndProcedure
+
+Procedure DrawSplats(k.i)
+  Protected x.i = edgeOf[k]
+  PokeL(#DRAWN + k * $20 + $10, 0) : PokeL(#DRAWN + k * $20 + $14, 0)
+  If viewOf[k] < 3
+    Pass(k, 0, viewOf[k], 0, 320)
+  Else
+    Pass(k, 0, 0, 0, x) : Pass(k, 1, 1, x, 320)
+  EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE ROOM: the only triangles
+; ----------------------------------------------------------------------
+
+; One band of a turned thing: a strip round the axis from radius r0 at height y0 to radius r1 at height y1, n pieces, colours c0 and c1
+; ($RRGGBB) at the two edges. lit 1: darker on the side away from the lamp, which stands at the bearing the splats' light has.
+Procedure Band(n.i, r0.d, y0.d, r1.d, y1.d, c0.i, c1.i, lit.i)
+  Protected i.i, k.i, a.i, l.i, c.i, f.i, step_.d = 6.28318531 / n
+  Protected Dim v.i[4], Dim r.d[2], Dim y.d[2], Dim g.i[2]
+  r[0] = r0 * 256.0 : r[1] = r1 * 256.0 : y[0] = y0 * 256.0 : y[1] = y1 * 256.0 : g[0] = c0 : g[1] = c1
+  For i = 0 To n - 1
+    For k = 0 To 3                                    ; the next edge low, this edge low, this edge high, the next edge high
+      a = i + Bool(k = 0 Or k = 3) : l = k >> 1
+      c = g[l]
+      If lit
+        f = 168 + LpmT3dTrunc(87.0 * LpmT3dSin(a * step_ + 0.8380))          ; of 255; the most at the lamp's bearing
+        c = ((((c >> 16) & 255) * f / 255) << 16) | ((((c >> 8) & 255) * f / 255) << 8) | ((c & 255) * f / 255)
+      EndIf
+      v[k] = LpmMeshVertex(LpmT3dTrunc(LpmT3dCos(a * step_) * r[l]), LpmT3dTrunc(y[l]), LpmT3dTrunc(LpmT3dSin(a * step_) * r[l]), 0, 32767, 0, c, 0, 0)
+    Next
+    LpmMeshQuad(v[0], v[1], v[2], v[3])
+  Next
+EndProcedure
+
+; The floor with the lamp's pool of light and the table's shadow, running up into the wall round it: one surface without an edge.
+Procedure.i MakeRoom(at.i)
+  If LpmMeshBegin(at, #MESH_ROOM, 8) = 0 : ProcedureReturn 0 : EndIf
+  Band(20, 0.05, -2.4, 1.40, -2.4, $1E1510, $241A14, 0)
+  Band(20, 1.40, -2.4, 3.20, -2.4, $241A14, $6B4F3A, 0)
+  Band(20, 3.20, -2.4, 6.50, -2.4, $6B4F3A, $4A3A33, 0)
+  Band(20, 6.50, -2.4, 11.0, -2.2, $4A3A33, $2B2830, 0)
+  Band(20, 11.0, -2.2, 13.5, 0.5, $2B2830, $2A2C3A, 0)
+  Band(20, 13.5, 0.5, 14.0, 9.0, $2A2C3A, $14161F, 0)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; The wooden foot under the table, turned on a lathe.
+Procedure.i MakeFoot(at.i)
+  If LpmMeshBegin(at, #MESH_ROOM, 8) = 0 : ProcedureReturn 0 : EndIf
+  Band(16, 1.15, -2.38, 1.15, -2.22, $4A2A16, $6E4022, 1)
+  Band(16, 1.15, -2.22, 0.70, -2.08, $8A5430, $7A4828, 1)
+  Band(16, 0.70, -2.08, 0.32, -1.98, $7A4828, $5C341C, 1)
+  Band(16, 0.32, -1.98, 0.26, -1.70, $5C341C, $8A5430, 1)
+  Band(16, 0.26, -1.70, 0.44, -1.45, $8A5430, $9A6038, 1)
+  Band(16, 0.44, -1.45, 0.44, -1.15, $9A6038, $7A4828, 1)
+  Band(16, 0.44, -1.15, 0.28, -0.90, $7A4828, $4A2A16, 1)
+  Band(16, 0.28, -0.90, 0.30, -0.40, $4A2A16, $20120A, 1)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+Procedure DrawRoom(k.i)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_OFF)                            ; the floor and the wall are behind everything: no depth to test or to keep
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, #FRAMES + k * $400, #OBJECT, room) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, #FRAMES + k * $400, #OBJECT, foot) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LOAD CONTROLLER
+; ----------------------------------------------------------------------
+
+; Once a picture, from the whole time of the last picture that has ended, for the view that picture showed: the views cost very
+; different times, so each keeps a number of its own.
+Procedure Load()
+  Protected v.i = endedView, n.i = number[endedView]
+  If picture > 1
+    If wholeUs > #TIME_HIGH
+      If n > #SPLATS_LEAST
+        n = n - 32 : If wholeUs > #TIME_OVER : n = n - 96 : EndIf
+      ElseIf thin[v] > #THIN_LEAST
+        thin[v] = thin[v] - 2
+      EndIf
+    ElseIf wholeUs < #TIME_LOW
+      If thin[v] < 100 : thin[v] = thin[v] + 1 : Else : n = n + 32 : EndIf
+    EndIf
+  EndIf
+  If n < #SPLATS_LEAST : n = #SPLATS_LEAST : EndIf
+  If n > most : n = most : EndIf
+  number[v] = n
+  If view <> chosen                                  ; another view, and the camera has moved since it was last shown: begin low
+    If number[view] > #SPLATS_CAREFUL : number[view] = #SPLATS_CAREFUL : EndIf
+    If thin[view] > 90 : thin[view] = 90 : EndIf
+    chosen = view
+  EndIf
+  splats = number[view] : If splats > most : splats = most : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The tour's place at picture legAt of leg leg: between two stops the way is eased at both ends. 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d
+  Protected Dim at.d[6]
+  a = ?marks
+  While tourAt * #PACE >= PeekL(a) * 6 : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + leg * (#STOP * 4) : b = a + #STOP * 4
+  n = PeekL(b) * 6 / #PACE                           ; tenths of a second into pictures
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  For k = 0 To 5 : at[k] = PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f : Next
+  bear = at[0] * 100.0 : dist = at[1] : high = at[2] : ax = at[3] : ay = at[4] : az = at[5]
+  legAt = legAt + 1 : tourAt = tourAt + 1
+  If legAt >= n : legAt = 0 : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 3 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : most = most + 128 : If most > #SPLATS_MOST : most = #SPLATS_MOST : EndIf : EndIf
+  If p & #LPM_PAD_L : most = most - 128 : If most < #SPLATS_LEAST : most = #SPLATS_LEAST : EndIf : EndIf
+  bear = bear + x * 0.015 * #PACE
+  high = high + y * 0.0005 * #PACE
+  If b & #LPM_PAD_C_UP : dist = dist - 0.03 * #PACE : EndIf
+  If b & #LPM_PAD_C_DOWN : dist = dist + 0.03 * #PACE : EndIf
+  If b & #LPM_PAD_C_LEFT : ay = ay - 0.015 * #PACE : EndIf
+  If b & #LPM_PAD_C_RIGHT : ay = ay + 0.015 * #PACE : EndIf
+  If high < 0.4 : high = 0.4 : EndIf : If high > 6.0 : high = 6.0 : EndIf
+  If dist < 3.4 : dist = 3.4 : EndIf : If dist > 9.0 : dist = 9.0 : EndIf
+  If ay < -1.0 : ay = -1.0 : EndIf : If ay > 2.0 : ay = 2.0 : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i, size.d, soft.i = 1229
+  t = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  roundOf[k] = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the round
+      TourAgain() : Tour()
+    EndIf
+    roundOf[k] = Bool(t_end = 0)
+  EndIf
+  Load()
+  LpmT3dSinCos(LpmT3dRad(bear))
+  ex = dist * lpm_t3d_sin : ey = high : ez = dist * lpm_t3d_cos
+  LpmT3dLookAt(#V, ex, ey, ez, ax, ay, az, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE)
+  LpmT3dFrame(#FRAMES + k * $400, #P, #V)
+  size = Spread(splats) * thin[view] * 0.01
+  If view = 2 : size = 0.0 : soft = 4096 : EndIf     ; a dot: one pixel to each side, whatever the splat's size
+  Camera(#CAMERA + k * $100, size, soft)
+  Sort(k)
+  usedOf[k] = splats : viewOf[k] = view
+  edgeOf[k] = 160 + LpmT3dTrunc(100.0 * LpmT3dSin(made * #PACE * 0.02))
+  made = made + 1
+EndProcedure
+
+; The round's counts: the picture that has just ended.
+Procedure Count()
+  t_pictures = t_pictures + 1
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_sort = t_sort + sortUs : If sortUs > t_sortMost : t_sortMost = sortUs : EndIf
+  t_drawn = t_drawn + drawn : If drawn > t_drawnMost : t_drawnMost = drawn : EndIf
+  If listBytes > t_bytes : t_bytes = listBytes : EndIf
+  If s_used < t_least : t_least = s_used : EndIf
+  If s_used > t_most : t_most = s_used : EndIf
+  If s_view = 0 : t_soft = t_soft + s_used : t_softOf = t_softOf + 1 : EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, LpmMeshError()) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, errs)
+  PokeL(#OUT + $20, t_pictures) : PokeL(#OUT + $24, late) : PokeL(#OUT + $28, LpmDisplayFrames() - t_fields)
+  PokeL(#OUT + $2C, t_cpu / k) : PokeL(#OUT + $30, t_cpuMost) : PokeL(#OUT + $34, t_draw / k) : PokeL(#OUT + $38, t_drawMost)
+  PokeL(#OUT + $3C, t_whole / k) : PokeL(#OUT + $40, t_wholeMost) : PokeL(#OUT + $44, t_sort / k) : PokeL(#OUT + $48, t_sortMost)
+  PokeL(#OUT + $4C, t_drawn / k) : PokeL(#OUT + $50, t_drawnMost) : PokeL(#OUT + $54, t_bytes)
+  PokeL(#OUT + $58, t_least) : PokeL(#OUT + $5C, t_most) : PokeL(#OUT + $60, #PACE)
+  If t_softOf : PokeL(#OUT + $64, t_soft / t_softOf) : EndIf
+  PokeL(#OUT + $68, most) : PokeL(#OUT + $6C, drawErrs) : PokeL(#OUT + $70, tooLate)
+  If steps = #ALL_STEPS : PokeL(#OUT, $4753504C) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("GAUSSSPLATS DONE")
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The picture before has ended: its times, its counts.
+;   cpuUs    what the CPU did for it, its waits for the RSP left out
+;   drawUs   from the start of its sending to the RDP's last pixel
+;   wholeUs  from the same start until the CPU and the RDP were both done: the time a picture must fit in #PACE fields
+Procedure Ended()
+  Protected k.i = (picture - 1) & 1, at.i = #DRAWN + k * $20
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  drawn = PeekL(at) + PeekL(at + $10) : listBytes = PeekL(at + 4) + PeekL(at + $14)
+  If picture > 2
+    If LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+    If LpmDisplayDeltaFields() > #PACE + 1 : tooLate = tooLate + 1 : EndIf
+  EndIf
+  endedView = s_view : endedUsed = s_used
+  If s_round : Count() : EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  If s_view = 3                                      ; the split's edge
+    LpmRdpModeFlat(255, 240, 200, 190)
+    LpmRdpFillRect(s_edge - 1, 0, s_edge + 1, 240)
+  EndIf
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1Gaussian splats^0" : ElseIf s_view = 1 : a = "^1Hard-edged ellipses^0" : ElseIf s_view = 2 : a = "^1Centres only^0" : Else : a = "^1Splats / ellipses^0" : EndIf
+  LpmTextPrint(small, 20, 11, a + "   " + Str(drawn) + " drawn of " + Str(endedUsed) + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s")
+  LpmTextPrint(small, 20, 217, "sort " + Tenth(sortUs / 100) + "   CPU " + Tenth(cpuUs / 100) + "   drawing " + Tenth(drawUs / 100) + "   picture " + Tenth(wholeUs / 100) + " ms   late " + Str(late))
+EndProcedure
+
+; One picture: the one Prepare made last. The next one is prepared inside it, while the RSP and the RDP have this one's work.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_view = viewOf[k] : s_used = usedOf[k] : s_edge = edgeOf[k] : s_round = roundOf[k]
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpAttach(fb)
+  LpmRdpModeFill(LpmRgb16(20, 22, 31))
+  LpmRdpFillRect(0, 0, 320, 240)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  DrawRoom(k)
+  DrawSplats(k)
+  LpmRspqRdpFlush(rq)
+  Prepare()
+  LpmRdpDepth(#LPM_Z_OFF)
+  HeadUp()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages. A button turns the page.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: Gaussian splats")
+        LpmTextDraw(@cardA[0], 16, 44)
+      Else
+        LpmTextPrint(title, 160, 13, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, 44)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+  LpmRspqWait(LpmRspqFence())
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(5, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  LpmCacheInvalidateData(#FACTS, #FACTS_BYTES)       ; the PI writes it past the cache
+  Ran(3, Bool(LoadFile(2, #SPLATS, #SPLATS_ROOM) = (#SPLATS_MOST + 1) * 32 And LoadFile(3, #FACTS | $20000000, #FACTS_BYTES) = #FACTS_BYTES))
+  Ran(4, Bool(LoadFile(4, #DOT, 1024) = 1024))
+  room = MakeRoom((@meshA[0] + 15) & ~15) : foot = MakeFoot((@meshB[0] + 15) & ~15)
+  Ran(5, Bool(room <> 0 And foot <> 0))
+  LpmT3dIdentity(#M) : LpmT3dObject(#OBJECT, #M)
+  For k = 0 To 3 : number[k] = #SPLATS_START : thin[k] = 100 : Next
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "A still life made of soft, overlapping, slanted blobs of colour, up to 4,096 of them. There is no triangle mesh of the fruit, the flowers or the cloth." + nl + "The idea of the primitive and its projection:" + Chr(10) + "^13D Gaussian Splatting: Kerbl, Kopanas, Leimkühler and Drettakis, 2023.^0" + Chr(10) + "None of their code or data is in it." + nl + "The splats are fitted to a scene made for this demo, not trained from photographs. The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1Splats^0: put in order by the CPU for every picture, projected by the RSP, blended by the RDP." + nl + "^1Hard-edged ellipses^0: the same splats cut off sharply." + Chr(10) + "^1Centres only^0: a dot for each." + Chr(10) + "^1Splats / ellipses^0: both, side by side." + nl + "The foot, the floor and the wall are ordinary triangles. A or Z: the next view. L, R: fewer splats, more.")
+  Ran(6, Bool(n <> 0 And k <> 0))
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("GAUSSSPLATS: steps " + Str(steps) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  LpmPadScan()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: tenths of a second from the stop before; the bearing in degrees, the distance and the height in hundredths;
+; the point looked at, x y z in hundredths. A 0 for the time ends it.
+stops:
+  Data.l 1, 25, 640, 288, 0, 45, 0                         ; the whole table
+  Data.l 90, 160, 600, 240, 0, 50, 0                       ; round it
+  Data.l 60, 215, 500, 190, -60, 45, -30                   ; near the pear and the lemon
+  Data.l 70, 330, 490, 170, -30, 50, 40                    ; past the bowl
+  Data.l 60, 380, 480, 210, 50, 105, -20                   ; the flowers and the grapes
+  Data.l 60, 430, 460, 440, 0, 10, 0                       ; from above
+  Data.l 80, 560, 640, 300, 0, 45, 0                       ; back, round the other side
+  Data.l 90, 745, 640, 288, 0, 45, 0                       ; to the start
+  Data.l 0, 0, 0, 0, 0, 0, 0
+; The views: from this tenth of a second of the tour on, this one. All of them once, in the order of the A button.
+marks:
+  Data.l 0, 0, 100, 1, 140, 2, 175, 0, 330, 3, 420, 0, $7FFFFFF, 0
+EndDataSection
+
+Main()

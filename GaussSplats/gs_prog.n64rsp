@@ -1,0 +1,27 @@
+; ======================================================================
+;  gs_prog.n64rsp - the RSP program of the Gaussian splats demo: the library's queue, its 3D pipeline, the splats
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads
+;  one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments (it draws the stand
+;  and the floor); this program adds one, number 10: the splats (gs_splats.n64rsp).
+;  The picture's order counts: every change from one kind of work to another loads a segment. The program draws the stand
+;  first and then all the splats.
+; ======================================================================
+XIncludeFile "gs_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_LIT | #LPM_T3D_OPT_TEXTURED | #LPM_T3D_OPT_CLIP
+#LPM_SEG_PROGRAM = 1 << #GS_SEG_SPLATS
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "gs_splats.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #GS_CMD_SPLATS
+      If RspqSegment(#GS_SEG_SPLATS) : DrawSplats() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()
