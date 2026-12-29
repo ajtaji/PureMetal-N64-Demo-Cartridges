@@ -1,0 +1,32 @@
+; ======================================================================
+;  dof_prog.n64rsp - the RSP program of the depth of field demo: the 3D pipeline and the lens
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and
+;  loads one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this
+;  program adds three (dof_post.n64rsp): 1 the Z buffer's reading, 2 the small picture and its blur, 3 the mix.
+;  A picture uses each kind once: the scene, then the lens.
+;  MEMORY. It lies on the cartridge as a file and is copied once into RDRAM (depth_of_field.n64, its memory map).
+;  PARTS OF THE PIPELINE. Textured triangles and the clipper; skinned meshes and draw lists are left out.
+; ======================================================================
+XIncludeFile "dof_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #DOF_SEG_READ) | (1 << #DOF_SEG_BLUR) | (1 << #DOF_SEG_MIX)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "dof_post.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #DOF_CMD_READ
+      If RspqSegment(#DOF_SEG_READ) : DofRead() : EndIf
+    Case #DOF_CMD_SMALL, #DOF_CMD_BLUR
+      If RspqSegment(#DOF_SEG_BLUR) : DofSmall() : EndIf
+    Case #DOF_CMD_MIX
+      If RspqSegment(#DOF_SEG_MIX) : DofMix() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

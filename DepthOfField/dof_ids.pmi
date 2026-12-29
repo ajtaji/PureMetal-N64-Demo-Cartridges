@@ -1,0 +1,12 @@
+; ======================================================================
+;  dof_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#DOF_CMD_READ = 32                ; the Z buffer -> the circles of confusion
+#DOF_CMD_SMALL = 33               ; the picture and the near circles -> a quarter of the size
+#DOF_CMD_BLUR = 34                ; one blur of a small picture, across or down
+#DOF_CMD_MIX = 35                 ; sharp and blurred -> the picture
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13.
+#DOF_SEG_READ = 1
+#DOF_SEG_BLUR = 2                 ; #DOF_CMD_SMALL and #DOF_CMD_BLUR
+#DOF_SEG_MIX = 3

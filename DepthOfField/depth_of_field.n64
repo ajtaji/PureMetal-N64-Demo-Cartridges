@@ -1,0 +1,733 @@
+; ======================================================================
+;  depth_of_field.n64 - PureMetal tech demo: depth of field from the Z buffer (Nintendo 64)
+; ======================================================================
+;  The lens is the one of Michael Potmesil and Indranil Chakravarty, "A lens and aperture camera model for synthetic image
+;  generation" (1981). To blur the finished picture by its depth is common practice.
+;
+;  WHAT IT IS. A long table of chess pieces and lanterns in a dark hall, sharp where the lens is focused and softly blurred nearer
+;  and farther. The RDP draws the scene as always; then the RSP reads the Z buffer it left, works out for every pixel how large the lens would draw it, and
+;  mixes the picture with two blurred copies of itself. dof_post.n64rsp is that part and explains itself.
+;
+;  HOW IT WORKS. A picture:
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free
+;    2. DrawPicture sends the scene, with the Z buffer
+;    3. inside it, while the RSP and the RDP draw, Prepare makes the next one
+;    4. HeadUp writes the lines of text for the RDP
+;    5. Lens: when the RDP has finished the scene it draws the text below it, and at the same time the RSP takes its four steps
+;    6. the picture is handed over
+;  The scene is the upper 192 lines, the text the lower 48: so neither waits for the other, and what the text would cover is never
+;  drawn nor blurred.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one; no Expansion Pak needed):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP and the RSP, read by the VI
+;    $A0271000  the Z buffer, 153,600 bytes                          written by the RDP, read by the RSP
+;    $A0297000  the circles of confusion, 320 x 192 bytes            written and read by the RSP
+;    $A02AA000  four small pictures of 84 x 49 x 32, $5400 each: the picture made small, the one between two steps, the light
+;               blur, the wide one                                   written and read by the RSP
+;    $A02C0000  the 3D pipeline's work buffer, 32 KB                 the RSP's
+;    $A02C8000  two pictures' frame blocks, three of 768 bytes each ($400 apart, $1000 a picture)      written by the CPU, read by the RSP
+;    $A02CA000  the object blocks, 96 bytes each ($80 apart): nothing on the table moves                 written by the CPU, read by the RSP
+;    $A02CC000  the two textures, 4,160 bytes                        written by the PI, read by the RDP
+;    $A02D0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A02D1000  the RSP program as it came from the cartridge, below $A02E0000
+;    $A02E0000  the 3D pipeline's two RDP lists, 2 x 64 KB           written by the RSP, read by the RDP
+;    $80300000  the meshes, to $80390000                             built by the CPU, read by the RSP
+;    $A0390000  the meshes' file, a mesh at a time, below $A03A0000  written by the PI, read by the CPU
+;    $A03C0000  the library's own memory, to $A0400000
+;
+;  THE RESULT WORDS at $A02D0000, 32 bits each, written when the first round of the tour is over:
+;    +00 "DOF1" when every step ran, "FAIL" when one was refused   +04 the steps that ran   +08 LpmRdpErrors   +0C LpmRdpDropped
+;    +10 LpmT3dError   +14 LpmMeshError   +18 LpmFontError   +1C draws refused   +20 the round's pictures   +24 late pictures
+;    microseconds, average and most:  +28 +2C the Z buffer read   +30 +34 the small picture and its blurs   +38 +3C the mix
+;    +40 +44 the whole picture        +48 +4C the CPU             +50 +54 the scene until the RDP has finished it
+;    +58 +5C the triangles sent, average and most                 +60 the least detail, percent   +64 pictures with fewer than two wide rounds
+;    +68 the views that were shown, a bit each                    +6C fields the round took
+;    +70 +74 microseconds until the RSP had sent the scene, average and most      +78 the fewest wide rounds
+;    +7C pictures that needed the colour fill behind the hall
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "dof_ids.pmi"
+
+ASM
+  .rspfile "dof_prog.n64rsp"              ; cartridge file 0
+  .cartfile "dof_small.pmft"              ; 1: Lato 11
+  .cartfile "dof_title.pmft"              ; 2: Lato 14
+  .cartfile "dof_scene.bin"               ; 3: the meshes and what stands where
+  .cartfile "dof_tex.bin"                 ; 4: the two textures
+EndASM
+
+#PICTURES = $A0200000
+#ZBUFFER = $A0271000
+#CIRCLES = $A0297000
+#SMALL = $A02AA000                        ; each $5400
+#BETWEEN = $A02AF400
+#LIGHT = $A02B4800
+#WIDE = $A02B9C00
+#WORK = $A02C0000 : #WORK_ROOM = $8000
+#FRAMES = $A02C8000                       ; a picture: $1000, three blocks of $400
+#OBJECTS = $A02CA000                      ; $80 an object
+#THINGS_MOST = 31
+#STILL = #OBJECTS + #THINGS_MOST * $80    ; the object of what is modelled in its place
+#BOARD = $A02CC000                        ; 64 x 64 of 4 bits, its palette, the shadow
+#PALETTE = #BOARD + 2048
+#SHADOW = #PALETTE + 64
+#OUT = $A02D0000
+#PROG = $A02D1000
+#LISTS = $A02E0000 : #LISTS_ROOM = $20000
+#MESHES = $80300000 : #MESHES_END = $80390000
+#CART = $A0390000 : #CART_ROOM = $10000
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#SQ = 64.0                                ; a square of the board in the meshes' units; everything below is in squares
+#LINES = 192                              ; the scene's lines (dof_post.n64rsp is written for them); below it the text
+#FOV = 32.47                              ; up and down; across it is 52 degrees
+#TAN_UP = 0.2912 : #TAN_ACROSS = 0.4853   ; the tangents of half of both
+#WALL = -58.0                             ; the hall's wall (dof_assets.py)
+#NEAR = 1.0
+#FAR = 100.0
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second, steady
+#TIME_HIGH = 45000                        ; microseconds of the 50,050: above it something is given up, below #TIME_LOW taken back
+#TIME_LOW = 42000
+#DETAIL_LEAST = 40                        ; percent: how far from the eye a piece keeps its finer meshes
+#LOD1 = 7.0                               ; at 100 percent: a piece's finest mesh to here, its coarsest from #LOD2 on
+#LOD2 = 15.0
+#CPU_HIGH = 15000                         ; the CPU's share of it that counts as too much
+#ROUNDS = 2                               ; the wide blur's rounds
+#ALL_STEPS = 63
+#CARD = 120                               ; pictures a page of the title card stays
+#MOST_MESHES = 48
+#ALONE = 200                              ; pictures without a hand on the controller until the tour goes on
+#LEG = 10                                 ; the numbers of a stop
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]
+Global Dim fence.i[2]
+Global Dim mesh.i[#MOST_MESHES], Dim meshTris.i[#MOST_MESHES]
+Global meshes.i, things.i, drawErrs.i
+Global Dim thingMesh.i[32], Dim thingX.d[32], Dim thingZ.d[32], Dim thingKind.i[32]
+Global Dim show.i[64]                               ; for each of two pictures: thing i's mesh number and 1, or 0: out of sight
+Global Dim frustum.q[24]
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d             ; the eye; where it looks: 0 along the table, right positive; up positive
+Global fx.d, fy.d, fz.d                             ; the way the camera looks, length 1
+Global view.i                                       ; 0 the lens  1 without it  2 the circles of confusion  3 half and half
+Global focus.d = 6.0, aperture.d = 8.0              ; the focus: a distance along the way the camera looks
+Global auto.i, wantFocus.d                          ; the autofocus is on; what it saw last, one over the distance
+Global leg.i, legAt.i, tourAt.i, byHand.i, idle.i, held.i
+Global seconds.d
+Global detail.i = 100, rounds.i = #ROUNDS           ; the load controller's: percent, and rounds of the wide blur
+; the next picture (n_) and the one being drawn (s_)
+Global n_q.i, n_k.i, n_focus.d, n_view.i, n_tris.i, n_round.i, n_rounds.i, n_auto.i, n_fill.i
+Global s_q.i, s_k.i, s_focus.d, s_view.i = 1, s_tris.i, s_round.i, s_rounds.i, s_auto.i, s_fill.i
+Global made.i, picture.i, sent.i
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i, sceneUs.i, readUs.i, blurUs.i, mixUs.i, cpuUs.i, wholeUs.i, late.i
+Global geoFence.i, geoUs.i                          ; when the RSP had sent the scene
+; the first round of the tour
+Global Dim sum.i[8], Dim most.i[8], Dim counted.i[8] ; read, blur, mix, whole, CPU, scene, triangles, the RSP's part of the scene
+Global t_end.i, t_pictures.i, t_fields.i, t_detail.i = 100, t_short.i, t_views.i, t_least.i = #ROUNDS, t_fill.i
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; The meshes of dof_scene.bin (dof_assets.py says how it is laid out), one after the other from #MESHES, and the blocks of the
+; things that stand on the table. 1 when all are there.
+Procedure.i LoadScene()
+  Protected k.i, i.i, p.i, rec.i, nv.i, nt.i, at.i = #MESHES, data_.i = #CART + $1000, file.i = LpmCartFile(3), bytes.i
+  If LpmCartFileLen(3) < 4096 : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(file, #CART, 4096))            ; its head
+  meshes = PeekL(#CART) : things = PeekL(#CART + 4)
+  If meshes < 5 Or meshes > #MOST_MESHES Or things < 1 Or things > #THINGS_MOST : ProcedureReturn 0 : EndIf
+  For k = 0 To meshes - 1
+    rec = #CART + 8 + k * 16
+    nv = PeekL(rec + 4) : nt = PeekL(rec + 8)
+    bytes = (nv * 20 + nt * 6 + 7) & ~7
+    If bytes > #CART_ROOM - $1000 : ProcedureReturn 0 : EndIf
+    LpmPiWait(LpmPiRead(file + PeekL(rec), data_, bytes))
+    p = data_
+    If LpmMeshBegin(at, #MESHES_END - at, PeekL(rec + 12)) = 0 : ProcedureReturn 0 : EndIf
+    For i = 1 To nv
+      If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), PeekL(p + 12), PeekW(p + 16), PeekW(p + 18)) < 0 : ProcedureReturn 0 : EndIf
+      p = p + 20
+    Next
+    For i = 1 To nt
+      If LpmMeshTriangle(PeekW(p) & $FFFF, PeekW(p + 2) & $FFFF, PeekW(p + 4) & $FFFF) = 0 : ProcedureReturn 0 : EndIf
+      p = p + 6
+    Next
+    mesh[k] = LpmMeshEnd() : meshTris[k] = nt
+    If mesh[k] = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  For i = 0 To things - 1
+    rec = #CART + 8 + meshes * 16 + i * 20
+    thingMesh[i] = PeekL(rec) : thingX[i] = PeekL(rec + 4) / #SQ : thingZ[i] = PeekL(rec + 8) / #SQ : thingKind[i] = PeekL(rec + 16)
+    LpmT3dIdentity(#M)
+    LpmT3dTranslate(#M, thingX[i] * #SQ, 0.0, thingZ[i] * #SQ)
+    LpmT3dRotate(#M, PeekL(rec + 12), 0.0, 1.0, 0.0)
+    LpmT3dObject(#OBJECTS + i * $80, #M)
+  Next
+  LpmT3dIdentity(#M)
+  LpmT3dObject(#STILL, #M)
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LENS
+; ----------------------------------------------------------------------
+
+; A distance along the way the camera looks as q, what DofRead makes of the Z buffer (dof_post.n64rsp): 16,384ths of the depth
+; range, counted from the far plane. The RSP's 3D pipeline writes 16384 + 16383.5 x (projected depth) of 32,768.
+Procedure.i AsQ(d.d)
+  Protected z.d
+  If d < #NEAR : d = #NEAR : EndIf
+  z = 16384.0 + 16383.5 * ((#FAR + #NEAR) - 2.0 * #FAR * #NEAR / d) / (#FAR - #NEAR)
+  ProcedureReturn 16384 - LpmT3dTrunc(z * 0.5 + 0.5)
+EndProcedure
+
+; The distance at pixel x, y of the picture whose Z buffer is there: the word taken apart as dof_post.n64rsp does.
+Procedure.d DepthAt(x.i, y.i)
+  Protected w.i = PeekW(#ZBUFFER + (y * 320 + x) * 2) & $FFFF, e.i = w >> 13, m.i = (w >> 2) & 2047, s.i = 6 - e, q.d
+  If s < 0 : s = 0 : EndIf
+  q = (262144 >> e) - (m << s)                       ; how far before the far plane, of 262,144
+  q = 1.0 - q / 131072.0                             ; the projected depth, -1 to 1
+  ProcedureReturn 2.0 * #FAR * #NEAR / ((#FAR + #NEAR) - q * (#FAR - #NEAR))
+EndProcedure
+
+; The autofocus looks at nine pixels round the middle and takes the nearest thing there.
+Procedure LookAtMiddle()
+  Protected i.i, d.d, n.d = #FAR
+  For i = 0 To 8
+    d = DepthAt(148 + (i % 3) * 12, #LINES / 2 - 12 + (i / 3) * 12)
+    If d < n : n = d : EndIf
+  Next
+  wantFocus = 1.0 / n
+EndProcedure
+
+; The RSP's part over the scene in fb, which target (LpmRdpDetachTarget's answer) says when it is finished. It waits for each
+; step, because the picture shows what each takes; the CPU's own work for the next picture is done before.
+Procedure Lens(target.i, fb.i)
+  Protected t.i = LpmCpuCount(), a.i, b.i, k.i, last.i
+  LpmRspqWait(geoFence)
+  geoUs = Us(LpmCpuCount() - startAt)
+  LpmRdpTargetDone(target)
+  a = LpmCpuCount() : sceneUs = Us(a - startAt)
+  LpmRspqRdpFlush(rq)                                ; the lines of text: the RDP writes them below the scene meanwhile
+  LookAtMiddle()
+  LpmRspqCmd7(rq, #DOF_CMD_READ, #ZBUFFER & $1FFFFFFF, #CIRCLES & $1FFFFFFF, s_q, -s_k, 0, 0, 0)
+  LpmRspqSync()
+  b = LpmCpuCount() : readUs = Us(b - a) : a = b
+  LpmRspqCmd(rq, #DOF_CMD_SMALL, fb & $1FFFFFFF, #CIRCLES & $1FFFFFFF, #SMALL & $1FFFFFFF)
+  Blur(#SMALL, #LIGHT, 1)
+  last = #LIGHT                                      ; with no round of the wide blur the light one stands for it
+  If s_rounds > 0 : Blur(#LIGHT, #WIDE, 2) : last = #WIDE : EndIf
+  For k = 2 To s_rounds : Blur(#WIDE, #WIDE, 2) : Next
+  LpmRspqSync()
+  b = LpmCpuCount() : blurUs = Us(b - a) : a = b
+  k = Bool(s_view = 3) * 2                           ; half and half: the right two of the picture's four parts
+  LpmRspqCmd7(rq, #DOF_CMD_MIX, fb & $1FFFFFFF, #CIRCLES & $1FFFFFFF, #LIGHT & $1FFFFFFF, last & $1FFFFFFF, k, 4 - k, Bool(s_view = 2))
+  LpmRspqSync()
+  b = LpmCpuCount() : mixUs = Us(b - a)
+  waited = waited + ((b - t) & $FFFFFFFF)
+EndProcedure
+
+; One round of a blur: across into the picture between, down out of it.
+Procedure Blur(from.i, into.i, apart.i)
+  LpmRspqCmd7(rq, #DOF_CMD_BLUR, from & $1FFFFFFF, #BETWEEN & $1FFFFFFF, apart, 0, 0, 0, 0)
+  LpmRspqCmd7(rq, #DOF_CMD_BLUR, #BETWEEN & $1FFFFFFF, into & $1FFFFFFF, apart, 1, 0, 0, 0)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The way the camera looks, from yaw and pitch.
+Procedure Aim()
+  Protected cp.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : fy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : fx = lpm_t3d_sin * cp : fz = -lpm_t3d_cos * cp
+EndProcedure
+
+; The distance of the place at a (x y z in hundredths) along the way the camera looks.
+Procedure.d Far(a.i)
+  Protected d.d
+  d = (PeekL(a) * 0.01 - ex) * fx + (PeekL(a + 4) * 0.01 - ey) * fy + (PeekL(a + 8) * 0.01 - ez) * fz
+  If d < 1.2 : d = 1.2 : EndIf
+  ProcedureReturn d
+EndProcedure
+
+; The tour's place at picture legAt of leg leg: between two stops the way is eased at both ends, and so is the pull of the focus,
+; which goes evenly in one over the distance, as a lens's ring does. The views change at pictures of the whole tour.
+; 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d, x.d, y.d, z.d
+  Protected Dim at.d[6]
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + leg * (#LEG * 4) : b = a + #LEG * 4
+  n = PeekL(b)
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = 1.0 - f
+  For k = 0 To 5 : at[k] = (PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f) * 0.01 : Next
+  ex = at[0] : ey = at[1] : ez = at[2]
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  Aim()
+  focus = 1.0 / (g / Far(a + 28) + f / Far(b + 28))
+  auto = 0
+  legAt = legAt + 1 : tourAt = tourAt + 1
+  If legAt >= n : legAt = 0 : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0 : aperture = 8.0
+EndProcedure
+
+; The controller: any use of it takes the camera and the lens out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = (view + 1) & 3 : EndIf
+  If p & #LPM_PAD_B : auto = 1 - auto : EndIf
+  If b & #LPM_PAD_R : aperture = aperture + 0.25 : If aperture > 16.0 : aperture = 16.0 : EndIf : EndIf
+  If b & #LPM_PAD_L : aperture = aperture - 0.25 : If aperture < 1.0 : aperture = 1.0 : EndIf : EndIf
+  If y                                               ; the focus ring
+    auto = 0
+    focus = focus * (1.0 + y * 0.0006)
+    If focus < 1.2 : focus = 1.2 : EndIf
+    If focus > 90.0 : focus = 90.0 : EndIf
+  EndIf
+  yaw = yaw + x * 0.03
+  If b & #LPM_PAD_UP : pitch = pitch + 1.5 : If pitch > 40.0 : pitch = 40.0 : EndIf : EndIf
+  If b & #LPM_PAD_DOWN : pitch = pitch - 1.5 : If pitch < -80.0 : pitch = -80.0 : EndIf : EndIf
+  f = 0.0 : r = 0.0
+  If b & #LPM_PAD_C_UP : f = 0.18 : EndIf
+  If b & #LPM_PAD_C_DOWN : f = -0.18 : EndIf
+  If b & #LPM_PAD_C_RIGHT : r = 0.12 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.12 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + LpmT3dSin(LpmT3dRad(pitch)) * f          ; going the way one looks: down to the table too
+  If ex < -8.0 : ex = -8.0 : EndIf : If ex > 8.0 : ex = 8.0 : EndIf
+  If ey < 0.5 : ey = 0.5 : EndIf : If ey > 9.0 : ey = 9.0 : EndIf
+  If ez < -29.0 : ez = -29.0 : EndIf : If ez > 8.0 : ez = 8.0 : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE NEXT PICTURE
+; ----------------------------------------------------------------------
+
+; ONE load controller, on the whole picture's time. What it gives up first is what the eye misses least: a round of the wide blur,
+; then the other. The pieces lose detail only after that, and only when it can help: when the scene waited for the RSP, which
+; works out their triangles, and not for the RDP's pixels, or when the CPU took too long.
+; While the lens is off its time is not there, and nothing is changed.
+Procedure Load()
+  If s_view = 1 Or wholeUs = 0 : ProcedureReturn : EndIf
+  If wholeUs > #TIME_HIGH
+    If rounds > 0
+      rounds = rounds - 1
+    ElseIf sceneUs - geoUs < 1500 Or cpuUs > #CPU_HIGH
+      detail = detail - 6 : If detail < #DETAIL_LEAST : detail = #DETAIL_LEAST : EndIf
+    EndIf
+  ElseIf wholeUs < #TIME_LOW
+    If detail < 100 : detail = detail + 1 : ElseIf rounds < #ROUNDS : rounds = rounds + 1 : EndIf
+  EndIf
+EndProcedure
+
+; 1 when the wall fills the whole picture: the four corners' lines of sight all meet it. Then nothing need be filled behind it.
+; Looking up, one can see over it, and past its ends.
+Procedure.i WallCovers()
+  Protected i.i, dx.d, dy.d, dz.d, a.d, b.d, t.d, sy.d, cy.d, sp.d, cp.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : sp = lpm_t3d_sin : cp = lpm_t3d_cos
+  LpmT3dSinCos(LpmT3dRad(yaw)) : sy = lpm_t3d_sin : cy = lpm_t3d_cos
+  For i = 0 To 3
+    a = #TAN_ACROSS : If i & 1 : a = -a : EndIf
+    b = #TAN_UP : If i & 2 : b = -b : EndIf
+    dx = fx + a * cy - b * sy * sp : dy = fy + b * cp : dz = fz + a * sy + b * cy * sp
+    If dz > -0.2 : ProcedureReturn 0 : EndIf
+    t = (#WALL - ez) / dz
+    dx = ex + dx * t : dy = ey + dy * t
+    If dx < -74.0 Or dx > 74.0 Or dy < -59.0 Or dy > 25.0 : ProcedureReturn 0 : EndIf
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; The lanterns a and b as lights 0 and 1, in the block after next.
+Procedure Lantern(l.i, i.i, much.d)
+  LpmT3dLightPoint(l, thingX[i] * #SQ, 1.55 * #SQ, thingZ[i] * #SQ, much, much * 0.72, much * 0.38, 0.9, 0.76, 0.54, 1.0, 1.0 / (3.2 * 3.2 * #SQ * #SQ))
+EndProcedure
+
+; The three frame blocks of picture k (0 or 1), the frustum, and which mesh of every thing is drawn. The first block is for what
+; has its light in its colours, the other two for what stands by the near lanterns and by the far ones.
+Procedure Look(k.i)
+  Protected fr.i = #FRAMES + k * $1000, i.i, g.i, m.i, d.d, near1.d, near2.d, much.d
+  Aim()
+  n_fill = 1 - WallCovers()
+  LpmT3dLookAt(#V, ex * #SQ, ey * #SQ, ez * #SQ, (ex + fx) * #SQ, (ey + fy) * #SQ, (ez + fz) * #SQ, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(fr, #P, #V)
+  LpmT3dLights(3)
+  LpmT3dAmbient(0.13, 0.14, 0.22)
+  LpmT3dShininess(24)
+  LpmT3dLightDir(2, 0.3, 0.75, 0.6, 0.42, 0.5, 0.75, 0.35, 0.4, 0.5)          ; the moon
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_SPEC | #T3D_F_CULL_BACK)
+  For g = 0 To 1
+    For i = 0 To 1                                   ; the lanterns are the last four things; their flames are not quite still
+      much = 1.80 + 0.08 * LpmT3dSin(seconds * (9.0 + 2.3 * i + 1.1 * g)) + 0.05 * LpmT3dSin(seconds * (17.0 - 1.7 * i))
+      Lantern(i, things - 4 + g * 2 + i, much)
+    Next
+    LpmT3dFrame(fr + $400 + g * $400, #P, #V)
+  Next
+  LpmT3dFrustum(@frustum[0], #P, #V)
+  near1 = #LOD1 * detail * 0.01 : near2 = #LOD2 * detail * 0.01
+  n_tris = meshTris[0] + meshTris[1] + meshTris[2] + meshTris[3]
+  For i = 0 To things - 1
+    m = thingMesh[i]
+    If thingKind[i] < 2
+      d = (thingX[i] - ex) * fx + (1.0 - ey) * fy + (thingZ[i] - ez) * fz
+      If d > near2 : m = m + 2 : ElseIf d > near1 : m = m + 1 : EndIf
+    EndIf
+    show[k * 32 + i] = 0
+    If LpmT3dVisible(@frustum[0], #OBJECTS + i * $80, mesh[m])
+      show[k * 32 + i] = m + 1
+      n_tris = n_tris + meshTris[m]
+      If thingKind[i] >= 2 : n_tris = n_tris + meshTris[5] : EndIf
+    EndIf
+  Next
+EndProcedure
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i = LpmCpuCount(), f.d
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the round
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  ElseIf auto And wantFocus > 0.0                    ; a lens that hunts softly: a fifth of the way a picture
+    f = 1.0 / focus
+    focus = 1.0 / (f + (wantFocus - f) * 0.2)
+  EndIf
+  seconds = seconds + 0.05
+  Load()
+  Look(k)
+  n_focus = focus : n_q = AsQ(focus) : n_k = LpmT3dTrunc(aperture * 65536.0)
+  n_view = view : n_rounds = rounds : n_auto = auto
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+Procedure Result()
+  Protected k.i, n.i, a.i
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, LpmMeshError()) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs) : PokeL(#OUT + $20, t_pictures)
+  PokeL(#OUT + $24, late)
+  For k = 0 To 7
+    n = counted[k] : If n = 0 : n = 1 : EndIf
+    a = #OUT + $28 + k * 8 : If k = 7 : a = #OUT + $70 : EndIf
+    PokeL(a, sum[k] / n) : PokeL(a + 4, most[k])
+  Next
+  PokeL(#OUT + $60, t_detail) : PokeL(#OUT + $64, t_short) : PokeL(#OUT + $68, t_views) : PokeL(#OUT + $6C, LpmDisplayFrames() - t_fields)
+  PokeL(#OUT + $78, t_least) : PokeL(#OUT + $7C, t_fill)
+  If steps = #ALL_STEPS : PokeL(#OUT, $444F4631) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("DEPTHOFFIELD DONE")
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure Note(k.i, v.i)
+  counted[k] = counted[k] + 1 : sum[k] = sum[k] + v
+  If v > most[k] : most[k] = v : EndIf
+EndProcedure
+
+; The picture before has ended: its times.
+;   cpuUs    what the CPU did for it, its waits for the RSP and the RDP left out
+;   wholeUs  from the start of its sending until the CPU and the RDP were both done: what must fit in #PACE fields
+Procedure Ended()
+  Protected t.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt) : t = Us(drawnAt - startAt)
+  If t > wholeUs : wholeUs = t : EndIf
+  If s_round
+    t_pictures = t_pictures + 1
+    If picture > 2 And LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+    If s_view <> 1 : Note(0, readUs) : Note(1, blurUs) : Note(2, mixUs) : Note(5, sceneUs) : Note(7, geoUs) : EndIf
+    Note(3, wholeUs) : Note(4, cpuUs) : Note(6, s_tris)
+    If detail < t_detail : t_detail = detail : EndIf
+    If s_rounds < #ROUNDS : t_short = t_short + 1 : EndIf
+    If s_rounds < t_least : t_least = s_rounds : EndIf
+    t_fill = t_fill + s_fill
+    t_views = t_views | (1 << s_view)
+  EndIf
+  If t_end And picture = t_end : Result() : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The lines of text, below the scene; the times in them are the picture's before.
+Procedure HeadUp()
+  Protected a.s, shown.i = late
+  If shown > 9999 : shown = 9999 : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeFill(LpmRgb16(12, 16, 40))
+  LpmRdpFillRect(0, #LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1Depth of field^0" : ElseIf s_view = 1 : a = "^1Without it^0" : ElseIf s_view = 2 : a = "^1Circles of confusion^0" : Else : a = "^1Without | with^0" : EndIf
+  a = a + "   focus " + Tenth(LpmT3dTrunc(s_focus * 10.0))
+  If s_auto : a = a + " auto" : EndIf
+  LpmTextPrint(small, 20, 193, a + "   aperture " + Tenth(LpmT3dTrunc(aperture * 10.0)))
+  If s_view = 1
+    a = "the lens is off"
+  Else
+    a = "Z read " + Tenth(readUs / 100) + "   blur " + Tenth(blurUs / 100) + "   mix " + Tenth(mixUs / 100)
+  EndIf
+  LpmTextPrint(small, 20, 206, a + "   picture " + Tenth(wholeUs / 100) + " ms")
+  LpmTextPrint(small, 20, 219, Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(shown) + "   CPU " + Tenth(cpuUs / 100) + " ms   triangles " + Str(s_tris))
+EndProcedure
+
+Procedure Draw(fr.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, fr, ob, mesh[m]) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; The scene. The hall is behind everything and has no depth of its own: it stays at the Z buffer's far value. The shadows lie on
+; the table and are drawn over it before anything stands there, so they need no depth either.
+Procedure Scene(k.i)
+  Protected fr.i = #FRAMES + k * $1000, i.i, m.i, h.i
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmT3dTexture(0)
+  LpmT3dRdpFlush(rq)
+  Draw(fr, #STILL, 2)                                ; the wall, and before it the windows and the lamps
+  Draw(fr, #STILL, 3)
+  If LpmRdpLoadPalette(#PALETTE, 0, 16) = 0 : drawErrs = drawErrs + 1 : EndIf
+  h = LpmRdpLoadTexture(#BOARD, 64, 64, #LPM_TEX_CI4 | #LPM_TEX_WRAP)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  Draw(fr, #STILL, 0)
+  h = LpmRdpLoadTexture(#SHADOW, 32, 32, #LPM_TEX_IA16)
+  LpmRdpMode3D(1, 1, 1)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  Draw(fr, #STILL, 1)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To things - 1
+    m = show[k * 32 + i]
+    If m
+      Draw(fr + $400 + (thingKind[i] & 1) * $400, #OBJECTS + i * $80, m - 1)
+      If thingKind[i] >= 2 : Draw(fr, #OBJECTS + i * $80, 5) : EndIf       ; a lantern's glass has its own light
+    EndIf
+  Next
+EndProcedure
+
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, target.i, t.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_q = n_q : s_k = n_k : s_focus = n_focus : s_view = n_view : s_tris = n_tris : s_round = n_round : s_rounds = n_rounds : s_auto = n_auto : s_fill = n_fill
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpAttach(fb)
+  LpmRdpAttachTarget(fb, 320, #LINES, 16, 320)       ; the scene's part of it, with an end of its own: the lens reads it
+  If s_fill
+    LpmRdpModeFill(LpmRgb16(16, 24, 56))
+    LpmRdpFillRect(0, 0, 320, #LINES)
+  EndIf
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  Scene(k)
+  geoFence = LpmRspqFence()
+  target = LpmRdpDetachTarget()
+  sent = sent + 1                                    ; the target's end counts as one more SYNC_FULL
+  Prepare()
+  HeadUp()
+  If s_view <> 1
+    Lens(target, fb)
+  Else                                               ; the text cannot go to the RDP before the scene has ended: no work of the CPU's
+    t = LpmCpuCount()
+    LpmRdpTargetDone(target)
+    waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  EndIf
+  If s_view = 3                                      ; the line between the halves
+    LpmRdpModeFill(LpmRgb16(255, 208, 64)) : LpmRdpFillRect(160, 0, 161, #LINES)
+  EndIf
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card: two pages, #CARD pictures each; a button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i, on.i
+  For page = 0 To 1
+    on = 0
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: depth of field")
+        LpmTextDraw(@cardA[0], 16, 40)
+      Else
+        LpmTextPrint(title, 160, 13, "Where it comes from")
+        LpmTextDraw(@cardB[0], 16, 48)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : on = 1 : EndIf
+      If on : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #ZBUFFER, $A0600000, $A07FF000)     ; (the second pool is never used at this picture size)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, #LINES)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 192.0, #NEAR * #SQ, #FAR * #SQ)
+  Ran(3, LoadScene())
+  Ran(4, LoadFile(4, #BOARD, $2000))
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "^1The table^0: what the lens is focused on is sharp, what is nearer or farther is soft." + nl + "^1The Z buffer^0: the RSP reads every pixel's depth from it and works out how large the lens would draw that point: its circle of confusion." + nl + "^1The blur^0: the RSP makes the finished picture small and blurs it in two strengths." + nl + "^1The mix^0: each pixel is mixed from the sharp picture and the two blurred ones as its circle says." + nl + "^1By hand^0: stick up, down: focus. L, R: aperture. B: autofocus. A or Z: the view.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The lens model^0: Michael Potmesil and Indranil Chakravarty, " + q + "A lens and aperture camera model for synthetic image generation" + q + ", 1981." + nl + nl + "The post-process form - blurring the finished picture by its depth - is common practice." + nl + nl + "^1The font^0: Lato, under the SIL Open Font License.")
+  Ran(5, Bool(n <> 0 And k <> 0))
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("DEPTHOFFIELD: steps " + Str(steps) + ", font " + Str(LpmFontError()) + ", mesh " + Str(LpmMeshError()) + ", t3d " + Str(LpmT3dError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: pictures from the stop before; the eye, the point looked at and the point in focus, x y z in hundredths of a
+; square: x to the right, z towards the viewer, the table from z 400 to -2800. A 0 for the pictures ends it.
+stops:
+  Data.l 1, 190, 310, 500, -30, 70, -800, 90, 100, 40             ; the start: the ivory knight sharp, all behind it soft
+  Data.l 50, 180, 308, 490, -30, 70, -800, 90, 100, 40
+  Data.l 130, 160, 300, 460, -30, 75, -850, -50, 100, -2250       ; the focus goes down the whole table to the red queen
+  Data.l 50, 150, 298, 450, -30, 75, -860, -50, 100, -2250
+  Data.l 100, 150, 295, 440, -20, 80, -860, 150, 120, -450        ; back to the red king
+  Data.l 110, -260, 240, 100, 80, 90, -1100, -60, 120, -550       ; to the left side: the ivory bishop
+  Data.l 90, -250, 236, 90, 80, 90, -1100, 50, 120, -850          ; the ivory queen behind it
+  Data.l 90, -240, 240, 80, 80, 90, -1100, 140, 120, -1550        ; the ivory king, farther
+  Data.l 100, 30, 520, -100, 0, 30, -1400, -250, 90, -750         ; up over the table: the rook in front
+  Data.l 90, 30, 510, -120, 0, 30, -1400, -240, 90, -2400         ; and to its end
+  Data.l 60, 160, 420, -750, 0, 50, -1500, 140, 100, -1550        ; forward, high enough for the queen: the ivory king
+  Data.l 70, 160, 150, -1060, -100, 100, -2000, 50, 90, -1250    ; down among the pieces: the red knight close by
+  Data.l 80, 160, 150, -1070, -100, 100, -2000, -50, 90, -1850    ; the pawn behind
+  Data.l 60, 160, 420, -750, 0, 50, -1400, -150, 100, -1450       ; up again: the red bishop
+  Data.l 90, 190, 310, 500, -30, 70, -800, 90, 100, 40            ; and back to the start
+  Data.l 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+; The views: from this picture of the tour on, this one.
+marks:
+  Data.l 0, 0, 350, 1, 400, 2, 480, 3, 640, 0, $7FFFFFFF, 0
+EndDataSection
+
+Main()

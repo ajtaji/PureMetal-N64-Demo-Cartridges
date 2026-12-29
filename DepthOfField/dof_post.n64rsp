@@ -1,0 +1,952 @@
+; ======================================================================
+;  dof_post.n64rsp - depth of field on the RSP: the Z buffer read, the picture blurred, the two mixed
+; ======================================================================
+;  FOUR COMMANDS, in this order, when the RDP has finished the picture (physical addresses all):
+;    #DOF_CMD_READ   0 the Z buffer, 1 the circles' picture, 2 the focus, 3 the aperture             DofRead
+;    #DOF_CMD_SMALL  0 the picture, 1 the circles' picture, 2 the small picture                      DofSmall
+;    #DOF_CMD_BLUR   0 from, 1 to, 2 the step (1 or 2 texels), 3: 0 across, 1 down                   DofSmall, dofb
+;    #DOF_CMD_MIX    0 the picture, 1 the circles' picture, 2 the light blur, 3 the wide blur,
+;                    4 the first of the four columns of 80 pixels, 5 how many, 6: 1 shows the circles     DofMix
+;
+;  THE PICTURE is 320 x 192: the screen's 48 lines below it are the text's, which the RDP writes while the RSP does this.
+;
+;  THE Z WORD. The RDP keeps 18 bits of depth, 0 at the near plane and 262,143 at the far one, as a floating number in 16 bits:
+;      bit 15 14 13   e, the exponent
+;      bit 12 .. 2    m, the mantissa, 11 bits
+;      bit 1 0        the upper two of the four bits of dz, the pixel's change of depth (the lower two are in the memory's
+;                     ninth bits, which only the RDP sees)
+;      depth = 262144 - (262144 >> e) + (m << (6 - e))          and for e = 7 the shift is 0, as for e = 6
+;  so each step of e halves what is left to the far plane, and the numbers are the finer the farther away.
+;  Seen from the far plane it is simple: 262144 - depth = (262144 >> e) x (1 - m / 4096). DofRead works that out in 16,384ths, eight
+;  pixels at a time: q = (4096 - m) x 4, then q / 16 where bit 15 is set, q / 4 where bit 14 is, q / 2 where bit 13 is. (e = 7,
+;  the last 128th of the range, is read with half its mantissa: a mistake of less than a 256th of the range, at the far plane.)
+;
+;  THE CIRCLE OF CONFUSION. A thin lens focused at distance d draws a point at distance w as a disc whose size goes with
+;  |1/d - 1/w| (Potmesil and Chakravarty 1981). With a perspective projection the depth in the Z buffer goes with 1/w as well: q is
+;  a constant times 1/w, less a constant. So the size of the disc IS the difference of two q, the pixel's and the focus's, times
+;  the aperture: no distance is ever worked out and nothing is divided.
+;  The circles' picture has one signed byte a pixel: 0 sharp, + nearer than the focus, - farther, 127 the largest circle.
+;
+;  THE SMALL PICTURES are 84 x 49 texels of 4 bytes, 336 bytes a line: 80 x 48 a quarter of the size, the last column and the last
+;  line repeated for the mix. Red, green, blue; the fourth byte is how much NEARER than the focus the place is, blurred with the
+;  colours: so the blur of a near thing reaches over its edge onto what is sharp behind it.
+;  Texel k's middle lies between the pixels 4k - 1 and 4k, so that a group of eight pixels starts at a texel.
+;
+;  THE MIX. out = sharp x cs + light x (cl0, cl1) + wide x (cw0, cw1): the small pictures are stretched (0 and 1: the texel on the
+;  left and on the right) and mixed in one sum of products. The weights come from the circle: up to a third of its range sharp
+;  turns into the light blur, from there on the light one into the wide one. Then an ordered dither and the 5 bits.
+;
+;  VECTORS: a colour of 5 bits stands at bits 14 to 10 of an element, one of 8 bits at bits 14 to 7 (luv's own place): one scale.
+;  THE DMA ENGINE runs one transfer and holds one more. When its FULL bit is clear, only the transfer queued last can still be
+;  running: that is how DofRead and DofMix wait for the lines that come in without waiting for those that go out.
+;  They use at, gp, k0, k1, v0, t0-t3, t8, t9, a4-a7 and the vector registers; s0-s7 and ra are kept in the scratch at 2512.
+; ======================================================================
+
+; DofRead: 192 lines, 320 words in, 320 bytes out. SCRATCH: 0 and 640 two lines of the Z buffer, the one worked on and the one
+; coming in; 1280 and 1600 two lines of circles, the one written and the one going out; 1920 the focus and the aperture.
+; Argument 2: the focus as q; argument 3: MINUS the aperture, 16.16 (the sum runs with minus q: it saves a register).
+#RSP_SEGMENT_DofRead = #DOF_SEG_READ
+ProcedureNaked DofRead()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+
+    addiu t0, zero, dof_k_read
+    lqv $v20[0], 0(t0)                      ; [0] the mantissa's bits [1] 16384, and a quarter [2] a 16th [3] a half [4] 2
+    addiu t0, zero, global_rspq_scratch+1920
+    lw t1, global_rspqarg+8(zero)
+    lw t2, global_rspqarg+12(zero)
+    sw t1, 0(t0)
+    sw t2, 4(t0)
+    lqv $v21[0], 0(t0)                      ; [1] the focus's q [2] [3] minus the aperture, whole and fraction
+    vxor $v31, $v31, $v31
+
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    addiu s2, zero, 191                     ; lines after this one
+    addiu s3, zero, global_rspq_scratch
+    addiu s4, zero, global_rspq_scratch+640
+    addiu s5, zero, global_rspq_scratch+1280
+    addiu s6, zero, global_rspq_scratch+1600
+    addu k0, s3, zero
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 639
+
+dofr_row:
+    blez s2, dofr_nopre
+    addiu s0, s0, 640
+    addu k0, s4, zero
+    addu k1, s0, zero
+    jal rspqk_dma_in_async                  ; the next line
+    addiu v0, zero, 639
+dofr_nopre:
+    addu t0, s3, zero
+    addu t1, s5, zero
+    addiu a4, zero, 10
+    lqv $v0[0], 0(t0)
+    lqv $v1[0], 16(t0)
+    lqv $v2[0], 32(t0)
+    lqv $v3[0], 48(t0)
+    nop
+dofr_px:                                    ; 32 pixels: $v0-3 the words, $v4-7 minus q, $v8-11 minus q made smaller
+    vand $v8, $v0, $v20[0]
+    vand $v9, $v1, $v20[0]
+    vand $v10, $v2, $v20[0]
+    vand $v11, $v3, $v20[0]
+    vsub $v4, $v8, $v20[1]                  ; m x 4 - 16384
+    vsub $v5, $v9, $v20[1]
+    vsub $v6, $v10, $v20[1]
+    vsub $v7, $v11, $v20[1]
+    vmudm $v8, $v4, $v20[2]
+    vmudm $v9, $v5, $v20[2]
+    vmudm $v10, $v6, $v20[2]
+    vmudm $v11, $v7, $v20[2]
+    vlt $v30, $v0, $v31                     ; bit 15: a 16th of it
+    vmrg $v4, $v8, $v4
+    vlt $v30, $v1, $v31
+    vmrg $v5, $v9, $v5
+    vlt $v30, $v2, $v31
+    vmrg $v6, $v10, $v6
+    vlt $v30, $v3, $v31
+    vmrg $v7, $v11, $v7
+    vmudn $v0, $v0, $v20[4]
+    vmudn $v1, $v1, $v20[4]
+    vmudn $v2, $v2, $v20[4]
+    vmudn $v3, $v3, $v20[4]
+    vmudm $v8, $v4, $v20[1]
+    vmudm $v9, $v5, $v20[1]
+    vmudm $v10, $v6, $v20[1]
+    vmudm $v11, $v7, $v20[1]
+    vlt $v30, $v0, $v31                     ; bit 14: a quarter
+    vmrg $v4, $v8, $v4
+    vlt $v30, $v1, $v31
+    vmrg $v5, $v9, $v5
+    vlt $v30, $v2, $v31
+    vmrg $v6, $v10, $v6
+    vlt $v30, $v3, $v31
+    vmrg $v7, $v11, $v7
+    vmudn $v0, $v0, $v20[4]
+    vmudn $v1, $v1, $v20[4]
+    vmudn $v2, $v2, $v20[4]
+    vmudn $v3, $v3, $v20[4]
+    vmudm $v8, $v4, $v20[3]
+    vmudm $v9, $v5, $v20[3]
+    vmudm $v10, $v6, $v20[3]
+    vmudm $v11, $v7, $v20[3]
+    vlt $v30, $v0, $v31                     ; bit 13: half
+    lqv $v0[0], 64(t0)                      ; (the next 32 pixels' words)
+    vmrg $v4, $v8, $v4
+    vlt $v30, $v1, $v31
+    lqv $v1[0], 80(t0)
+    vmrg $v5, $v9, $v5
+    vlt $v30, $v2, $v31
+    lqv $v2[0], 96(t0)
+    vmrg $v6, $v10, $v6
+    vlt $v30, $v3, $v31
+    lqv $v3[0], 112(t0)
+    vmrg $v7, $v11, $v7
+    vadd $v4, $v4, $v21[1]                  ; the focus's q less the pixel's
+    addiu t0, t0, 64
+    vadd $v5, $v5, $v21[1]
+    vadd $v6, $v6, $v21[1]
+    vadd $v7, $v7, $v21[1]
+    addiu a4, a4, -1
+    vmudm $v8, $v4, $v21[3]                 ; times minus the aperture, held to 16 bits
+    vmadh $v8, $v4, $v21[2]
+    vmudm $v9, $v5, $v21[3]
+    vmadh $v9, $v5, $v21[2]
+    vmudm $v10, $v6, $v21[3]
+    vmadh $v10, $v6, $v21[2]
+    spv $v8[0], 0(t1)                       ; the upper byte of each
+    vmudm $v11, $v7, $v21[3]
+    spv $v9[0], 8(t1)
+    vmadh $v11, $v7, $v21[2]
+    spv $v10[0], 16(t1)
+    addiu t1, t1, 32
+    nop
+    bne a4, zero, dofr_px
+    spv $v11[0], -8(t1)
+
+    addu k0, s5, zero
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 319
+dofr_wait:
+    mfc0 at, $5                             ; FULL clear: the next line is here
+    bne at, zero, dofr_wait
+    nop
+    addu t0, s3, zero
+    addu s3, s4, zero
+    addu s4, t0, zero
+    addu t0, s5, zero
+    addu s5, s6, zero
+    addu s6, t0, zero
+    addiu s2, s2, -1
+    bgez s2, dofr_row
+    addiu s1, s1, 320
+
+    jal rspqk_dma_idle
+    nop
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+.data
+.align 16
+dof_k_read:
+    .half 0x1FFC, 0x4000, 0x1000, 0x8000, 2, 0, 0, 0
+.text
+  EndASM
+EndProcedure
+
+; DofSmall: each texel the mean of 4 x 2 pixels, the lines 4k - 1 and 4k (above the picture: line 0 twice), the pixels 4k - 2 to
+; 4k + 1. Its fourth byte the mean of the same circles, those nearer than the focus.
+; SCRATCH: 8 and 664 the two lines of the picture, 1320 and 1656 of the circles, each with room before it for its first pixel
+; again; 1984 the line of texels.
+#RSP_SEGMENT_DofSmall = #DOF_SEG_BLUR
+ProcedureNaked DofSmall()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    vxor $v31, $v31, $v31
+    vnor $v30, $v31, $v31                   ; -1 in each element
+    lw t0, global_rspq_id(zero)
+    addiu t1, zero, 34                      ; #DOF_CMD_BLUR
+    beq t0, t1, dofb_entry
+    nop
+
+    addiu t0, zero, dof_k_small
+    lqv $v20[0], 0(t0)                      ; [0] a half [1] 16 [2] 512 [3] 5 bits [4] -64
+    addiu t0, zero, dof_k_eighth
+    ldv $v27[0], 0(t0)                      ; an eighth in the elements 3 and 7: the circle's
+    ldv $v27[8], 0(t0)
+    addiu t0, t0, 2                         ; (the elements one to the left)
+    ldv $v26[0], 0(t0)                      ; in 2 and 6: blue's
+    ldv $v26[8], 0(t0)
+    addiu t0, t0, 2
+    ldv $v25[0], 0(t0)                      ; green's
+    ldv $v25[8], 0(t0)
+    addiu t0, t0, 2
+    ldv $v24[0], 0(t0)                      ; red's
+    ldv $v24[8], 0(t0)
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    lw s2, global_rspqarg+8(zero)
+    addiu s3, zero, 48
+    addu s4, zero, zero                     ; the way to the line before: none for the first
+    addu s5, zero, zero
+
+dofs_row:
+    addiu k0, zero, global_rspq_scratch+8
+    addu k1, s0, s4
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+    addiu k0, zero, global_rspq_scratch+664
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+    addiu k0, zero, global_rspq_scratch+1320
+    addu k1, s1, s5
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+    addiu k0, zero, global_rspq_scratch+1656
+    addu k1, s1, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 319
+
+    addiu t0, zero, global_rspq_scratch+8
+    addiu t1, zero, global_rspq_scratch+664
+    addiu t2, zero, global_rspq_scratch+1320
+    addiu t3, zero, global_rspq_scratch+1656
+    lhu a5, 0(t0)                           ; the first pixel twice more, to its left
+    lhu a6, 0(t1)
+    lbu a7, 0(t2)
+    lbu t8, 0(t3)
+    sh a5, -4(t0)
+    sh a5, -2(t0)
+    sh a6, -4(t1)
+    sh a6, -2(t1)
+    sb a7, -2(t2)
+    sb a7, -1(t2)
+    sb t8, -2(t3)
+    sb t8, -1(t3)
+    addiu t0, t0, -4                        ; from there on
+    addiu t1, t1, -4
+    addiu t2, t2, -2
+    addiu t3, t3, -2
+    addiu t9, zero, global_rspq_scratch+1984
+    addiu a4, zero, 40
+dofs_px:                                    ; 8 pixels of both lines: 2 texels
+    ldv $v0[0], 0(t0)
+    ldv $v0[8], 8(t0)
+    ldv $v1[0], 0(t1)
+    ldv $v1[8], 8(t1)
+    lpv $v2[0], 0(t2)
+    lpv $v3[0], 0(t3)
+    vmudl $v4, $v0, $v20[0]                 ; red to bits 14 - 10
+    addiu t0, t0, 16
+    vmudn $v5, $v0, $v20[1]                 ; green
+    addiu t1, t1, 16
+    vmudn $v6, $v0, $v20[2]                 ; blue
+    addiu t2, t2, 8
+    vmudl $v8, $v1, $v20[0]
+    addiu t3, t3, 8
+    vmudn $v9, $v1, $v20[1]
+    addiu a4, a4, -1
+    vmudn $v10, $v1, $v20[2]
+    vand $v4, $v4, $v20[3]
+    vand $v5, $v5, $v20[3]
+    vand $v6, $v6, $v20[3]
+    vand $v8, $v8, $v20[3]
+    vand $v9, $v9, $v20[3]
+    vand $v10, $v10, $v20[3]
+    vge $v7, $v2, $v31                      ; the nearer ones
+    vge $v11, $v3, $v31
+    vmudh $v12, $v30, $v20[4]               ; half a step of suv's
+    vmadm $v12, $v24, $v4[0h]
+    vmadm $v12, $v24, $v4[1h]
+    vmadm $v12, $v24, $v4[2h]
+    vmadm $v12, $v24, $v4[3h]
+    vmadm $v12, $v24, $v8[0h]
+    vmadm $v12, $v24, $v8[1h]
+    vmadm $v12, $v24, $v8[2h]
+    vmadm $v12, $v24, $v8[3h]
+    vmadm $v12, $v25, $v5[0h]
+    vmadm $v12, $v25, $v5[1h]
+    vmadm $v12, $v25, $v5[2h]
+    vmadm $v12, $v25, $v5[3h]
+    vmadm $v12, $v25, $v9[0h]
+    vmadm $v12, $v25, $v9[1h]
+    vmadm $v12, $v25, $v9[2h]
+    vmadm $v12, $v25, $v9[3h]
+    vmadm $v12, $v26, $v6[0h]
+    vmadm $v12, $v26, $v6[1h]
+    vmadm $v12, $v26, $v6[2h]
+    vmadm $v12, $v26, $v6[3h]
+    vmadm $v12, $v26, $v10[0h]
+    vmadm $v12, $v26, $v10[1h]
+    vmadm $v12, $v26, $v10[2h]
+    vmadm $v12, $v26, $v10[3h]
+    vmadm $v12, $v27, $v7[0h]
+    vmadm $v12, $v27, $v7[1h]
+    vmadm $v12, $v27, $v7[2h]
+    vmadm $v12, $v27, $v7[3h]
+    vmadm $v12, $v27, $v11[0h]
+    vmadm $v12, $v27, $v11[1h]
+    vmadm $v12, $v27, $v11[2h]
+    vmadm $v12, $v27, $v11[3h]
+    addiu t9, t9, 8
+    bne a4, zero, dofs_px
+    suv $v12[0], -8(t9)
+
+    addiu k0, zero, global_rspq_scratch+1984
+    addu k1, s2, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 319
+    addiu s4, zero, -640
+    addiu s5, zero, -320
+    addiu s0, s0, 2560
+    addiu s1, s1, 1280
+    addiu s3, s3, -1
+    bne s3, zero, dofs_row
+    addiu s2, s2, 336
+    j dofb_end
+    nop
+
+; ---- one blur of a small picture, weights 1 4 6 4 1 of 16, the five texels a step apart. ACROSS: the line lies at 16 with its
+; first and last texels repeated on both sides. DOWN: the five lines at 0, 336, 672, 1008, 1344, those outside the picture its first
+; or last; the last column and the last line go out repeated. 1680 the line that goes out. s3 the line, s4 the step, s5 the way.
+dofb_entry:
+    addiu t0, zero, dof_k_blur
+    lqv $v20[0], 0(t0)                      ; [0] 1/16 [1] 4/16 [2] 6/16 [3] -64
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    lw s4, global_rspqarg+8(zero)
+    lw s5, global_rspqarg+12(zero)
+    addu s3, zero, zero
+
+dofb_row:
+    bne s5, zero, dofb_down
+    addiu k0, zero, global_rspq_scratch+16
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 319
+    addiu t2, zero, global_rspq_scratch+16
+    lw t0, 0(t2)
+    lw t1, 316(t2)
+    sw t0, -16(t2)
+    sw t0, -12(t2)
+    sw t0, -8(t2)
+    sw t0, -4(t2)
+    sw t1, 320(t2)
+    sw t1, 324(t2)
+    sw t1, 328(t2)
+    sw t1, 332(t2)
+    sll a5, s4, 2
+    sll a6, s4, 3
+    subu t1, t2, a5
+    subu t0, t2, a6
+    addu t3, t2, a5
+    addu t8, t2, a6
+    b dofb_go
+    nop
+
+dofb_down:
+    addu a5, s4, s4
+    subu a5, s3, a5                         ; the first of the five lines
+    addiu a6, zero, 5
+    addiu a7, zero, global_rspq_scratch
+dofb_in:
+    addu t0, a5, zero
+    bgez t0, dofb_in1
+    slti at, t0, 48
+    addu t0, zero, zero
+dofb_in1:
+    bne at, zero, dofb_in2
+    sll t1, t0, 8
+    addiu t0, zero, 47
+    sll t1, t0, 8
+dofb_in2:
+    sll t2, t0, 6
+    addu t1, t1, t2
+    sll t2, t0, 4
+    addu t1, t1, t2                         ; line x 336
+    addu k1, s0, t1
+    addu k0, a7, zero
+    addiu v0, zero, 319
+    jal rspqk_dma_in_async
+    addiu a6, a6, -1
+    addu a5, a5, s4
+    bne a6, zero, dofb_in
+    addiu a7, a7, 336
+    jal rspqk_dma_idle
+    nop
+    addiu t0, zero, global_rspq_scratch
+    addiu t1, zero, global_rspq_scratch+336
+    addiu t2, zero, global_rspq_scratch+672
+    addiu t3, zero, global_rspq_scratch+1008
+    addiu t8, zero, global_rspq_scratch+1344
+
+dofb_go:
+    addiu t9, zero, global_rspq_scratch+1680
+    addiu a4, zero, 20
+dofb_px:                                    ; 4 texels
+    luv $v0[0], 0(t0)
+    luv $v1[0], 0(t1)
+    luv $v2[0], 0(t2)
+    luv $v3[0], 0(t3)
+    luv $v4[0], 0(t8)
+    luv $v5[0], 8(t0)
+    vmudh $v12, $v30, $v20[3]
+    luv $v6[0], 8(t1)
+    vmadm $v12, $v0, $v20[0]
+    luv $v7[0], 8(t2)
+    vmadm $v12, $v1, $v20[1]
+    luv $v8[0], 8(t3)
+    vmadm $v12, $v2, $v20[2]
+    luv $v9[0], 8(t8)
+    vmadm $v12, $v3, $v20[1]
+    addiu t0, t0, 16
+    vmadm $v12, $v4, $v20[0]
+    addiu t1, t1, 16
+    vmudh $v13, $v30, $v20[3]
+    addiu t2, t2, 16
+    vmadm $v13, $v5, $v20[0]
+    addiu t3, t3, 16
+    vmadm $v13, $v6, $v20[1]
+    addiu t8, t8, 16
+    vmadm $v13, $v7, $v20[2]
+    suv $v12[0], 0(t9)
+    vmadm $v13, $v8, $v20[1]
+    addiu a4, a4, -1
+    vmadm $v13, $v9, $v20[0]
+    addiu t9, t9, 16
+    bne a4, zero, dofb_px
+    suv $v13[0], -8(t9)
+
+    lw t0, -4(t9)                           ; the last texel four times more (the line is 84 long)
+    sw t0, 0(t9)
+    sw t0, 4(t9)
+    sw t0, 8(t9)
+    sw t0, 12(t9)
+    addiu k0, zero, global_rspq_scratch+1680
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 335
+    beq s5, zero, dofb_next                 ; across: the way in goes on by a line
+    nop
+    addiu s0, s0, -336                      ; down: it stays
+dofb_next:
+    addiu s0, s0, 336
+    addiu s1, s1, 336
+    addiu s3, s3, 1
+    slti at, s3, 48
+    bne at, zero, dofb_row
+    nop
+    addiu k0, zero, global_rspq_scratch+1680
+    addu k1, s1, zero
+    jal rspqk_dma_out_async                 ; the last line once more
+    addiu v0, zero, 335
+
+dofb_end:
+    jal rspqk_dma_idle
+    nop
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+.data
+.align 16
+dof_k_small:
+    .half 0x8000, 16, 512, 0x7C00, -64, 0, 0, 0
+dof_k_blur:
+    .half 4096, 16384, 24576, -64
+dof_k_eighth:
+    .half 0, 0, 0, 0x2000, 0, 0, 0, 0
+.text
+  EndASM
+EndProcedure
+
+; DofMix: a column of 80 pixels at a time, two lines a block, 96 blocks down.
+; SCRATCH: 0 and 320 two blocks of the picture, the one worked on (it is written in its place) and the one coming in; 640 and 800
+; two blocks of circles; 960 two lines of 22 texels of the light blur, 1136 of the wide one; 1312 the light blur stretched down to
+; this line of pixels (22 texels of 8 bytes), 1488 its step from line to line; 1664 and 1840 the same of the wide one; 2016 the constants.
+; Four lines of pixels lie between two lines of texels, at 1/8, 3/8, 5/8 and 7/8 of the way.
+; s0 the picture, s1 the circles, s2 the light blur, s3 the wide one, s4 the block, s5 and t9 the picture's two blocks, s6 and a7 the
+; circles', s7 columns to go; t0 - t3 the pixels, the circles, the light and the wide line; a6 the line of the block.
+#RSP_SEGMENT_DofMix = #DOF_SEG_MIX
+ProcedureNaked DofMix()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    vxor $v31, $v31, $v31
+    vnor $v30, $v31, $v31                   ; -1 in each element
+    ; the constants, written into the scratch at 2016: the RSP's memory for data has no room left for them
+    addiu t0, zero, global_rspq_scratch+2016
+    ConstU32 t1, 0x80000010                 ; [0] a half [1] 16 [2] 512 [3] 5 bits [4] a 16th [5] a 512th [6] 2 [7] 1
+    sw t1, 0(t0)
+    ConstU32 t1, 0x02007C00
+    sw t1, 4(t0)
+    ConstU32 t1, 0x10000080
+    sw t1, 8(t0)
+    ConstU32 t1, 0x00020001
+    sw t1, 12(t0)
+    ConstU32 t1, 0x06662CCD                 ; [0] [1] where the two weights start [2] [3] how fast they grow [4] 1/8 [5] 1/4 [6] the view's half
+    sw t1, 16(t0)
+    ConstU32 t1, 0x00040002
+    sw t1, 20(t0)
+    ConstU32 t1, 0x20004000
+    sw t1, 24(t0)
+    ConstU32 t1, 0x80000000
+    sw t1, 28(t0)
+    ConstU32 t1, 0x10003000                 ; how far each of four pixels is from its left texel, 32768ths
+    sw t1, 32(t0)
+    ConstU32 t1, 0x50007000
+    sw t1, 36(t0)
+    ConstU32 t1, 0x00200220                 ; the dither's four lines
+    sw t1, 40(t0)
+    ConstU32 t1, 0x00A002A0
+    sw t1, 44(t0)
+    ConstU32 t1, 0x03200120
+    sw t1, 48(t0)
+    ConstU32 t1, 0x03A001A0
+    sw t1, 52(t0)
+    ConstU32 t1, 0x00E002E0
+    sw t1, 56(t0)
+    ConstU32 t1, 0x00600260
+    sw t1, 60(t0)
+    ConstU32 t1, 0x03E001E0
+    sw t1, 64(t0)
+    ConstU32 t1, 0x03600160
+    sw t1, 68(t0)
+    lqv $v27[0], 0(t0)
+    lqv $v28[0], 16(t0)
+    ldv $v25[0], 32(t0)
+    ldv $v25[8], 32(t0)
+    vmudh $v29, $v30, $v27[0]               ; 32767 in each element
+    nop
+    nop
+    nop
+    vsub $v26, $v29, $v25                   ; and from its right one
+    lw s7, global_rspqarg+20(zero)
+    blez s7, dofm_out
+    nop
+
+dofm_column:
+    lw t1, global_rspqarg+16(zero)          ; this column
+    addiu t2, t1, 1
+    sw t2, global_rspqarg+16(zero)
+    sll t2, t1, 6
+    sll t3, t1, 4
+    addu t2, t2, t3                         ; x 80
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    lw s2, global_rspqarg+8(zero)
+    lw s3, global_rspqarg+12(zero)
+    addu s0, s0, t2
+    addu s0, s0, t2
+    addu s1, s1, t2
+    addu s2, s2, t2
+    addu s3, s3, t2
+    addiu s5, zero, global_rspq_scratch
+    addiu t9, zero, global_rspq_scratch+320
+    addiu s6, zero, global_rspq_scratch+640
+    addiu a7, zero, global_rspq_scratch+800
+    addu s4, zero, zero
+    addu k0, s5, zero
+    addu k1, s0, zero
+    ConstU32 v0, 0x1E00109F                 ; 2 lines of 160 bytes, 640 apart
+    jal rspqk_dma_in_async
+    nop
+    addu k0, s6, zero
+    addu k1, s1, zero
+    ConstU32 v0, 0x0F00104F                 ; 2 lines of 80 bytes, 320 apart
+    jal rspqk_dma_in_async
+    nop
+    addiu k0, zero, global_rspq_scratch+960
+    addu k1, s2, zero
+    ConstU32 v0, 0x0F801057                 ; 2 lines of 88 bytes, 336 apart
+    jal rspqk_dma_in_async
+    nop
+    addiu k0, zero, global_rspq_scratch+1136
+    addu k1, s3, zero
+    jal rspqk_dma_in
+    nop
+
+dofm_block:
+    andi at, s4, 1
+    bne at, zero, dofm_odd
+    addiu t0, zero, global_rspq_scratch+960
+    ; a new pair of texel lines: this line of pixels lies an eighth of the way down, the next ones a quarter each
+    addiu t1, zero, global_rspq_scratch+1312
+    addiu a5, zero, 2
+dofm_image:
+    addiu a4, zero, 11
+dofm_grow:
+    luv $v0[0], 0(t0)
+    luv $v1[0], 88(t0)
+    addiu t0, t0, 8
+    addiu a4, a4, -1
+    addiu t1, t1, 16
+    vsub $v2, $v1, $v0
+    vmudm $v3, $v2, $v28[4]
+    vmudm $v4, $v2, $v28[5]
+    vadd $v3, $v0, $v3
+    sqv $v4[0], 160(t1)
+    bne a4, zero, dofm_grow
+    sqv $v3[0], -16(t1)
+    addiu t0, t0, 88                        ; the wide blur's
+    addiu a5, a5, -1
+    bne a5, zero, dofm_image
+    addiu t1, t1, 176
+    slti at, s4, 118
+    beq at, zero, dofm_odd
+    nop
+    addiu s2, s2, 336
+    addiu s3, s3, 336
+    addiu k0, zero, global_rspq_scratch+960
+    addu k1, s2, zero
+    ConstU32 v0, 0x0F801057
+    jal rspqk_dma_in_async
+    nop
+    addiu k0, zero, global_rspq_scratch+1136
+    addu k1, s3, zero
+    jal rspqk_dma_in_async
+    nop
+dofm_odd:
+    addu a6, zero, zero
+
+dofm_line:
+    sll t0, a6, 5                           ; line x 160 and x 80
+    sll t1, a6, 7
+    addu t0, t0, t1
+    srl t1, t0, 1
+    addu t0, s5, t0
+    addu t1, s6, t1
+    andi t2, s4, 1
+    sll t2, t2, 4
+    sll t3, a6, 3
+    addu t2, t2, t3
+    addiu t2, t2, global_rspq_scratch+2056
+    ldv $v24[0], 0(t2)                      ; this line's dither, 4 pixels twice
+    ldv $v24[8], 0(t2)
+    addiu t2, zero, global_rspq_scratch+1312
+    addiu t3, zero, global_rspq_scratch+1664
+    lw at, global_rspqarg+24(zero)
+    bne at, zero, dofm_view
+    addiu a4, zero, 10
+
+    ; the first eight pixels' weights (the loop makes the next eight's while it mixes these)
+    lpv $v1[0], 0(t1)
+    lqv $v17[0], 0(t2)
+    ldv $v18[0], 8(t2)
+    ldv $v18[8], 16(t2)
+    lqv $v19[0], 0(t3)
+    ldv $v20[0], 8(t3)
+    ldv $v20[8], 16(t3)
+    lqv $v23[0], 0(t0)
+    vabs $v1, $v1, $v1
+    lqv $v21[0], 16(t3)
+    vmulf $v2, $v26, $v19[3h]
+    ldv $v22[0], 24(t3)
+    vmacf $v2, $v25, $v20[3h]
+    ldv $v22[8], 32(t3)
+    vmudl $v10, $v23, $v27[0]
+    vmudn $v11, $v23, $v27[1]
+    vmudn $v12, $v23, $v27[2]
+    vadd $v2, $v2, $v2
+    vand $v10, $v10, $v27[3]
+    vand $v11, $v11, $v27[3]
+    vand $v12, $v12, $v27[3]
+    vge $v1, $v1, $v2
+    nop
+    nop
+    nop
+    vsub $v3, $v1, $v28[0]
+    vsub $v4, $v1, $v28[1]
+    nop
+    nop
+    vmudh $v3, $v3, $v28[2]
+    vmudh $v4, $v4, $v28[3]
+    nop
+    nop
+    vge $v3, $v3, $v31
+    vge $v4, $v4, $v31
+    nop
+    nop
+    vsub $v5, $v29, $v3
+    vsub $v6, $v3, $v4
+    vmulf $v9, $v4, $v25
+    nop
+    nop
+    vmulf $v7, $v6, $v25
+    vsub $v8, $v4, $v9
+    nop
+    nop
+    vsub $v6, $v6, $v7
+
+    ; EIGHT PIXELS. $v5 the sharp one's weight, $v6 $v7 the light blur's two texels', $v8 $v9 the wide one's; $v10 - 12 red, green and
+    ; blue; $v17 $v18 the light texels left and right, $v19 $v20 the wide ones. In between the same for the next eight: $v1 the
+    ; circle, made larger where a nearer thing's blur reaches ($v21 $v22 its fourth byte), $v3 $v4 the two blurs' shares.
+    ; A sum of products (one accumulator) is never interrupted by another instruction of the vector unit.
+dofm_px:
+    vmulf $v2, $v26, $v21[3h]
+    lpv $v1[0], 8(t1)
+    vmacf $v2, $v25, $v22[3h]
+    lqv $v23[0], 16(t0)
+    vmudh $v13, $v24, $v27[7]               ; red: the dither first
+    vmacf $v13, $v5, $v10
+    vmacf $v13, $v6, $v17[0h]
+    vmacf $v13, $v7, $v18[0h]
+    vmacf $v13, $v8, $v19[0h]
+    vmacf $v13, $v9, $v20[0h]
+    vadd $v2, $v2, $v2                      ; half a near thing over the place is all of it
+    vabs $v1, $v1, $v1
+    vmudh $v14, $v24, $v27[7]               ; green
+    vmacf $v14, $v5, $v11
+    vmacf $v14, $v6, $v17[1h]
+    vmacf $v14, $v7, $v18[1h]
+    vmacf $v14, $v8, $v19[1h]
+    vmacf $v14, $v9, $v20[1h]
+    vge $v1, $v1, $v2
+    vmudh $v15, $v24, $v27[7]               ; blue
+    vmacf $v15, $v5, $v12
+    vmacf $v15, $v6, $v17[2h]
+    vmacf $v15, $v7, $v18[2h]
+    vmacf $v15, $v8, $v19[2h]
+    vmacf $v15, $v9, $v20[2h]
+    vsub $v3, $v1, $v28[0]
+    lqv $v17[0], 16(t2)
+    vsub $v4, $v1, $v28[1]
+    ldv $v18[0], 24(t2)
+    vand $v13, $v13, $v27[3]
+    ldv $v18[8], 32(t2)
+    vand $v14, $v14, $v27[3]
+    lqv $v19[0], 16(t3)
+    vmudh $v3, $v3, $v28[2]
+    ldv $v20[0], 24(t3)
+    vmudh $v4, $v4, $v28[3]
+    ldv $v20[8], 32(t3)
+    vand $v15, $v15, $v27[3]
+    lqv $v21[0], 32(t3)
+    vmudl $v10, $v23, $v27[0]
+    ldv $v22[0], 40(t3)
+    vmudn $v11, $v23, $v27[1]
+    ldv $v22[8], 48(t3)
+    vge $v3, $v3, $v31
+    addiu t1, t1, 8
+    vge $v4, $v4, $v31
+    addiu t2, t2, 16
+    vmudl $v16, $v14, $v27[4]               ; green to bits 10 - 6, blue to 5 - 1, red to 15 - 11
+    addiu t3, t3, 16
+    vmadl $v16, $v15, $v27[5]
+    addiu a4, a4, -1
+    vmadn $v16, $v13, $v27[6]
+    vsub $v5, $v29, $v3
+    vsub $v6, $v3, $v4
+    vmudn $v12, $v23, $v27[2]
+    vmulf $v9, $v4, $v25
+    vor $v16, $v16, $v27[7]
+    vmulf $v7, $v6, $v25
+    vand $v10, $v10, $v27[3]
+    vand $v11, $v11, $v27[3]
+    vsub $v8, $v4, $v9
+    addiu t0, t0, 16
+    vand $v12, $v12, $v27[3]
+    sqv $v16[0], -16(t0)
+    bne a4, zero, dofm_px
+    vsub $v6, $v6, $v7
+
+dofm_line_end:
+    ; the first line of a block is done: the next block may come in, into the other places
+    bne a6, zero, dofm_down
+    slti at, s4, 119
+    beq at, zero, dofm_down
+    nop
+    addiu s0, s0, 1280
+    addiu s1, s1, 640
+    addu k0, t9, zero
+    addu k1, s0, zero
+    ConstU32 v0, 0x1E00109F
+    jal rspqk_dma_in_async
+    nop
+    addu k0, a7, zero
+    addu k1, s1, zero
+    ConstU32 v0, 0x0F00104F
+    jal rspqk_dma_in_async
+    nop
+dofm_down:
+    ; the stretched texels a line further down
+    addiu t2, zero, global_rspq_scratch+1312
+    addiu a4, zero, 11
+dofm_step:
+    lqv $v0[0], 0(t2)
+    lqv $v1[0], 176(t2)
+    lqv $v2[0], 352(t2)
+    lqv $v3[0], 528(t2)
+    addiu a4, a4, -1
+    vadd $v0, $v0, $v1
+    vadd $v2, $v2, $v3
+    addiu t2, t2, 16
+    sqv $v0[0], -16(t2)
+    bne a4, zero, dofm_step
+    sqv $v2[0], 336(t2)
+    addiu a6, a6, 1
+    slti at, a6, 2
+    bne at, zero, dofm_line
+    nop
+
+    slti at, s4, 119                        ; the block out: s0 is a block further on, but for the last
+    beq at, zero, dofm_last
+    addu k1, s0, zero
+    addiu k1, s0, -1280
+dofm_last:
+    addu k0, s5, zero
+    ConstU32 v0, 0x1E00109F
+    jal rspqk_dma_out_async
+    nop
+dofm_wait:
+    mfc0 at, $5                             ; FULL clear: everything queued before that has landed
+    bne at, zero, dofm_wait
+    nop
+    addu t0, s5, zero
+    addu s5, t9, zero
+    addu t9, t0, zero
+    addu t0, s6, zero
+    addu s6, a7, zero
+    addu a7, t0, zero
+    addiu s4, s4, 1
+    slti at, s4, 96
+    bne at, zero, dofm_block
+    nop
+    addiu s7, s7, -1
+    bne s7, zero, dofm_column
+    nop
+
+dofm_out:
+    jal rspqk_dma_idle
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+
+    ; THE CIRCLES AS A PICTURE: nearer than the focus orange, farther blue, sharp black.
+dofm_view:
+    lpv $v1[0], 0(t1)
+    addiu t1, t1, 8
+    addiu t0, t0, 16
+    addiu a4, a4, -1
+    vsub $v15, $v31, $v1
+    vge $v13, $v1, $v31
+    vabs $v14, $v1, $v1
+    nop
+    nop
+    vge $v15, $v15, $v31
+    vand $v13, $v13, $v27[3]
+    vmudm $v14, $v14, $v28[6]
+    nop
+    nop
+    vand $v15, $v15, $v27[3]
+    vand $v14, $v14, $v27[3]
+    nop
+    nop
+    nop
+    vmudl $v16, $v14, $v27[4]
+    vmadl $v16, $v15, $v27[5]
+    vmadn $v16, $v13, $v27[6]
+    nop
+    nop
+    nop
+    vor $v16, $v16, $v27[7]
+    nop
+    nop
+    bne a4, zero, dofm_view
+    sqv $v16[0], -16(t0)
+    b dofm_line_end
+    nop
+  EndASM
+EndProcedure
