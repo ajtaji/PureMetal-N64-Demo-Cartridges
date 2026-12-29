@@ -1,0 +1,1001 @@
+; ======================================================================
+;  deferred_lights.n64 - PureMetal tech demo: deferred lighting with dozens of lights (Nintendo 64)
+; ======================================================================
+;  WHAT IT IS. A crypt of columns, vaults and tombs, lit by 32 to 48 small coloured lights that wander through it. Each lights the
+;  stone pixel by pixel, with its own colour and its own reach. It runs in 4 MB.
+;
+;  CREDITS. Deferred shading: Michael Deering and others, 1988; Takafumi Saito and Tokiichiro Takahashi, 1990. Tiled lights: Ola
+;  Olsson and Ulf Assarsson, 2011. Deferred rendering on the N64: after HailToDodongo's Tiny3D high-resolution texture example,
+;  2025 (README.md, Earlier work). The font: Lato (OFL.txt). No code of any of them is used.
+;
+;  HOW IT WORKS, a picture:
+;    1. the RDP draws the stone's normals as colours, 160 x 120, with a Z buffer of that size: the vertices' colours are their
+;       normals, and the RDP runs them smoothly over each triangle
+;    2. the RDP draws the stone's own colour, 320 x 240: its picture x a fixed shade, no light
+;    3. beside that the RSP makes the light buffer, 160 x 120 (dl_light.n64rsp): for each tile of 16 x 16 screen pixels it takes
+;       the tile's list of lights, leaves out those that do not reach the tile's depths, and lights the pixels eight at a time:
+;       place from the depth, normal, and each light's angle and fall-off
+;    4. beside both the CPU writes this picture's lines and makes the next picture ready: controller, camera, the lights moved
+;       and put into the lists of the tiles they can reach (dl_lights.n64, assembly)
+;    5. the RDP multiplies the two buffers into the picture, the light buffer smoothed to the full size; then the lights' own
+;       glows, tested against the Z buffer, and the lines
+;  THE LIGHT BUFFER IS HALF THE SIZE each way: at the full size it would have four times the pixels, and the time does not hold
+;  that. What it costs: along an edge the light of one side runs up to a pixel or two into the other.
+;  THE LOAD. One controller follows the whole picture's time, CPU, RSP and RDP together (Load), and moves the number of lights.
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. L / R: fewer lights,
+;  more, 8 at a time from 8 to 48. A or Z: the next view. Start: the tour again. With no hand on it for ten seconds the tour goes
+;  on by itself.
+;  THE VIEWS: 0 lit, 1 the colour buffer alone, 2 the normals, 3 the light buffer alone, 4 lit, with each tile tinted by how many
+;  lights its list has: black none, blue to 4, green to 9, yellow to 15, red to 23, then purple.
+;  THE START. A title card of two pages, six seconds each; any button goes on.
+;  THE TOUR, 51 seconds: up the nave with 32 lights, then with as many up to 48 as there is time for; through the arcade into the
+;  west aisle with the four other views one after another; across the nave, down the east aisle, back to the start.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program and its variables, below $80140000                                       the compiler's
+;    $80140000  the stone's meshes, below $801A0000                  built by the CPU, read by the RSP
+;    $A01A0000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $801C0000  the stack's 256 KB, down from $80200000              the CPU's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the colour buffer, 320 x 240 x 16                    written by the RDP, read by the RDP (the scene's file, once)
+;    $A02BD000  the normals, 160 x 120 x 32                          written by the RDP, read by the RSP
+;    $A02D0000  their Z buffer, 160 x 120 x 16                       written by the RDP, read by the RSP
+;    $A02DA000  the light buffer, 160 x 120 x 16                     written by the RSP, read by the RDP
+;    $A02E4000  the tiles' lists, 2 x 300 x 64 bytes                 written by the CPU, read by the RSP
+;    $A02ED800  the lighting command's numbers, 2 x 256 bytes        written by the CPU, read by the RSP
+;    $A02EDA00  the lights as the RSP takes them, 2 x 64 x 16 bytes  written by the CPU, read by the RSP
+;    $A02EE400  four frame blocks: two pictures' half-size and full views; $A02EF000 the object block   CPU to RSP
+;    $A02EF100  the RSP's sums and time stamps, 2 x 64 bytes         written by the RSP, read by the CPU
+;    $A02EF200  the tiles' tints, 2 x 20 x 15 x 16                   written by the CPU, read by the RDP
+;    $A02F0000  the stone, four pictures and palettes; $A02F2100 the glow                    written by the PI, read by the RDP
+;    $A02F3000  the RSP program as it came from the cartridge, below $80300000
+;    $A0300000  the big Z buffer, 320 x 240 x 16                     the RDP's; the CPU watches its first word (NormalsDrawn)
+;    $A0326000  the 3D pipeline's two buffers of RDP commands, 2 x 255 KB          written by the RSP, read by the RDP
+;    $A03B0000  THE RESULT WORDS, 624 bytes                          written by the CPU
+;    $A03C0000  the library's own memory, to $A0400000: the program puts nothing there
+;  Above 4 MB nothing is read or written. The display library is told of a second pool at $A0600000, which this picture size
+;  never uses.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the last picture of the tour's first round. Times in
+;  microseconds:
+;    +00 "DFLT" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran (127: all)         +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 mesh errors (this program's count x 256 + LpmMeshError)      +18 LpmFontError      +1C draws, textures, blocks refused
+;    +20 lights that found a tile's list full  +24 the round's pictures
+;    +28 late pictures: made in more than three fields (+F8), or shown for more (+FC)
+;    +2C the scene's triangles     +30 "DEFL" when the lighting command has run             +34 the views seen, a bit each
+;    +38 fields the round took     +3C the CPU's time a picture, average, and +40 most
+;    +44 the drawing's time a picture (from the first command to the RDP's last pixel), average, and +48 most
+;    +4C the whole picture's time (until both the CPU and the RDP are done), average, and +50 most
+;    +54 the lighting command's time on the RSP, average, and +58 most
+;    +5C lights worked out for all tiles together, average            +60 most for one tile
+;    +64 the fewest lights                     +68 pictures in which the controller took lights away
+;    +6C lights a picture, average, x 10
+;    +70 three groups of four words, for the lit pictures with 32 lights, 33 to 47 and 48: how many, the lighting command's time,
+;        the longest whole picture, the lights worked out for all tiles together
+;    +A0 the CPU's time to issue the draws     +A4 to record the glows and the lines        +A8 to make the next picture ready
+;    +AC the most bytes the CPU has written into one region of the library's list
+;    +C0 the picture's parts, average and most: the normals, +C8 from there to the lighting, +D0 the stone and the lighting, +D8 the
+;        multiplication, +E0 the glows and the lines (Ended says what each is)
+;    +E8 pictures that waited for the lighting last                   +EC pictures whose parts were not counted
+;    +F0 the most bytes of RDP commands the triangles of a picture have made       +F4 pictures that filled their buffer
+;    +100 fourteen groups of five words: the five views, then the tour's nine legs: pictures, whole time average, most, late
+;        pictures, lights average x 10
+;    +218 the longest picture: its number, from 1, +21C its view, +220 its lights, +224 its leg, +228 the normals' time, +22C from
+;        there to the lighting, +230 the stone and the lighting, +234 the multiplication, +238 the CPU, +23C the glows and the lines
+;    +240 pictures over 46 ms      +244 over 48 ms
+;    +248 the longest time of the stone and the lighting in each of the tour's nine legs     +26C the meshes' bytes
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "dl_ids.pmi"
+XIncludeFile "dl_lights.n64"
+
+ASM
+  .rspfile "dl_prog.n64rsp"               ; cartridge file 0
+  .cartfile "dl_small.pmft"               ; 1: Lato 11
+  .cartfile "dl_title.pmft"               ; 2: Lato 14
+  .cartfile "dl_scene.bin"                ; 3: the stone's pieces
+  .cartfile "dl_stone.bin"                ; 4: the stone's pictures
+  .cartfile "dl_orb.bin"                  ; 5: the glow
+  .cartfile "dl_paths.bin"                ; 6: the lights' ways
+EndASM
+
+#PICTURES = $A0200000 : #PICTURES_END = $A0270800
+#COLOUR = $A0271000
+#ZBUFFER = $A0300000                      ; (in another megabyte than the colour buffer it goes with)
+#NORMALS = $A02BD000
+#ZHALF = $A02D0000
+#LIGHT = $A02DA000
+#TILELISTS = $A02E4000                    ; a picture: $4B00
+#NUMBERS = $A02ED800                      ; a picture: $100
+#RECORDS = $A02EDA00                      ; a picture: $400
+#FRAMES = $A02EE400                       ; a picture: $600, the half-size view's and the full one's
+#OBJECT = $A02EF000
+#SUMS = $A02EF100                         ; a picture: $40
+#TINTS = $A02EF200                        ; a picture: $400
+#STONE = $A02F0000
+#GLOW = $A02F2100
+#PROG = $A02F3000
+#MESHES = $80140000 : #MESHES_END = $801A0000                          ; between the program and its stack
+#WORK = $A01A0000 : #WORK_ROOM = $10000
+#LISTS = $A0326000 : #LISTS_ROOM = $80000
+#OUT = $A03B0000 : #OUT_WORDS = 156
+#CLOCK = $A4100010                        ; the RCP's own clock, 62.5 MHz, 24 bits (DPC_CLOCK): the RSP reads the same one
+#POOL2 = $A0600000 : #POOL2_END = $A07FF000                             ; the display library's second pool: never used at this size
+
+#P = 0                                    ; matrix slots: the projection, the view, the crypt's place
+#V = 1
+#M = 2
+#FOV = 60.0
+#F = 207.846097                           ; 120 / tan 30: pixels a unit at depth 1
+#NEAR = 0.5                               ; dl_light.n64rsp's constants are made for these two
+#FAR = 32.0
+#WAY = 16777.0                            ; a pixel's way: 1.024 x 16,384 is 1
+#AMBIENT_R = 1024 : #AMBIENT_G = 1024 : #AMBIENT_B = 1536                  ; the light everywhere, of 8,192: 4 4 6 steps of 32,
+                                          ; whole steps, so that the dark is not dithered
+#ORB = 0.13                               ; a light's half width
+#LIGHTS_LEAST = 8 : #LIGHTS_MOST = 48
+#LIGHTS_HELD = 32                         ; the load controller never goes below this, or below what is asked for if that is less
+#PIECES = 140                             ; the colour buffer's pieces, the normals', the far ones of both
+#CELLS = 15                               ; 5 slices of the hall x west aisle, nave, east aisle
+#PACE = 3                                 ; fields every picture stays: two are not enough, a plain room took 34 to 37 ms
+#TIME_HIGH = 44000                        ; microseconds of a whole picture, three fields are 50,142: over it, and the lighting is
+#TIME_LOW = 40000                         ; what the picture waits for, lights are given up; under the lower one they come back
+#LAST = 300                               ; the lighting was the last when the stone's drawing ended this soon after it
+#ALONE = 600                              ; fields without a hand on the controller before the tour goes on
+#FOOT = 214                               ; the title card's last line; its text stands from #TEXT on, and must end before it
+#TEXT = 42
+#CARD = 120                               ; pictures a page of the title card stays
+#LEG = 7                                  ; fields of a stop - see Tour
+#BLOCK_BYTES = 16384
+#ALL_STEPS = 127
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]     ; the two fonts; the title card's texts laid out
+Global Dim paths.q[512], Dim sines.f[1024], Dim cam.f[24], Dim counts.q[38], Dim orbs.q[128]     ; orbs: 64 a picture
+Global Dim frustum.l[48]
+Global Dim fence.i[2]
+Global Dim mesh.i[#PIECES], Dim stone.i[#PIECES], Dim cell.i[#PIECES], Dim seen.i[#CELLS], Dim far.i[#CELLS]     ; seen: the cells in this picture's view; far: see Cells
+Global Dim recs.i[12]                               ; two of LpmRdpLoadTextures' records
+Global pieces.i, flats.i, total.i, meshErrs.i, drawErrs.i, triangles.i
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d, view.i
+Global ticks.i                                      ; the lights' clock: 60ths of a second
+Global wanted.i, lights.i = #LIGHTS_HELD, dropped.i
+Global legAt.i, leg.i, tourAt.i, byHand.i, idle.i, held.i
+Global Dim litBy.i[2]
+Global made.i, picture.i, sent.i
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i
+Global startClock.i, drawn.i, drawnBase.i, Dim drawnClock.i[8]             ; the RCP's clock at the start and at each end the RDP reported
+Global normalsUs.i, colourUs.i, geometryUs.i, multiplyUs.i, frontUs.i, aloneUs.i, phaseErrs.i   ; the picture's parts: see Ended
+Global cpuUs.i, drawUs.i, wholeUs.i, lightUs.i, late.i
+Global s_view.i, s_round.i, n_round.i, s_sum.i, s_most.i, s_lit.i       ; this picture's view, of the tour's first round?; the RSP's sums
+Global Dim frontMem.q[#BLOCK_BYTES / 8], Dim resolveMem.q[#BLOCK_BYTES / 8]     ; recorded drawing: the glows and the lines; the resolve
+Global resolveBlk.i
+Global t_pictures.i, t_end.i, t_done.i, t_fields.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i
+Global Dim t_part.i[6], Dim t_partMost.i[6], t_lightLast.i
+Global Dim v_n.i[14], Dim v_whole.i[14], Dim v_most.i[14], Dim v_late.i[14], Dim v_lights.i[14]     ; by view (0 - 4), then by the tour's leg
+Global s_leg.i, n_leg.i, s_issue.i, s_front.i, s_prepare.i, t_issue.i, t_front.i, t_prepare.i, t_listed.i
+Global t_buffer.i, t_wrote.i, t_over.i, threeFields.i, slow.i, overstay.i, isLate.i
+Global meshed.i, t_over46.i, t_over48.i, Dim longest.i[10], Dim legStone.i[9]          ; the longest picture: see Count
+Global t_light.i, t_lightMost.i, t_sum.i, t_mostTile.i, t_held.i, t_seen.i, t_least.i = #LIGHTS_MOST, t_lights.i
+Global Dim b_n.i[3], Dim b_light.i[3], Dim b_whole.i[3], Dim b_sum.i[3]       ; the lit pictures with 32 lights, 34 to 46, 48
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The RDP has reached the end of something: four a picture (DrawPicture).
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+  drawnClock[drawn & 7] = PeekL(#CLOCK) & $FFFFFF
+  drawn = drawn + 1
+EndProcedure
+
+Procedure.i Us(ticks_.i)
+  ProcedureReturn (ticks_ & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; From one of the RCP's clocks to a later one, in microseconds.
+Procedure.i Clocks(a.i, b.i)
+  ProcedureReturn ((b - a) & $FFFFFF) * 2 / 125
+EndProcedure
+
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; One piece of dl_scene.bin (dl_crypt.py lists the fields; the file is at f) as a mesh at at. normals 1: each vertex's colour is
+; its normal, 128 + 127 x each part, for the half-size buffers. 0: its shade, with S and T, for the colour buffer.
+Procedure.i LoadPiece(f.i, head.i, at.i, normals.i)
+  Protected p.i, i.i, rgb.i, nx.i, ny.i, nz.i, m.i
+  If LpmMeshBegin(at, #MESHES_END - at, 8) = 0 : ProcedureReturn 0 : EndIf
+  p = f + PeekL(head + 8)
+  For i = 1 To PeekL(head)
+    nx = PeekW(p + 6) : ny = PeekW(p + 8) : nz = PeekW(p + 10)
+    If normals
+      rgb = ((128 + ((nx * 127) >> 15)) << 16) | ((128 + ((ny * 127) >> 15)) << 8) | (128 + ((nz * 127) >> 15))
+    Else
+      rgb = (PeekL(p + 16) >> 8) & $FFFFFF
+    EndIf
+    If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), nx, ny, nz, rgb, PeekW(p + 12), PeekW(p + 14)) < 0 : ProcedureReturn 0 : EndIf
+    p = p + 20
+  Next
+  p = f + PeekL(head + 12)
+  For i = 1 To PeekL(head + 4)
+    If LpmMeshTriangle(PeekW(p) & $FFFF, PeekW(p + 2) & $FFFF, PeekW(p + 4) & $FFFF) = 0 : ProcedureReturn 0 : EndIf
+    p = p + 6
+  Next
+  m = LpmMeshEnd()
+  ProcedureReturn m
+EndProcedure
+
+; The whole scene: the colour buffer's pieces, the normals', then the far ones of both, as many and in the same order. Its file
+; waits in the colour buffer, which nothing uses yet.
+Procedure LoadScene()
+  Protected k.i, at.i = #MESHES, head.i
+  If LoadFile(3, #COLOUR, #ZHALF - #COLOUR) = 0 : meshErrs = 1 : ProcedureReturn : EndIf
+  pieces = PeekL(#COLOUR) : flats = PeekL(#COLOUR + 4)
+  total = (pieces + flats) * 2
+  If total > #PIECES Or PeekL(#COLOUR + 8) <> pieces Or PeekL(#COLOUR + 12) <> flats : pieces = 0 : meshErrs = 1 : ProcedureReturn : EndIf
+  For k = 0 To total - 1
+    head = #COLOUR + 16 + k * 32
+    stone[k] = PeekL(head + 16) : cell[k] = PeekL(head + 20) : triangles = triangles + PeekL(head + 4)
+    mesh[k] = LoadPiece(#COLOUR, head, at, Bool((k >= pieces And k < pieces + flats) Or k >= pieces * 2 + flats))
+    If mesh[k] = 0 : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  meshed = at - #MESHES
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE NEXT PICTURE'S NUMBERS
+; ----------------------------------------------------------------------
+
+; The camera of the next picture: the view, and the pyramid it sees.
+Procedure Look()
+  Protected cp.d, dx.d, dy.d, dz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex, ey, ez, ex + dx, ey + dy, ez + dz, 0.0, 1.0, 0.0)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+EndProcedure
+
+; The start of picture k, with the RSP and the RDP at rest: its two frame blocks, the half-size view of the normals and the full
+; one of the colour, and AN EMPTY BUFFER FOR ITS TRIANGLES. The 3D pipeline writes the RDP's commands into a pair of buffers in
+; turn, and at the end of one the RSP waits until the RDP has read all of it. Going on from picture to picture that end would come
+; in the middle of most of them, and the lighting would wait with it. A pair of another size is another pair, and a new pair is
+; begun at its start; one of its buffers holds a whole picture. The frame blocks name the pair: so they are made after it.
+Procedure Begin(k.i)
+  t_buffer = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (1 + k) * 2048)
+  If t_buffer = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, 160, 120)
+  LpmT3dFrame(#FRAMES + k * $600, #P, #V)
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dFrame(#FRAMES + k * $600 + 768, #P, #V)
+EndProcedure
+
+; A 32-bit number with 16 bits of fraction.
+Procedure Fixed(at.i, v.d)
+  PokeL(at, LpmT3dTrunc(v * 65536.0))
+EndProcedure
+
+; The 256 bytes at b that the lighting command wants for picture k (dl_light.n64rsp lists them). The way through pixel (x, y) of
+; the half-size buffers is ahead + right x (x - 80) / 103.9 - up x (y - 60) / 103.9.
+Procedure LightNumbers(b.i, k.i)
+  Protected a.i, i.i, r.d, u.d, h.d, w.d = #WAY * 2.0 / #F
+  For a = 0 To 2
+    r = LpmT3dM(#V, 0, a) * w : u = LpmT3dM(#V, 1, a) * w : h = -LpmT3dM(#V, 2, a) * #WAY
+    For i = 0 To 7
+      PokeW(b + a * 16 + i * 2, LpmT3dTrunc(r * ((i >> 1) + (i & 1) * 4)) & $FFFF)      ; the elements: 0 4 1 5 2 6 3 7
+    Next
+    PokeW(b + 48 + a * 2, LpmT3dTrunc(-u) & $FFFF)
+    Fixed(b + 192 + a * 4, h - r * 80.0 + u * 60.0)
+    Fixed(b + 204 + a * 4, r * 8.0)
+    Fixed(b + 216 + a * 4, -u * 8.0)
+  Next
+EndProcedure
+
+; The part of the numbers that never changes.
+Procedure LightConstants(b.i, k.i)
+  Protected i.i
+  For i = 0 To 31 : PokeW(b + 64 + i * 2, PeekW(?constants + i * 2)) : Next
+  PokeW(b + 116, #AMBIENT_R) : PokeW(b + 118, #AMBIENT_G) : PokeW(b + 120, #AMBIENT_B)
+  For i = 0 To 31 : PokeW(b + 128 + i * 2, 512) : Next     ; half a step, no pattern: made twice as large it would show as a hatch
+  PokeL(b + 228, #ZHALF & $1FFFFFFF) : PokeL(b + 232, #NORMALS & $1FFFFFFF)
+  PokeL(b + 236, (#LIGHT - #ZHALF) & $1FFFFFFF) : PokeL(b + 240, (#TILELISTS + k * $4B00) & $1FFFFFFF)
+EndProcedure
+
+; The lights of picture k moved and listed (dl_lights.n64).
+Procedure MoveLights(k.i)
+  Protected a.i
+  cam[0] = ex : cam[1] = ey : cam[2] = ez
+  For a = 0 To 2
+    cam[3 + a] = LpmT3dM(#V, 0, a) : cam[6 + a] = LpmT3dM(#V, 1, a) : cam[9 + a] = -LpmT3dM(#V, 2, a)
+  Next
+  PokeL(@cam[0] + 84, ticks)
+  litBy[k] = lights
+  dropped = dropped + LightsAsm(@paths[0], lights, @cam[0], #RECORDS + k * $400, @counts[0], #TILELISTS + k * $4B00, @orbs[0] + k * 512, @sines[0])
+EndProcedure
+
+; A tile's colour by its number of lights: black, blue, green, yellow, red.
+Procedure Tints(k.i)
+  Protected i.i, n.i, c.i, p.i = @counts[0]
+  For i = 0 To 299
+    n = PeekB(p + i) & 255 : If n > 31 : n = 31 : EndIf
+    If n = 0 : c = 1
+    ElseIf n < 5 : c = LpmRgb16(0, 40 * n, 255)
+    ElseIf n < 10 : c = LpmRgb16(0, 255, 255 - (n - 4) * 50)
+    ElseIf n < 16 : c = LpmRgb16((n - 9) * 42, 255, 0)
+    ElseIf n < 24 : c = LpmRgb16(255, 255 - (n - 15) * 30, 0)
+    Else : c = LpmRgb16(255, 0, (n - 23) * 30) : EndIf
+    PokeW(#TINTS + k * $400 + i * 2, c)
+  Next
+EndProcedure
+
+; The one load controller: once a picture, from the times of the last picture that has ended. It moves the number of lights,
+; never above what the tour or L / R ask for. It takes lights away only when the picture was long AND the lighting was what it
+; waited for: when the stone's drawing was, fewer lights would make the crypt darker and the picture no shorter.
+Procedure Load()
+  Protected least.i = #LIGHTS_HELD
+  If least > wanted : least = wanted : EndIf
+  If wholeUs > #TIME_HIGH
+    If aloneUs < #LAST And lights > least : lights = lights - 4 : t_held = t_held + 1 : EndIf
+  ElseIf wholeUs < #TIME_LOW
+    lights = lights + 2
+  EndIf
+  If lights > wanted : lights = wanted : EndIf
+  If lights < least : lights = least : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The tour's place at field legAt of leg leg. A stop is the eye and the point looked at; the way from one to the next is eased at
+; both ends. The views and the number of lights change at fields of the whole tour. 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d, x.d, y.d, z.d
+  Protected Dim at.d[6]
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : wanted = PeekL(a + 8) : a = a + 12 : Wend
+  a = ?stops + leg * (#LEG * 4) : b = a + #LEG * 4
+  n = PeekL(b)
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  For k = 0 To 5 : at[k] = PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f : Next
+  ex = at[0] : ey = at[1] : ez = at[2]
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  n_leg = leg
+  legAt = legAt + #PACE : tourAt = tourAt + #PACE
+  If legAt >= n : legAt = legAt - n : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The eye kept in the crypt: off the walls and the altar, and round the eight columns, far enough that the near plane cuts no
+; stone. In the aisles it also stays 3.3 units off the ends: from the corners the look goes along the whole hall and across it, and
+; that is more stone than one of the 3D pipeline's buffers holds.
+Procedure Inside()
+  Protected i.i, dx.d, dz.d, d.d, south.d = 8.7
+  If ex < -6.7 : ex = -6.7 : EndIf : If ex > 6.7 : ex = 6.7 : EndIf
+  d = ex : If d < 0.0 : d = -d : EndIf
+  If d > 2.0 : south = 10.7 - d : EndIf
+  If south < 6.7 : south = 6.7 : EndIf
+  If ez < -6.7 : ez = -6.7 : EndIf : If ez > south : ez = south : EndIf
+  For i = 0 To 7
+    dx = ex + 3.0 : If i & 1 : dx = ex - 3.0 : EndIf
+    dz = ez + 6.0 - (i >> 1) * 4.0
+    d = dx * dx + dz * dz
+    If d < 1.8225 And d > 0.0001
+      d = 1.35 / LpmT3dSqrt(d) - 1.0
+      ex = ex + dx * d : ez = ez + dz * d
+    EndIf
+  Next
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + #PACE
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 4 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : wanted = wanted + 8 : If wanted > #LIGHTS_MOST : wanted = #LIGHTS_MOST : EndIf : EndIf
+  If p & #LPM_PAD_L : wanted = wanted - 8 : If wanted < #LIGHTS_LEAST : wanted = #LIGHTS_LEAST : EndIf : EndIf
+  yaw = yaw + x * 0.015 * #PACE
+  If b & #LPM_PAD_C_UP : pitch = pitch + 0.75 * #PACE : If pitch > 70.0 : pitch = 70.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 0.75 * #PACE : If pitch < -70.0 : pitch = -70.0 : EndIf : EndIf
+  f = y * 0.0006 * #PACE : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.035 * #PACE : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.035 * #PACE : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + (1.6 - ey) * 0.1
+  Inside()
+EndProcedure
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i
+  t = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the first round
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  ticks = ticks + #PACE
+  Load()
+  Look()
+  LightNumbers(#NUMBERS + k * $100, k)
+  MoveLights(k)
+  If view = 4 : Tints(k) : EndIf
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; One picture more of a view, or of a leg of the tour.
+Procedure Note(i.i, n.i)
+  v_n[i] = v_n[i] + 1 : v_whole[i] = v_whole[i] + wholeUs : v_lights[i] = v_lights[i] + n
+  If wholeUs > v_most[i] : v_most[i] = wholeUs : EndIf
+  v_late[i] = v_late[i] + isLate
+EndProcedure
+
+; The round's counts: the picture that has just ended.
+Procedure Count()
+  Protected n.i = litBy[(picture - 1) & 1], k.i = -1
+  t_pictures = t_pictures + 1 : t_seen = t_seen | (1 << s_view) : t_lights = t_lights + n
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_light = t_light + lightUs : If lightUs > t_lightMost : t_lightMost = lightUs : EndIf
+  t_part[0] = t_part[0] + normalsUs : If normalsUs > t_partMost[0] : t_partMost[0] = normalsUs : EndIf
+  t_part[1] = t_part[1] + geometryUs : If geometryUs > t_partMost[1] : t_partMost[1] = geometryUs : EndIf
+  t_part[2] = t_part[2] + colourUs : If colourUs > t_partMost[2] : t_partMost[2] = colourUs : EndIf
+  t_part[3] = t_part[3] + multiplyUs : If multiplyUs > t_partMost[3] : t_partMost[3] = multiplyUs : EndIf
+  t_part[4] = t_part[4] + frontUs : If frontUs > t_partMost[4] : t_partMost[4] = frontUs : EndIf
+  If aloneUs < #LAST : t_lightLast = t_lightLast + 1 : EndIf
+  t_sum = t_sum + s_sum : If s_most > t_mostTile : t_mostTile = s_most : EndIf
+  If n < t_least : t_least = n : EndIf
+  t_issue = t_issue + Us(s_issue) : t_front = t_front + Us(s_front) : t_prepare = t_prepare + Us(s_prepare)
+  Note(s_view, n) : Note(5 + s_leg, n)
+  If colourUs > legStone[s_leg] : legStone[s_leg] = colourUs : EndIf
+  t_over46 = t_over46 + Bool(wholeUs > 46000) : t_over48 = t_over48 + Bool(wholeUs > 48000)
+  If wholeUs = t_wholeMost                           ; the longest so far: which one, and its parts
+    longest[0] = t_pictures : longest[1] = s_view : longest[2] = n : longest[3] = s_leg : longest[4] = normalsUs
+    longest[5] = geometryUs : longest[6] = colourUs : longest[7] = multiplyUs : longest[8] = cpuUs : longest[9] = frontUs
+  EndIf
+  If n = 32 : k = 0 : ElseIf n = 48 : k = 2 : ElseIf n > 32 : k = 1 : EndIf
+  If k >= 0 And s_view = 0
+    b_n[k] = b_n[k] + 1 : b_light[k] = b_light[k] + lightUs : b_sum[k] = b_sum[k] + s_sum
+    If wholeUs > b_whole[k] : b_whole[k] = wholeUs : EndIf
+  EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures, i.i, n.i, at.i
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, dropped) : PokeL(#OUT + $24, t_pictures) : PokeL(#OUT + $28, late) : PokeL(#OUT + $2C, triangles)
+  PokeL(#OUT + $30, PeekL(#SUMS)) : PokeL(#OUT + $34, t_seen)
+  PokeL(#OUT + $38, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $3C, t_cpu / k) : PokeL(#OUT + $40, t_cpuMost)
+  PokeL(#OUT + $44, t_draw / k) : PokeL(#OUT + $48, t_drawMost) : PokeL(#OUT + $4C, t_whole / k) : PokeL(#OUT + $50, t_wholeMost)
+  PokeL(#OUT + $54, t_light / k) : PokeL(#OUT + $58, t_lightMost) : PokeL(#OUT + $5C, t_sum / k) : PokeL(#OUT + $60, t_mostTile)
+  PokeL(#OUT + $64, t_least) : PokeL(#OUT + $68, t_held) : PokeL(#OUT + $6C, t_lights * 10 / k)
+  For i = 0 To 2
+    n = b_n[i] + Bool(b_n[i] = 0)
+    PokeL(#OUT + $70 + i * 16, b_n[i]) : PokeL(#OUT + $74 + i * 16, b_light[i] / n) : PokeL(#OUT + $78 + i * 16, b_whole[i]) : PokeL(#OUT + $7C + i * 16, b_sum[i] / n)
+  Next
+  PokeL(#OUT + $A0, t_issue / k) : PokeL(#OUT + $A4, t_front / k) : PokeL(#OUT + $A8, t_prepare / k) : PokeL(#OUT + $AC, t_listed)
+  For i = 0 To 13
+    n = v_n[i] + Bool(v_n[i] = 0) : at = #OUT + $100 + i * 20
+    PokeL(at, v_n[i]) : PokeL(at + 4, v_whole[i] / n) : PokeL(at + 8, v_most[i]) : PokeL(at + 12, v_late[i]) : PokeL(at + 16, v_lights[i] * 10 / n)
+  Next
+  For i = 0 To 4 : PokeL(#OUT + $C0 + i * 8, t_part[i] / k) : PokeL(#OUT + $C4 + i * 8, t_partMost[i]) : Next
+  PokeL(#OUT + $E8, t_lightLast) : PokeL(#OUT + $EC, phaseErrs)
+  PokeL(#OUT + $F0, t_wrote) : PokeL(#OUT + $F4, t_over) : PokeL(#OUT + $F8, slow) : PokeL(#OUT + $FC, overstay)
+  For i = 0 To 9 : PokeL(#OUT + $218 + i * 4, longest[i]) : Next
+  PokeL(#OUT + $240, t_over46) : PokeL(#OUT + $244, t_over48)
+  For i = 0 To 8 : PokeL(#OUT + $248 + i * 4, legStone[i]) : Next
+  PokeL(#OUT + $26C, meshed)
+  If steps = #ALL_STEPS : PokeL(#OUT, $44464C54) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("DEFERREDLIGHTS DONE")
+EndProcedure
+
+; The picture that has just ended: its times. The parts, on the RCP's clock:
+;   normalsUs   from the start until the RSP has done the normals' triangles; the RDP is then at the last of them
+;   geometryUs  from there until the lighting begins: the RSP on the colour buffer's triangles
+;   colourUs    from the normals' end until the colour buffer is drawn AND the lighting done, beside the two of the RSP
+;   lightUs     the lighting
+;   multiplyUs  the two buffers into the picture, from when both are there
+;   frontUs     the glows and the lines
+;   aloneUs     how long the RDP drew the stone on after the lighting; near 0 when the lighting was the last (the end of the
+;               colour buffer follows it in the queue)
+Procedure Ended()
+  Protected n.i, l.i, c.i
+  Protected s.i = #SUMS + ((picture - 1) & 1) * $40
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  s_sum = PeekL(s + 4) : s_most = PeekL(s + 8) : s_lit = PeekL(s + 12)
+  lightUs = Clocks(PeekL(s + 16), PeekL(s + 20))
+  n = (PeekL(s + 36) & $FFFFFF) - (#LISTS & $FFFFFF)
+  If n > t_wrote : t_wrote = n : EndIf
+  If n > t_buffer - 2048 : t_over = t_over + 1 : EndIf       ; (it went on in the other buffer)
+  If drawn - drawnBase = 4
+    n = PeekL(s + 24) : l = Clocks(startClock, PeekL(s + 20)) : c = Clocks(startClock, drawnClock[drawnBase & 7])
+    normalsUs = Clocks(startClock, n) : geometryUs = Clocks(n, PeekL(s + 16))
+    colourUs = c - normalsUs : aloneUs = c - l
+    If l < c : l = c : EndIf
+    multiplyUs = Clocks(startClock, drawnClock[(drawnBase + 1) & 7]) - l
+    frontUs = Clocks(drawnClock[(drawnBase + 1) & 7], drawnClock[(drawnBase + 3) & 7])
+  Else
+    phaseErrs = phaseErrs + 1
+  EndIf
+  If s_round
+    ; Late: made in more than its three fields, or shown for more. Three picture buffers forgive a slow one: the screen has
+    ; another ready. So what the screen did is not enough to go by
+    n = Bool(t_pictures > 0 And LpmDisplayDeltaFields() > #PACE)
+    slow = slow + Bool(wholeUs > threeFields) : overstay = overstay + n
+    isLate = Bool(n Or wholeUs > threeFields) : late = late + isLate
+    Count()
+  EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+; Which cells take the far pieces, with fewer triangles: those of the second slice from the eye's own on, and in the eye's own and
+; the next one those of the other aisle when the eye is in an aisle. None of them is much nearer than 4 units. Both scenes ask here, so
+; that the normals and the stone have the same shape.
+Procedure Cells()
+  Protected i.i, d.i, other.i = -1, at.i = LpmT3dTrunc((ez + 10.0) / 4.0)       ; other: the other aisle, -1 from the nave
+  If ex < -3.0 : other = 2 : ElseIf ex > 3.0 : other = 0 : EndIf
+  For i = 0 To #CELLS - 1
+    seen[i] = 0
+    d = i / 3 - at : If d < 0 : d = -d : EndIf
+    far[i] = 0
+    If d > 1 : far[i] = pieces + flats : EndIf
+    If i % 3 = other : far[i] = pieces + flats : EndIf
+  Next
+EndProcedure
+
+; The normals' scene, its cells from the slice the eye is in outwards; it notes which cells are in view.
+Procedure Normals(k.i)
+  Protected d.i, i.i, h.i, fr.i = #FRAMES + k * $600, at.i
+  at = LpmT3dTrunc((ez + 10.0) / 4.0)
+  Cells()
+  For d = 0 To 4
+    For i = pieces To pieces + flats - 1
+      h = cell[i] / 3 - at
+      If h = d Or h = -d
+        If LpmT3dVisible(@frustum[0], #OBJECT, mesh[i])
+          seen[cell[i]] = 1
+          If LpmT3dDrawObject(rq, fr, #OBJECT, mesh[far[cell[i]] + i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+        EndIf
+      EndIf
+    Next
+  Next
+EndProcedure
+
+; The colour buffer's scene, of the cells in view: slice by slice outwards, in each one stone after another.
+Procedure Stones(k.i)
+  Protected d.i, i.i, h.i, m.i, on.i = -1, fr.i = #FRAMES + k * $600 + 768, at.i
+  at = LpmT3dTrunc((ez + 10.0) / 4.0)
+  For d = 0 To 4
+    For i = 0 To pieces - 1
+      If seen[cell[i]]
+        h = cell[i] / 3 - at
+        If h = d Or h = -d
+          m = mesh[far[cell[i]] + i]
+          If LpmT3dVisible(@frustum[0], #OBJECT, m)
+            If stone[i] <> on
+              on = stone[i]
+              h = LpmRdpLoadTexture(#STONE + on * 2048, 64, 64, #LPM_TEX_CI4 | #LPM_TEX_WRAP | (on << 8))
+              LpmT3dRdpFlush(rq)
+              If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+            EndIf
+            If LpmT3dDrawObject(rq, fr, #OBJECT, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+          EndIf
+        EndIf
+      EndIf
+    Next
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+
+; The half-size buffers: the normals as colours, 32 bits, and their own Z buffer. The crypt is closed all round, so every pixel
+; is drawn and the colours need no clearing. The target stays attached: see DrawPicture.
+Procedure DrawNormals(k.i)
+  LpmRdpAttachTarget(#NORMALS, 160, 120, 32, 160)
+  LpmRdpZBuffer(#ZHALF) : LpmRdpZClear()
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  Normals(k)
+EndProcedure
+
+; Waits until the RDP is past the normals. The CPU has put a 0 at the head of the big Z buffer; the RDP works in order, waits for
+; its last pixels between the normals and the clearing of that buffer, and the clearing writes the head first.
+Procedure NormalsDrawn()
+  Protected a.i = LpmCpuCount(), w.i
+  While PeekW(#ZBUFFER) = 0 And w < 9375000            ; a fifth of a second: it has stopped
+    Repeat : w = (LpmCpuCount() - a) & $FFFFFFFF : Until w & 1024
+  Wend
+  If w >= 9375000 : drawErrs = drawErrs + 1 : EndIf
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+EndProcedure
+
+; Before each end of a target or picture, which begin the CPU's list in its other 32 KB: the most bytes one of them has held.
+Procedure Listed()
+  Protected n.i = lpm_rdp_ptr - (lpm_rdp_end - #LPM_RDP_LIST_USE)
+  If n > t_listed : t_listed = n : EndIf
+EndProcedure
+
+; The colour buffer: the stone's picture x its shade, 320 x 240, with the Z buffer the glows are tested against later. Its
+; first command that writes anything clears that Z buffer. Not cleared itself, as above.
+; The lighting command goes into the queue BEFORE the target's end. The end is a list with a SYNC_FULL, and the RSP can hand it
+; over only when the RDP has read all that came before: behind it, the lighting would stand until the stone is drawn. So the RSP
+; lights while the RDP draws, and the end comes when both are done.
+Procedure.i DrawColour(k.i)
+  LpmRdpAttachTarget(#COLOUR, 320, 240, 16, 320)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpTmemReset()
+  If LpmRdpLoadPalette(#STONE + 8192, 0, 64) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpLoadTexture(#STONE, 64, 64, #LPM_TEX_CI4 | #LPM_TEX_WRAP)       ; before the mode, which takes the palette's bit from it
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  Stones(k)
+  LpmRspqCmd7(rq, #DL_CMD_LIGHT, 0, 0, 0, (#SUMS + k * $40 + 32) & $1FFFFFFF, 0, 0, 0)       ; a stamp: how much the triangles wrote
+  NormalsDrawn()
+  LpmRspqCmd7(rq, #DL_CMD_LIGHT, (#NUMBERS + k * $100) & $1FFFFFFF, (#RECORDS + k * $400) & $1FFFFFFF, litBy[k], (#SUMS + k * $40) & $1FFFFFFF, 0, 0, 0)
+  Listed()
+  sent = sent + 1
+  ProcedureReturn LpmRdpDetachTarget()
+EndProcedure
+
+; The colour buffer x the light buffer x 2 into the picture: 60 bands of 4 lines, both textures in TMEM together (2,560 and 960
+; bytes). The light's tile halves the coordinates, and the RDP's filter goes smoothly from one of its pixels to the next.
+Procedure Resolve()
+  Protected y.i, h.i
+  LpmRdpTmemReset()
+  LpmRdpModeTwoCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_NOISE, #LPM_DITHER_A_NONE)
+  LpmRdpPrimColour(255, 255, 255, 255)
+  LpmRdpCombiner2(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_TEX1, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  recs[1] = 320 : recs[2] = 4 : recs[3] = 320 : recs[4] = #LPM_TEX_RGBA16 : recs[5] = 0
+  recs[7] = 160 : recs[8] = 3 : recs[9] = 160 : recs[10] = #LPM_TEX_RGBA16 : recs[11] = LpmRdpTexShift(1, 1)
+  For y = 0 To 236 Step 4
+    recs[0] = #COLOUR + y * 640 : recs[6] = #LIGHT + (y >> 1) * 320
+    If y = 236 : recs[8] = 2 : EndIf
+    h = LpmRdpLoadTextures(@recs[0], 2)
+    If h = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, y, 320, y + 4, 0, 0, 1024, 1024)
+  Next
+EndProcedure
+
+; One buffer by itself over the whole picture, for the views. fmt, w: its pixels and width; band: lines of it a load.
+Procedure ShowBuffer(at.i, w.i, fmt.i, band.i)
+  Protected y.i, z.i = 320 / w, lines.i = 240 / z, n.i
+  LpmRdpTmemReset()
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For y = 0 To lines - 1 Step band
+    n = band + z - 1 : If y + n > lines : n = lines - y : EndIf
+    If LpmRdpLoadTextureSub(at, w, 0, y, w, n, fmt) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, y * z, 320, (y + band) * z, 0, y << 5, 1024 / z, 1024 / z)
+  Next
+EndProcedure
+
+; The tiles' tints over the picture: 20 x 15 texels, each 16 pixels wide.
+Procedure ShowTiles(k.i)
+  LpmRdpTmemReset()
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  LpmRdpPrimColour(0, 0, 0, 120)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  If LpmRdpLoadTexture(#TINTS + k * $400, 20, 15, #LPM_TEX_RGBA16) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpTextureRectSub(0, 0, 320, 240, 0, 0, 64, 64)
+EndProcedure
+
+; The lights themselves: a glow each, behind whatever stands before it.
+Procedure Glows(k.i)
+  Protected i.i, p.i = @orbs[0] + k * 512, x.i, y.i, h.i, c.i, step_.i
+  If LpmRdpLoadTexture(#GLOW, 16, 16, #LPM_TEX_IA8) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpDepth(#LPM_Z_TEST)
+  For i = 0 To litBy[k] - 1
+    h = PeekW(p + 4)
+    If h > 0
+      If h > 60 : h = 60 : EndIf
+      x = PeekW(p) : y = PeekW(p + 2)
+      If x + h > 0 And x - h < 320 And y + h > 0 And y - h < 240
+        c = #RECORDS + k * $400 + i * 16
+        LpmRdpPrimDepth(PeekW(p + 6) & $7FFF)
+        LpmRdpPrimColour((PeekW(c + 8) * 5) >> 7, (PeekW(c + 10) * 5) >> 7, (PeekW(c + 12) * 5) >> 7, 255)     ; (at most 6,225 in the record)
+        step_ = 8192 / h
+        LpmRdpTextureRectSub(x - h, y - h, x + h, y + h, 0, 0, step_, step_)
+      EndIf
+    EndIf
+    p = p + 8
+  Next
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpBlender(0)
+EndProcedure
+
+Procedure.s Tenth(v.i)
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(0, 192, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1Lit^0" : ElseIf s_view = 1 : a = "^1Colour only^0" : ElseIf s_view = 2 : a = "^1Normals^0" : ElseIf s_view = 3 : a = "^1The light buffer^0" : Else : a = "^1Lights a tile^0" : EndIf
+  a = a + "   " + Str(litBy[(picture - 1) & 1]) + " lights   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(late)
+  LpmTextPrint(small, 20, 192, a)
+  a = "lights a tile " + Tenth(s_sum / 30) + ", most " + Str(s_most) + "   CPU " + Tenth(cpuUs / 100) + "   picture " + Tenth(wholeUs / 100) + " ms"
+  LpmTextPrint(small, 20, 205, a)
+  a = "normals " + Tenth(normalsUs / 100) + "  stone " + Tenth(colourUs / 100) + "  lights " + Tenth(lightUs / 100) + "  multiply " + Tenth(multiplyUs / 100) + " ms"
+  LpmTextPrint(small, 20, 218, a)
+EndProcedure
+
+; The glows and the lines, recorded into memory while the RSP and the RDP are busy with what comes before them; 0 when they did
+; not fit.
+Procedure.i Front(k.i)
+  If LpmRdpBlockBegin(@frontMem[0], #BLOCK_BYTES) = 0 : ProcedureReturn 0 : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)                            ; (the colour buffer's drawing left it on)
+  If s_view = 0 : Glows(k) : EndIf
+  HeadUp()
+  ProcedureReturn LpmRdpBlockEnd()
+EndProcedure
+
+; The resolve: its commands are the same for every picture, so they are recorded once, and that is done in the title card's first
+; picture. It takes the CPU several milliseconds: recorded where it is first drawn, it made the tour's first picture that much longer.
+Procedure RecordResolve()
+  LpmRdpDepth(#LPM_Z_OFF)
+  If LpmRdpBlockBegin(@resolveMem[0], #BLOCK_BYTES) : Resolve() : resolveBlk = LpmRdpBlockEnd() : EndIf
+EndProcedure
+
+Procedure DrawResolve()
+  If resolveBlk = 0 : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf
+  If LpmRdpBlockRun(resolveBlk) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; Waits until the RDP has reached the end t (LpmRdpDetachTarget), outside the CPU's own time.
+Procedure WaitDrawn(t.i)
+  Protected a.i = LpmCpuCount()
+  LpmRdpTargetDone(t)
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+EndProcedure
+
+; One picture:
+;   1. the normals and the half-size depth
+;   2. the colour buffer, right behind: no end of a target between the two, because the library lets nothing follow such an end
+;      before its interrupt. So the colour buffer is attached over the normals, and the picture over them later
+;   3. the lighting command, behind the colour buffer's triangles in the RSP's queue and before the colour buffer's end. It needs
+;      the normals drawn, and by then they are (NormalsDrawn). While the RSP lights and the RDP draws the stone, the CPU records
+;      this picture's lines and makes the next picture ready
+;   4. the two buffers into the picture, the glows, the lines
+; The RDP reports four ends: the colour buffer's, with the lighting done, the multiplication's, the normals' target taken off (nothing drawn), the
+; picture's.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, b.i, f.i, a.i, c.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_view = view : s_round = n_round : s_leg = n_leg
+  PokeW(#ZBUFFER, 0)
+  startAt = LpmCpuCount() : waited = 0
+  startClock = PeekL(#CLOCK) & $FFFFFF : drawnBase = drawn
+  Begin(k)
+  LpmRdpAttach(fb)
+  DrawNormals(k)
+  LpmRspqCmd7(rq, #DL_CMD_LIGHT, 0, 0, 0, (#SUMS + k * $40 + 24) & $1FFFFFFF, 0, 0, 0)       ; a time stamp
+  b = DrawColour(k)
+  c = LpmCpuCount() : s_issue = c - startAt - waited
+  LpmRdpAttachTarget(fb, 320, 240, 16, 320)
+  f = Front(k)
+  If f = 0 : drawErrs = drawErrs + 1 : EndIf
+  s_front = LpmCpuCount() - c : c = LpmCpuCount() - waited
+  Prepare()
+  s_prepare = LpmCpuCount() - c - waited
+  WaitDrawn(b)
+  LpmRdpDepth(#LPM_Z_OFF)
+  Select s_view
+    Case 0 : DrawResolve()
+    Case 1 : ShowBuffer(#COLOUR, 320, #LPM_TEX_RGBA16, 6)
+    Case 2 : ShowBuffer(#NORMALS, 160, #LPM_TEX_RGBA32, 5)
+    Case 3 : ShowBuffer(#LIGHT, 160, #LPM_TEX_RGBA16, 10)
+    Case 4 : DrawResolve() : ShowTiles(k)
+  EndSelect
+  Listed()
+  a = LpmRdpDetachTarget()
+  WaitDrawn(a)
+  a = LpmRdpDetachTarget()
+  WaitDrawn(a)
+  sent = sent + 2
+  If f : If LpmRdpBlockRun(f) = 0 : drawErrs = drawErrs + 1 : EndIf : EndIf
+  Listed()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages; a button turns the page.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      If resolveBlk = 0 : RecordResolve() : EndIf
+      LpmRdpModeFill(LpmRgb16(10, 12, 26)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: deferred lighting")
+        LpmTextDraw(@cardA[0], 16, #TEXT)
+      Else
+        LpmTextPrint(title, 160, 13, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, #TEXT)
+      EndIf
+      LpmTextPrint(small, 160, #FOOT, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To #OUT_WORDS - 1 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  threeFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  LpmT3dIdentity(#M)
+  LpmT3dObject(#OBJECT, #M)
+  For k = 0 To 1 : LightConstants(#NUMBERS + k * $100, k) : Next
+  LoadScene()
+  Ran(3, Bool(meshErrs = 0 And pieces > 0))
+  Ran(4, LoadFile(4, #STONE, #GLOW - #STONE))
+  Ran(5, LoadFile(5, #GLOW, 256))
+  k = LoadFile(6, #RECORDS, 4096)                    ; by way of the lights' records, into cached memory
+  For k = 0 To 511 : paths[k] = PeekQ(#RECORDS + k * 8) : Next
+  For k = 0 To 1023 : sines[k] = LpmT3dSin(k * 0.00613592315) : Next
+  cam[12] = #F : cam[13] = #NEAR : cam[14] = 256.0
+  cam[15] = 16384.0 + 16383.5 * (#FAR + #NEAR) / (#FAR - #NEAR) : cam[16] = 16383.5 * 2.0 * #FAR * #NEAR / (#FAR - #NEAR)
+  cam[17] = 160.0 : cam[18] = 120.0 : cam[19] = 7.8125 : cam[20] = #ORB : cam[22] = #FAR
+  Ran(6, Bool(LpmCartFileLen(6) = 4096))
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("DEFERRED: steps " + Str(steps) + ", mesh " + Str(LpmMeshError()) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "A light costs work at every pixel it reaches. Here the stone is drawn first, without any light: its colour, the way it faces, its distance. Then the lights are worked out from those pictures, for the pixels that are seen and no others." + nl + "^1Deferred shading^0: Deering and others, 1988; Saito and Takahashi, 1990." + Chr(10) + "^1Tiled lights^0: Olsson and Assarsson, 2011." + nl + "Deferred rendering on the N64: after HailToDodongo's Tiny3D high-resolution texture example, 2025.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The crypt^0: up to 48 lights, each with its own colour and reach, lighting the stone pixel by pixel." + nl + "^1The lists^0: the CPU notes for each tile of 16 x 16 pixels which lights can reach it." + nl + "^1The light buffer^0: the RSP lights eight pixels at a time, at half the picture's size; the RDP multiplies it with the stone." + nl + "^1A, Z^0: the views.   ^1L, R^0: the lights.   ^1Stick, C^0: walk and look." + Chr(10) + "The font: Lato.")
+  If n = 0 Or k = 0 Or #TEXT + LpmTextHeight(@cardA[0]) > #FOOT Or #TEXT + LpmTextHeight(@cardB[0]) > #FOOT : drawErrs = drawErrs + 1 : EndIf
+  LpmPadScan()
+  TitleCard()
+  LpmRdpKick()                                       ; the first picture's lists begin in an empty region
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: fields from the stop before; the eye x y z; the point looked at x y z, in hundredths of a unit. A 0 ends it.
+stops:
+  Data.l 1, 0, 170, 890, 0, 160, -900                     ; the south end of the nave
+  Data.l 420, 0, 160, 250, 0, 150, -900                   ; along it
+  Data.l 330, 0, 190, -20, -500, 100, -600                ; to the middle, turning to the west aisle
+  Data.l 300, -430, 160, 60, -600, 120, -800              ; through the arcade
+  Data.l 360, -460, 150, -400, -100, 160, -950            ; along the aisle, back to the nave
+  Data.l 330, -60, 180, -400, 500, 120, 150               ; through the arcade again, across the nave
+  Data.l 330, 450, 150, -400, 650, 110, 300               ; into the east aisle
+  Data.l 360, 470, 170, 390, -100, 150, -300              ; along it, looking back in
+  Data.l 300, 80, 200, 520, -500, 140, 900                ; the nave
+  Data.l 330, 0, 170, 890, 0, 160, -900                   ; back to the start
+  Data.l 0, 0, 0, 0, 0, 0, 0
+; From this field of the tour on: this view, this many lights.
+marks:
+  Data.l 0, 0, 32, 240, 0, 48, 780, 1, 48, 930, 2, 48, 1080, 3, 48, 1290, 4, 48, 1500, 0, 48
+  Data.l $7FFFFFFF, 0, 0
+constants:                                           ; the numbers + 64 to + 127
+  Data.w 32767, 24576, 16384, 10240, 6144, 3584, 2048, 1
+  Data.w $8000, 16384, 8192, 4096, 4, 2, $FC00, 512
+  Data.w 500, 32767, 4, $7C00, $1000, $80, 2, 1
+  Data.w 0, 256, 0, 0, 0, 512, 3, 0
+EndDataSection
+
+Main()

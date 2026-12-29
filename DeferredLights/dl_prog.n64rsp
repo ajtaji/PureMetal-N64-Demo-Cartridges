@@ -1,0 +1,26 @@
+; ======================================================================
+;  dl_prog.n64rsp - the RSP program of the deferred lights: the 3D pipeline and the light buffer
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads
+;  one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has its own segments; this program adds
+;  one, the lighting of dl_light.n64rsp.
+;  PARTS OF THE PIPELINE: textured triangles and the clipper. Skinned meshes are left out.
+; ======================================================================
+XIncludeFile "dl_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #DL_SEG_LIGHT)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "dl_light.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #DL_CMD_LIGHT
+      If RspqSegment(#DL_SEG_LIGHT) : LightTiles() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

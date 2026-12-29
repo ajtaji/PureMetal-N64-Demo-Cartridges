@@ -1,0 +1,419 @@
+; ======================================================================
+;  dl_lights.n64 - the CPU's part of the lighting: every light moved, and put into the lists of the tiles it reaches
+; ======================================================================
+;  LightsAsm(paths, n, cam, recs, counts, lists, orbs, sines) - VR4300 assembly
+;
+;  WHAT IT DOES, for each of n lights (1 - 64):
+;    1. its place: middle + swing x sine(phase + speed x time), each axis by itself
+;    2. from the eye, in the camera's axes: right vx, up vy, ahead d
+;    3. its record for the RSP (dl_light.n64rsp)
+;    4. the rectangle of 16 x 16 tiles its sphere can touch. The sphere stands in a box; an edge of the box at x is seen at
+;       x F / depth, furthest out where the depth is least (or, for an edge on the other side of the middle, greatest), so
+;       each side takes the depth d - R or d + R by its sign. The rectangle is never too small. A sphere that reaches the
+;       near plane takes the whole screen; one behind it or past the far plane takes nothing
+;    5. its number goes to the end of the list of each of these tiles. A list has room for 63
+;    6. where the program draws the light itself: a point on the screen, its half width and its depth
+;  Last the lengths go to the head of the lists. They are counted in cached memory, 300 bytes, because each is read and
+;  written many times; the numbers are only written, and go straight to memory for the RSP.
+;  RETURNS how many numbers found a full list.
+;
+;  A PATH, 64 bytes: +0 middle x y z, +12 swing x y z (floats); +24 phase x y z, +36 speed x y z (65,536ths of a turn, and of a
+;    turn a tick, 32 bits); +48 128 / R (16 bits), +52 R (float), +56 red green blue (16 bits each, 32,767 is full)
+;  THE CAMERA, floats: +0 eye, +12 right, +24 up, +36 ahead, +48 F = 120 / tan(half the angle up and down), +52 near, +56 256.0,
+;    +60 K1 +64 K2 (the depth in the Z buffer is K1 - K2 / d), +68 160.0, +72 120.0, +76 7.8125 (1000 / 128),
+;    +80 a light's half width; +84 the time in ticks (32 bits); +88 far
+;  A RECORD, 16 bytes: x y z from the eye in 256ths, 128 / R, red green blue, then two bytes: the depths d - R and d + R in 128
+;    thousandths, held to 0 - 255. Written as two doublewords
+;  AN ORB, 8 bytes: x, y, half width, depth (16 bits each); half width 0: not to be drawn
+;  REGISTERS: s0 the path, s1 the light's number, s2 the record, s3 the camera, s4 the counts, s5 the lists, s6 the orb,
+;    s7 the sines, a1 n, t9 the numbers without a place. $f16 - $f18 the eye, $f19 - $f27 the three axes, $f28 F, $f29 near,
+;    $f30 256.0, $f31 0. $f0 - $f2 the place, then from the eye; $f3 R; $f6 $f7 $f8 vx vy d; $f9 d - R; $f10 d + R.
+;  Two instructions always stand between a mul.s and the next multiplication or a branch (the VR4300's multiplication fault).
+; ======================================================================
+ProcedureNaked.i LightsAsm(paths.i, n.i, cam.i, recs.i, counts.i, lists.i, orbs.i, sines.i)
+  ASM
+    daddiu sp, sp, -64
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sll   s0, a0, 0
+    addu  s1, zero, zero
+    sll   s2, a3, 0
+    sll   s3, a2, 0
+    sll   s4, a4, 0
+    sll   s5, a5, 0
+    sll   s6, a6, 0
+    sll   s7, a7, 0
+    addu  t9, zero, zero
+    lwc1  $f16, 0(s3)
+    lwc1  $f17, 4(s3)
+    lwc1  $f18, 8(s3)
+    lwc1  $f19, 12(s3)
+    lwc1  $f20, 16(s3)
+    lwc1  $f21, 20(s3)
+    lwc1  $f22, 24(s3)
+    lwc1  $f23, 28(s3)
+    lwc1  $f24, 32(s3)
+    lwc1  $f25, 36(s3)
+    lwc1  $f26, 40(s3)
+    lwc1  $f27, 44(s3)
+    lwc1  $f28, 48(s3)
+    lwc1  $f29, 52(s3)
+    lwc1  $f30, 56(s3)
+    mtc1  zero, $f31
+    ; every count to 0: 38 doublewords (the table has 304 bytes)
+    addu  t0, s4, zero
+    addiu t1, zero, 38
+dla_zero:
+    sd    zero, 0(t0)
+    addiu t1, t1, -1
+    bne   t1, zero, dla_zero
+    addiu t0, t0, 8                     ; (delay slot)
+
+dla_light:
+    ; ---- 1. the place ----
+    lw    t8, 84(s3)                    ; t8: the time
+    lw    t0, 24(s0)                    ; x: phase + speed x time, 65,536 a turn; 1,024 sines of 4 bytes a turn
+    lw    t1, 36(s0)
+    mult  t1, t8
+    lwc1  $f0, 0(s0)
+    lwc1  $f4, 12(s0)
+    mflo  t1
+    addu  t0, t0, t1
+    srl   t0, t0, 4
+    andi  t0, t0, 0xFFC
+    addu  t0, s7, t0
+    lwc1  $f5, 0(t0)
+    lw    t0, 28(s0)                    ; y
+    lw    t1, 40(s0)
+    mult  t1, t8
+    lwc1  $f1, 4(s0)
+    lwc1  $f6, 16(s0)
+    mflo  t1
+    addu  t0, t0, t1
+    srl   t0, t0, 4
+    andi  t0, t0, 0xFFC
+    addu  t0, s7, t0
+    lwc1  $f7, 0(t0)
+    lw    t0, 32(s0)                    ; z
+    lw    t1, 44(s0)
+    mult  t1, t8
+    lwc1  $f2, 8(s0)
+    lwc1  $f8, 20(s0)
+    mflo  t1
+    addu  t0, t0, t1
+    srl   t0, t0, 4
+    andi  t0, t0, 0xFFC
+    addu  t0, s7, t0
+    lwc1  $f9, 0(t0)
+    mul.s $f4, $f4, $f5
+    sub.s $f0, $f0, $f16                ; the middle from the eye
+    sub.s $f1, $f1, $f17
+    mul.s $f6, $f6, $f7
+    sub.s $f2, $f2, $f18
+    lwc1  $f3, 52(s0)                   ; $f3: R
+    mul.s $f8, $f8, $f9
+    add.s $f0, $f0, $f4                 ; + the swing
+    add.s $f1, $f1, $f6
+    add.s $f2, $f2, $f8                 ; $f0 $f1 $f2: the place from the eye
+
+    ; ---- 2. in the camera's axes ----
+    mul.s $f6, $f0, $f19
+    nop
+    nop
+    mul.s $f4, $f1, $f20
+    nop
+    nop
+    mul.s $f5, $f2, $f21
+    add.s $f6, $f6, $f4
+    nop
+    mul.s $f7, $f0, $f22
+    add.s $f6, $f6, $f5                 ; $f6: vx
+    nop
+    mul.s $f4, $f1, $f23
+    nop
+    nop
+    mul.s $f5, $f2, $f24
+    add.s $f7, $f7, $f4
+    nop
+    mul.s $f8, $f0, $f25
+    add.s $f7, $f7, $f5                 ; $f7: vy
+    nop
+    mul.s $f4, $f1, $f26
+    nop
+    nop
+    mul.s $f5, $f2, $f27
+    add.s $f8, $f8, $f4
+    lwc1  $f11, 76(s3)
+    add.s $f8, $f8, $f5                 ; $f8: d
+    sub.s $f9, $f8, $f3                 ; $f9: d - R
+    add.s $f10, $f8, $f3                ; $f10: d + R
+
+    ; ---- 3. the record ----
+    mul.s $f0, $f0, $f30
+    nop
+    nop
+    mul.s $f1, $f1, $f30
+    trunc.w.s $f0, $f0
+    nop
+    mul.s $f2, $f2, $f30
+    trunc.w.s $f1, $f1
+    mfc1  t0, $f0
+    mul.s $f4, $f9, $f11
+    trunc.w.s $f2, $f2
+    mfc1  t1, $f1
+    mul.s $f5, $f10, $f11
+    trunc.w.s $f4, $f4
+    mfc1  t2, $f2
+    trunc.w.s $f5, $f5
+    mfc1  a2, $f4                       ; a2: d - R in 128 thousandths ...
+    mfc1  a3, $f5                       ; a3: ... and d + R
+    lhu   t3, 48(s0)
+    andi  t0, t0, 0xFFFF
+    andi  t1, t1, 0xFFFF
+    andi  t2, t2, 0xFFFF
+    dsll  t0, t0, 16
+    or    t0, t0, t1
+    dsll  t0, t0, 16
+    or    t0, t0, t2
+    dsll  t0, t0, 16
+    or    t0, t0, t3
+    sd    t0, 0(s2)
+    bgez  a2, dla_n1                    ; both held to 0 - 255, the second rounded up
+    slti  v0, a2, 256                   ; (delay slot)
+    addu  a2, zero, zero
+    addiu v0, zero, 1
+dla_n1:
+    bne   v0, zero, dla_n2
+    addiu a3, a3, 1                     ; (delay slot)
+    addiu a2, zero, 255
+dla_n2:
+    bgez  a3, dla_n3
+    slti  v0, a3, 256                   ; (delay slot)
+    addu  a3, zero, zero
+    addiu v0, zero, 1
+dla_n3:
+    bne   v0, zero, dla_n4
+    lhu   t0, 56(s0)                    ; (delay slot)
+    addiu a3, zero, 255
+dla_n4:
+    lhu   t1, 58(s0)
+    lhu   t2, 60(s0)
+    dsll  t0, t0, 16
+    or    t0, t0, t1
+    dsll  t0, t0, 16
+    or    t0, t0, t2
+    dsll  t0, t0, 8
+    or    t0, t0, a2
+    dsll  t0, t0, 8
+    or    t0, t0, a3
+    sd    t0, 8(s2)
+
+    ; ---- 4. the rectangle of tiles: t0 - t1 across, t2 - t3 down ----
+    lwc1  $f11, 88(s3)
+    c.lt.s $f10, $f29                   ; wholly before the near plane
+    bc1t  dla_orb
+    nop
+    c.lt.s $f11, $f9                    ; wholly past the far plane
+    bc1t  dla_orb
+    nop
+    addu  t0, zero, zero
+    addiu t1, zero, 19
+    addu  t2, zero, zero
+    addiu t3, zero, 14
+    c.lt.s $f9, $f29                    ; it reaches the near plane: the whole screen
+    bc1t  dla_put
+    nop
+    lwc1  $f12, 68(s3)                  ; 160
+    lwc1  $f13, 72(s3)                  ; 120
+    sub.s $f4, $f6, $f3                 ; the left side: over d - R when it is left of the middle, else d + R
+    mov.s $f5, $f10
+    c.lt.s $f4, $f31
+    bc1f  dla_r1
+    nop
+    mov.s $f5, $f9
+dla_r1:
+    mul.s $f4, $f4, $f28
+    nop
+    nop
+    div.s $f4, $f4, $f5
+    add.s $f4, $f4, $f12
+    trunc.w.s $f4, $f4
+    mfc1  t0, $f4
+    add.s $f4, $f6, $f3                 ; the right side: the other way round
+    mov.s $f5, $f9
+    c.lt.s $f4, $f31
+    bc1f  dla_r2
+    nop
+    mov.s $f5, $f10
+dla_r2:
+    mul.s $f4, $f4, $f28
+    nop
+    nop
+    div.s $f4, $f4, $f5
+    add.s $f4, $f4, $f12
+    trunc.w.s $f4, $f4
+    mfc1  t1, $f4
+    add.s $f4, $f7, $f3                 ; the top: lines count downwards, so up is negative
+    neg.s $f4, $f4
+    mov.s $f5, $f10
+    c.lt.s $f4, $f31
+    bc1f  dla_r3
+    nop
+    mov.s $f5, $f9
+dla_r3:
+    mul.s $f4, $f4, $f28
+    nop
+    nop
+    div.s $f4, $f4, $f5
+    add.s $f4, $f4, $f13
+    trunc.w.s $f4, $f4
+    mfc1  t2, $f4
+    sub.s $f4, $f3, $f7                 ; the bottom
+    mov.s $f5, $f9
+    c.lt.s $f4, $f31
+    bc1f  dla_r4
+    nop
+    mov.s $f5, $f10
+dla_r4:
+    mul.s $f4, $f4, $f28
+    nop
+    nop
+    div.s $f4, $f4, $f5
+    add.s $f4, $f4, $f13
+    trunc.w.s $f4, $f4
+    mfc1  t3, $f4
+    bltz  t1, dla_orb                   ; off the picture on one side
+    slti  v0, t0, 320                   ; (delay slot)
+    beq   v0, zero, dla_orb
+    nop
+    bltz  t3, dla_orb
+    slti  v0, t2, 240                   ; (delay slot)
+    beq   v0, zero, dla_orb
+    nop
+    sra   t0, t0, 4                     ; pixels to tiles, held to the screen
+    sra   t1, t1, 4
+    sra   t2, t2, 4
+    sra   t3, t3, 4
+    bgez  t0, dla_c1
+    slti  v0, t1, 20                    ; (delay slot)
+    addu  t0, zero, zero
+dla_c1:
+    bne   v0, zero, dla_c2
+    nop
+    addiu t1, zero, 19
+dla_c2:
+    bgez  t2, dla_c3
+    slti  v0, t3, 15                    ; (delay slot)
+    addu  t2, zero, zero
+dla_c3:
+    bne   v0, zero, dla_put
+    nop
+    addiu t3, zero, 14
+
+    ; ---- 5. the number to the end of each tile's list ----
+dla_put:
+    sll   a4, t2, 2                     ; tile = 20 x row + column
+    addu  a4, a4, t2
+    sll   a4, a4, 2
+    addu  a4, a4, t0
+    subu  t1, t1, t0
+    addiu t1, t1, 1                     ; t1: tiles across
+    subu  t3, t3, t2
+    addiu t3, t3, 1                     ; t3: rows
+dla_row:
+    addu  a5, s4, a4                    ; a5: the tile's count
+    sll   a6, a4, 6
+    addu  a6, s5, a6                    ; a6: its list
+    addu  a7, t1, zero
+dla_tile:
+    lbu   v0, 0(a5)
+    slti  v1, v0, 63
+    beq   v1, zero, dla_full
+    addiu v0, v0, 1                     ; (delay slot)
+    addu  v1, a6, v0
+    sb    s1, 0(v1)
+    j     dla_next
+    sb    v0, 0(a5)                     ; (delay slot)
+dla_full:
+    addiu t9, t9, 1
+dla_next:
+    addiu a5, a5, 1
+    addiu a7, a7, -1
+    bne   a7, zero, dla_tile
+    addiu a6, a6, 64                    ; (delay slot)
+    addiu t3, t3, -1
+    bne   t3, zero, dla_row
+    addiu a4, a4, 20                    ; (delay slot)
+
+    ; ---- 6. the light itself on the screen ----
+dla_orb:
+    c.lt.s $f29, $f8
+    bc1t  dla_seen
+    nop
+    j     dla_orbed
+    sd    zero, 0(s6)                   ; (delay slot) behind the near plane
+dla_seen:
+    div.s $f4, $f28, $f8                ; pixels a unit there
+    lwc1  $f12, 68(s3)
+    lwc1  $f13, 72(s3)
+    lwc1  $f14, 80(s3)
+    lwc1  $f11, 64(s3)
+    div.s $f11, $f11, $f8               ; K2 / d
+    lwc1  $f15, 60(s3)
+    mul.s $f6, $f6, $f4
+    sub.s $f15, $f15, $f11
+    nop
+    mul.s $f7, $f7, $f4
+    add.s $f6, $f12, $f6
+    trunc.w.s $f15, $f15
+    mul.s $f14, $f14, $f4
+    sub.s $f7, $f13, $f7
+    trunc.w.s $f6, $f6
+    trunc.w.s $f7, $f7
+    trunc.w.s $f14, $f14
+    mfc1  t0, $f6
+    mfc1  t1, $f7
+    mfc1  t2, $f14
+    mfc1  t3, $f15
+    sh    t0, 0(s6)
+    sh    t1, 2(s6)
+    addiu t2, t2, 1
+    sh    t2, 4(s6)
+    sh    t3, 6(s6)
+dla_orbed:
+    addiu s1, s1, 1
+    addiu s0, s0, 64
+    addiu s2, s2, 16
+    slt   v0, s1, a1
+    bne   v0, zero, dla_light
+    addiu s6, s6, 8                     ; (delay slot)
+
+    ; ---- the lengths to the heads of the lists ----
+    addiu t1, zero, 300
+dla_head:
+    lbu   v0, 0(s4)
+    addiu s4, s4, 1
+    addiu t1, t1, -1
+    sb    v0, 0(s5)
+    bne   t1, zero, dla_head
+    addiu s5, s5, 64                    ; (delay slot)
+
+    addu  a0, t9, zero
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    jr    ra
+    daddiu sp, sp, 64                   ; (delay slot)
+  EndASM
+EndProcedure

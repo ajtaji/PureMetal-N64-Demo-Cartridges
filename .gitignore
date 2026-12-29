@@ -30,3 +30,4 @@ LightShafts/*.z64
 DepthOfField/*.z64
 FluidSmoke/*.z64
 Cloth/*.z64
+DeferredLights/*.z64
