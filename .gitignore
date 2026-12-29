@@ -28,3 +28,4 @@ AmbientOcclusion/*.z64
 GaussSplats/*.z64
 LightShafts/*.z64
 DepthOfField/*.z64
+FluidSmoke/*.z64

@@ -1,0 +1,411 @@
+; ======================================================================
+;  fs_force.n64rsp - ink in water, segment 2: the brushes and the forces
+; ======================================================================
+;  The solver's idea is Jos Stam's, "Stable Fluids", 1999: look back along the flow for what moves, then take the divergence out
+;  with a pressure. This is an independent implementation in PureMetal.
+;  The force that keeps the whirls alive is vorticity confinement (Ronald Fedkiw, Jos Stam, Henrik Wann Jensen, "Visual
+;  Simulation of Smoke", 2001).
+;
+;  FsForce: three commands. RspqArg(0) is the parameter block's address (fs_ids.pmi).
+;    #FS_CMD_STIR   a round brush on U1, V1: the water inside takes the brush's own speed, softly towards the edge
+;    #FS_CMD_DROP   the same on the ink's three colours
+;                   RspqArg(1) the window's first cell in bytes, (2) the middle in 64ths of a cell from there, x << 16 | y,
+;                   (3) 128 / the radius in cells, (4) and (5) what the brush leaves: two or three halves
+;    #FS_CMD_FORCE  U1, V1, the curl W and the ink -> U0, V0: the whirls' force, the ink's lift, the drag, 0 in stone
+; ======================================================================
+#RSP_SEGMENT_FsForce = #FS_SEG_FORCE
+ProcedureNaked FsForce()
+  ASM
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu k0, zero, global_rspq_scratch+2224    ; the constants and, at + 160, the parameter block (fs_ids.pmi)
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 287
+    lw t0, global_rspq_id(zero)
+    addiu t1, zero, 34                          ; #FS_CMD_STIR
+    beq t0, t1, fsf_sv
+    nop
+    addiu t1, zero, 35                          ; #FS_CMD_DROP
+    bne t0, t1, fsf_force
+    nop
+fsf_si:
+    lw t0, global_rspqarg+8(zero)               ; the middle, 64ths of a cell from the window's first one: x << 16 | y
+    lw t1, global_rspqarg+12(zero)              ; 1 / the radius
+    lw t2, global_rspqarg+16(zero)              ; what it goes to
+    lw t3, global_rspqarg+20(zero)
+    addiu a0, zero, global_rspq_scratch+2208
+    sw t0, 0(a0)
+    sw t1, 4(a0)
+    sw t2, 8(a0)
+    sw t3, 12(a0)
+    lqv $v31[0], 0(a0)                          ; x, y, -, 1 / r, the values
+    addiu a1, zero, global_rspq_scratch+2336
+    lqv $v30[0], 0(a1)                          ; 512, 64, 2048, 16, ..
+    vxor $v29, $v29, $v29
+    lqv $v20[0], 16(a1)                         ; 0, 64 .. 448: the cells across, in 64ths
+    vadd $v21, $v20, $v30[0]
+    vadd $v22, $v21, $v30[0]
+    vsub $v20, $v20, $v31[0]
+    vsub $v21, $v21, $v31[0]
+    vsub $v22, $v22, $v31[0]
+    vmudh $v20, $v20, $v31[3]                   ; the distance across over the radius: 8,192 is 1
+    vmudh $v21, $v21, $v31[3]                   ; the distance across over the radius: 8,192 is 1
+    vmudh $v22, $v22, $v31[3]                   ; the distance across over the radius: 8,192 is 1
+    vmulf $v20, $v20, $v20                      ; squared: 2,048 is 1
+    vmulf $v21, $v21, $v21                      ; squared: 2,048 is 1
+    vmulf $v22, $v22, $v22                      ; squared: 2,048 is 1
+    lw s0, global_rspqarg+4(zero)               ; the window, bytes from cell (0, 0)
+    lw s1, global_rspq_scratch+2420(zero)
+    lw s7, global_rspq_scratch+2424(zero)
+    addu s1, s1, s0
+    addiu s3, zero, 0                           ; the colour in hand: 0, 2, 4
+    addiu a2, zero, global_rspq_scratch+2216    ; its value
+fsf_si_colour:
+    addiu k0, zero, global_rspq_scratch+0
+    addu k1, s1, zero
+    lui v0, 0x0781
+    jal rspqk_dma_in
+    ori v0, v0, 0x1017
+    addiu a4, zero, 18
+    lsv $v28[0], 0(a2)                          ; the colour's value, 128ths
+    vsub $v24, $v29, $v31[1]                    ; the first row, 64ths from the middle
+    addiu t0, zero, global_rspq_scratch+0
+fsf_si_row:
+    vmudh $v25, $v24, $v31[3]                   ; the distance down over the radius
+    luv $v8[0], 0(t0)
+    vsub $v0, $v29, $v20
+    luv $v10[0], 8(t0)
+    vsub $v1, $v29, $v21
+    luv $v12[0], 16(t0)
+    vsub $v2, $v29, $v22
+    addiu a4, a4, -1
+    vmulf $v25, $v25, $v25
+    vadd $v0, $v0, $v30[2]                      ; 1 - x x
+    vadd $v1, $v1, $v30[2]                      ; 1 - x x
+    vadd $v2, $v2, $v30[2]                      ; 1 - x x
+    vsub $v9, $v8, $v28[0]
+    vsub $v0, $v0, $v25                         ; - y y
+    vsub $v1, $v1, $v25                         ; - y y
+    vsub $v2, $v2, $v25                         ; - y y
+    vsub $v11, $v10, $v28[0]
+    vge $v0, $v0, $v29                          ; 0 outside the circle
+    vge $v1, $v1, $v29                          ; 0 outside the circle
+    vge $v2, $v2, $v29                          ; 0 outside the circle
+    vsub $v13, $v12, $v28[0]
+    vmudh $v0, $v0, $v30[3]                     ; 32,767 is 1
+    vmudh $v1, $v1, $v30[3]                     ; 32,767 is 1
+    vmudh $v2, $v2, $v30[3]                     ; 32,767 is 1
+    vadd $v24, $v24, $v30[1]                    ; a row on
+    vmulf $v0, $v0, $v0                         ; squared: a soft edge
+    vmulf $v1, $v1, $v1                         ; squared: a soft edge
+    vmulf $v2, $v2, $v2                         ; squared: a soft edge
+    vmulf $v9, $v9, $v0
+    vmulf $v11, $v11, $v1
+    vmulf $v13, $v13, $v2
+    vsub $v8, $v8, $v9
+    vsub $v10, $v10, $v11
+    vsub $v12, $v12, $v13
+    suv $v8[0], 0(t0)
+    suv $v10[0], 8(t0)
+    suv $v12[0], 16(t0)
+    bne a4, zero, fsf_si_row
+    addiu t0, t0, 24
+    addiu k0, zero, global_rspq_scratch+0
+    addu k1, s1, zero
+    lui v0, 0x0781
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x1017
+    addiu s3, s3, 2
+    addiu t0, zero, 6
+    addu s1, s1, s7
+    bne s3, t0, fsf_si_colour
+    addiu a2, a2, 2
+    j fsf_leave
+    nop
+fsf_sv:
+    lw t0, global_rspqarg+8(zero)               ; the middle, 64ths of a cell from the window's first one: x << 16 | y
+    lw t1, global_rspqarg+12(zero)              ; 1 / the radius
+    lw t2, global_rspqarg+16(zero)              ; what it goes to
+    lw t3, global_rspqarg+20(zero)
+    addiu a0, zero, global_rspq_scratch+2208
+    sw t0, 0(a0)
+    sw t1, 4(a0)
+    sw t2, 8(a0)
+    sw t3, 12(a0)
+    lqv $v31[0], 0(a0)                          ; x, y, -, 1 / r, the values
+    addiu a1, zero, global_rspq_scratch+2336
+    lqv $v30[0], 0(a1)                          ; 512, 64, 2048, 16, ..
+    vxor $v29, $v29, $v29
+    lqv $v20[0], 16(a1)                         ; 0, 64 .. 448: the cells across, in 64ths
+    vadd $v21, $v20, $v30[0]
+    vsub $v20, $v20, $v31[0]
+    vsub $v21, $v21, $v31[0]
+    vmudh $v20, $v20, $v31[3]                   ; the distance across over the radius: 8,192 is 1
+    vmudh $v21, $v21, $v31[3]                   ; the distance across over the radius: 8,192 is 1
+    vmulf $v20, $v20, $v20                      ; squared: 2,048 is 1
+    vmulf $v21, $v21, $v21                      ; squared: 2,048 is 1
+    lw s0, global_rspqarg+4(zero)               ; the window, bytes from cell (0, 0)
+    lw s1, global_rspq_scratch+2392(zero)
+    lw s2, global_rspq_scratch+2396(zero)
+    addu s1, s1, s0
+    addu s2, s2, s0
+    addiu k0, zero, global_rspq_scratch+0
+    addu k1, s1, zero
+    lui v0, 0x0700
+    jal rspqk_dma_in_async
+    ori v0, v0, 0xF01F
+    addiu k0, zero, global_rspq_scratch+512
+    addu k1, s2, zero
+    lui v0, 0x0700
+    jal rspqk_dma_in
+    ori v0, v0, 0xF01F
+    addiu a4, zero, 16
+    vsub $v24, $v29, $v31[1]                    ; the first row, 64ths from the middle
+    addiu t0, zero, global_rspq_scratch+0
+fsf_sv_row:
+    vmudh $v25, $v24, $v31[3]                   ; the distance down over the radius
+    lqv $v8[0], 0(t0)
+    vsub $v0, $v29, $v20
+    lqv $v10[0], 512(t0)
+    vsub $v1, $v29, $v21
+    lqv $v12[0], 16(t0)
+    lqv $v14[0], 528(t0)
+    vadd $v24, $v24, $v30[1]                    ; a row on
+    vmulf $v25, $v25, $v25
+    addiu a4, a4, -1
+    vadd $v0, $v0, $v30[2]                      ; 1 - x x
+    vadd $v1, $v1, $v30[2]                      ; 1 - x x
+    vsub $v9, $v8, $v31[4]                      ; what is there less what it goes to
+    vsub $v11, $v10, $v31[5]                    ; what is there less what it goes to
+    vsub $v0, $v0, $v25                         ; - y y
+    vsub $v1, $v1, $v25                         ; - y y
+    vsub $v13, $v12, $v31[4]                    ; what is there less what it goes to
+    vsub $v15, $v14, $v31[5]                    ; what is there less what it goes to
+    vge $v0, $v0, $v29                          ; 0 outside the circle
+    vge $v1, $v1, $v29                          ; 0 outside the circle
+    vmudh $v0, $v0, $v30[3]                     ; 32,767 is 1
+    vmudh $v1, $v1, $v30[3]                     ; 32,767 is 1
+    vmulf $v0, $v0, $v0                         ; squared: a soft edge
+    vmulf $v1, $v1, $v1                         ; squared: a soft edge
+    vmulf $v9, $v9, $v0
+    vmulf $v11, $v11, $v0
+    vmulf $v13, $v13, $v1
+    vmulf $v15, $v15, $v1
+    vsub $v8, $v8, $v9
+    vsub $v10, $v10, $v11
+    vsub $v12, $v12, $v13
+    vsub $v14, $v14, $v15
+    sqv $v8[0], 0(t0)
+    sqv $v10[0], 512(t0)
+    sqv $v12[0], 16(t0)
+    sqv $v14[0], 528(t0)
+    bne a4, zero, fsf_sv_row
+    addiu t0, t0, 32
+    addiu k0, zero, global_rspq_scratch+0
+    addu k1, s1, zero
+    lui v0, 0x0700
+    jal rspqk_dma_out_async
+    ori v0, v0, 0xF01F
+    addiu k0, zero, global_rspq_scratch+512
+    addu k1, s2, zero
+    lui v0, 0x0700
+    jal rspqk_dma_out_async
+    ori v0, v0, 0xF01F
+    j fsf_leave
+    nop
+fsf_force:
+    addiu t0, zero, global_rspq_scratch+2448
+    lqv $v31[0], 0(t0)                          ; the lift of the three colours, the drag, the curl's strength, its slope
+    vxor $v30, $v30, $v30
+    addu s1, zero, zero                         ; s1: the row, bytes
+    addu s2, zero, zero                         ; s2: its row of the ink (every second one)
+    addu s3, zero, zero                         ; s3: its row of the mask
+    addiu s4, zero, global_rspq_scratch+0       ; the curl's rows: above ..
+    addiu s5, zero, global_rspq_scratch+128     ; .. this one ..
+    addiu s6, zero, global_rspq_scratch+256     ; .. below
+    lw k1, global_rspq_scratch+2400(zero)
+    addu k0, s4, zero
+    addiu k1, k1, -144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    lw k1, global_rspq_scratch+2400(zero)
+    addu k0, s5, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu s0, zero, 64
+fsf_f_row:
+    lw k1, global_rspq_scratch+2400(zero)
+    addu k0, s6, zero
+    addu k1, k1, s1
+    addiu k1, k1, 144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    lw k1, global_rspq_scratch+2392(zero)       ; U
+    addiu k0, zero, global_rspq_scratch+384
+    addu k1, k1, s1
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    lw k1, global_rspq_scratch+2396(zero)       ; V
+    addiu k0, zero, global_rspq_scratch+512
+    addu k1, k1, s1
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    lw a6, global_rspq_scratch+2420(zero)       ; the ink's three colours
+    lw a7, global_rspq_scratch+2424(zero)
+    addu a6, a6, s2
+    addiu k0, zero, global_rspq_scratch+640
+    addu k1, a6, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu a6, a6, a7
+    addiu k0, zero, global_rspq_scratch+768
+    addu k1, a6, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu a6, a6, a7
+    addiu k0, zero, global_rspq_scratch+896
+    addu k1, a6, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu a6, a6, a7
+    lw k1, global_rspq_scratch+2412(zero)       ; the mask: $FFFF in stone
+    addiu k0, zero, global_rspq_scratch+1024
+    addu k1, k1, s3
+    addiu k1, k1, 128
+    jal rspqk_dma_in
+    addiu v0, zero, 127
+    addu t0, s5, zero
+    addiu t1, s5, -2
+    addiu t2, s5, 2
+    addu t3, s4, zero
+    addu a0, s6, zero
+    addiu a1, zero, global_rspq_scratch+384
+    addiu a2, zero, global_rspq_scratch+640
+    addiu a3, zero, 4
+    ; 16 cells a turn. N is the way the strength of the curl rises, held between -1 and 1; the force N x curl pushes
+    ; water round its whirls again, which the coarse cells smear. The ink lifts the water it is in
+fsf_f_cells:
+    lqv $v0[0], 0(t1)                           ; the curl's size to the left ..
+    lqv $v1[0], 0(t2)                           ; .. to the right ..
+    lqv $v15[0], 16(t2)                         ; .. to the right ..
+    lrv $v15[0], 32(t2)
+    lqv $v2[0], 0(t3)                           ; .. above ..
+    lqv $v14[0], 16(t1)                         ; the curl's size to the left ..
+    lqv $v17[0], 16(a0)                         ; .. and below
+    vabs $v15, $v15, $v15
+    lqv $v3[0], 0(a0)                           ; .. and below
+    vabs $v2, $v2, $v2
+    lrv $v0[0], 16(t1)
+    lrv $v1[0], 16(t2)
+    vabs $v17, $v17, $v17
+    vabs $v3, $v3, $v3
+    lqv $v8[0], 128(a2)
+    lqv $v16[0], 16(t3)                         ; .. above ..
+    vabs $v0, $v0, $v0
+    lqv $v7[0], 0(a2)
+    vabs $v1, $v1, $v1
+    lrv $v14[0], 32(t1)
+    vsub $v3, $v3, $v2                          ; more below than above
+    vabs $v16, $v16, $v16
+    lqv $v21[0], 16(a2)
+    lqv $v22[0], 144(a2)
+    vsub $v0, $v0, $v1                          ; less to the right than to the left
+    vabs $v14, $v14, $v14
+    lqv $v23[0], 272(a2)
+    vsub $v17, $v17, $v16                       ; more below than above
+    lqv $v4[0], 0(t0)                           ; the curl
+    vmudh $v3, $v3, $v31[5]
+    lqv $v6[0], 128(a1)
+    lqv $v19[0], 16(a1)
+    vmudh $v0, $v0, $v31[5]                     ; held at 1
+    vsub $v14, $v14, $v15                       ; less to the right than to the left
+    lqv $v18[0], 16(t0)                         ; the curl
+    lqv $v9[0], 256(a2)
+    vmudh $v17, $v17, $v31[5]
+    vmulf $v3, $v3, $v4                         ; the force across
+    lqv $v10[0], 640(a1)
+    vmulf $v0, $v0, $v4                         ; the force down
+    lqv $v5[0], 0(a1)
+    vmudn $v12, $v7, $v31[0]                    ; the lift (two bytes: the lower one counts next to nothing)
+    lqv $v20[0], 144(a1)
+    vmadn $v12, $v8, $v31[1]
+    lqv $v24[0], 656(a1)
+    vmadn $v12, $v9, $v31[2]
+    addiu t0, t0, 32
+    vmadm $v12, $v6, $v31[3]                    ; + v
+    addiu a0, a0, 32
+    vmadm $v12, $v0, $v31[4]
+    addiu a3, a3, -1
+    vmudh $v14, $v14, $v31[5]                   ; held at 1
+    addiu a2, a2, 32
+    vnor $v24, $v24, $v30
+    addiu t1, t1, 32
+    vnor $v10, $v10, $v30
+    addiu t2, t2, 32
+    vmulf $v17, $v17, $v18                      ; the force across
+    addiu t3, t3, 32
+    vmulf $v14, $v14, $v18                      ; the force down
+    vmudn $v26, $v21, $v31[0]                   ; the lift (two bytes: the lower one counts next to nothing)
+    vmadn $v26, $v22, $v31[1]
+    vmadn $v26, $v23, $v31[2]
+    vmadm $v26, $v20, $v31[3]                   ; + v
+    vmadm $v26, $v14, $v31[4]
+    vmudm $v25, $v19, $v31[3]                   ; u, a little slower
+    vmadm $v25, $v17, $v31[4]
+    vmudm $v11, $v5, $v31[3]                    ; u, a little slower
+    vmadm $v11, $v3, $v31[4]
+    vand $v26, $v26, $v24
+    vand $v25, $v25, $v24                       ; 0 in stone
+    vand $v12, $v12, $v10
+    vand $v11, $v11, $v10                       ; 0 in stone
+    sqv $v26[0], 144(a1)
+    sqv $v25[0], 16(a1)
+    sqv $v12[0], 128(a1)
+    sqv $v11[0], 0(a1)
+    bne a3, zero, fsf_f_cells
+    addiu a1, a1, 32
+    lw k1, global_rspq_scratch+2384(zero)
+    addiu k0, zero, global_rspq_scratch+384
+    addu k1, k1, s1
+    jal rspqk_dma_out_async
+    addiu v0, zero, 127
+    lw k1, global_rspq_scratch+2388(zero)
+    addiu k0, zero, global_rspq_scratch+512
+    addu k1, k1, s1
+    jal rspqk_dma_out_async
+    addiu v0, zero, 127
+    addu t0, s4, zero                           ; the three rows of the curl move up
+    addu s4, s5, zero
+    addu s5, s6, zero
+    addu s6, t0, zero
+    addiu s1, s1, 144
+    addiu s2, s2, 288
+    addiu s0, s0, -1
+    bne s0, zero, fsf_f_row
+    addiu s3, s3, 256
+fsf_leave:
+    jal rspqk_dma_idle                          ; every row has landed
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure

@@ -1,0 +1,35 @@
+; ======================================================================
+;  fs_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's. The assembly compares with these numbers.
+#FS_CMD_VELOCITY = 32             ; fs_advect.n64rsp
+#FS_CMD_INK = 33
+#FS_CMD_STIR = 34                 ; fs_force.n64rsp
+#FS_CMD_DROP = 35
+#FS_CMD_FORCE = 36
+#FS_CMD_DIFF = 37                 ; fs_press.n64rsp
+#FS_CMD_RELAX = 38
+#FS_CMD_FLOW = 39
+#FS_CMD_PAINT = 40                ; fs_paint.n64rsp
+#FS_CMD_SHOW = 41
+#FS_CMD_LAST = 42
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#FS_SEG_ADVECT = 1
+#FS_SEG_FORCE = 2
+#FS_SEG_PRESS = 3
+#FS_SEG_PAINT = 10
+; THE PARAMETER BLOCK, 288 bytes, written by the CPU, read at the start of every command: the RSP's 4 KB are full, so the
+; assembly's constants travel with it. Addresses are of a field's cell (0, 0).
+;    +0 the assembly's constants, 160 bytes (the program's data section, "constants")
+;  #FS_WORDS = +160:
+;    +0 U0  +4 V0   the velocity: 64 x 64 halves, a row every 144 bytes (72 cells: a margin of 4 on every side)
+;    +8 U1  +12 V1  the same after the water has carried itself along
+;   +16 W, +20 S, +24 P   the curl, the divergence, the pressure: the same shape
+;   +28 the mask: a row every 256 bytes: 64 bytes (stone neighbours x 64), 64 bytes (64 in water, 0 in stone), 64 halves
+;       ($FFFF in stone)
+;   +32 the ink before, +36 after: 128 x 128 bytes, a row every 144 (a margin of 8), +40 the bytes from one colour to the next
+;   +44 the picture   +48 the passes of two pressure steps   +52 what fades, 64ths of an ink step a picture
+;   +56 the dither's start   +60 the paints (240 bytes: 4 rows of 8 reds, 8 greens, 8 blues; the weights)
+;   +64 eight halves: the lift of the three colours, the drag (65,536ths kept), the curl's strength, its slope
+;   +80 eight halves: the fastest flow, the same below 0, the pressure kept (32,768ths), what is added to it
+#FS_WORDS = 160

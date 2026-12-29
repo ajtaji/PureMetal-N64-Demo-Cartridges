@@ -1,0 +1,845 @@
+; ======================================================================
+;  fluid_smoke.n64 - PureMetal tech demo: ink in water (Nintendo 64)
+; ======================================================================
+;  The solver's idea is Jos Stam's, "Stable Fluids", 1999: look back along the flow for what moves, then take the divergence out
+;  with a pressure. This is an independent implementation in PureMetal.
+;  Fluid on the Nintendo 64's RSP was done before: Plasma Pong 64 by acheronfail, 2026 (README.md, "Earlier work").
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  seven fields of the solver, 12 KB each, to $A0286000: U and V twice, the curl, the divergence, the pressure    the RSP's
+;    $A0286000  the ink twice, 64 KB each, to $A02A6000                                               the RSP's
+;    $A02A6000  the pools' masks and stones, 54 KB                   written by the PI, read by the RSP and the CPU
+;    $A02C0000  the ink as a texture, twice, 32 KB each              written by the RSP, read by the RDP
+;    $A02D0000  the parameter block; $A02D0200 the paints            written by the CPU, read by the RSP
+;    $A02D1000  the pictures: ball, marble, floor, granite, glow, 15 KB        written by the PI, read by the RDP
+;    $A02E0000  the Z buffer, 153,600 bytes, to $A0305800            the RDP's
+;    $80306000  the meshes, 93 KB, below $80320000                   built by the CPU, read by the RSP
+;    $A0320000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $A0330000  its two RDP lists, 2 x 224 KB, to $A03A0000          written by the RSP, read by the RDP. One holds a whole picture of
+;               the basin: with less the RSP waits for the RDP to draw before it can go on to the water
+;    $A03A0000  the frame block, 1 KB; $A03A0800 the object blocks, 128 bytes each       written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+; and nothing above $A0400000: it runs on 4 MB, and the last 4 KB of a larger memory are left alone.
+;
+;  WHAT IT IS. Ink in three pools of water that flows: springs of ink rise, curl round the stones and mix. The water is solved, not
+;  drawn beforehand: thirty times a second the RSP works out where every cell's water came from, what pushes it, and the pressure
+;  that keeps it from piling up. Seen flat over the whole screen, and as the water of a marble basin in a dark hall.
+;
+;  HOW IT WORKS. One picture:
+;    1. the RDP draws the water as the solver left it at the picture before
+;    2. meanwhile the RSP makes the next, and the CPU waits for each part and notes its time:
+;         the velocity carried along by itself, then the ink by the velocity       (fs_advect.n64rsp)
+;         the springs and the hand: brushes on the velocity and the ink; the curl; the forces       (fs_force.n64rsp, fs_press.n64rsp)
+;         the divergence; the pressure, two Jacobi steps a pass; the velocity less the pressure's slope       (fs_press.n64rsp)
+;         the ink, or a view of the velocity or the pressure, as a texture         (fs_paint.n64rsp)
+;    3. SYNC_FULL, the RDP's last command, goes behind the solver: it is a list of its own, and the RSP hands the RDP a new list only
+;       when the RDP has read the one before to its end. In front of the solver it held the RSP until the picture was nearly drawn
+;  THE NUMBERS. All are 16 bits, on the vector unit's eight elements, and saturate instead of wrapping round.
+;    the velocity   4,096ths of a cell a picture (s3.12), held within 3.9 cells: the window the advection fetches has a margin of
+;                   four. The smallest flow it knows is a cell in 137 seconds
+;    the pressure   2,048ths, so that the slope over two cells is the velocity's correction itself. It holds up to 16; the largest
+;                   seen in the three pools, in a model of the solver on a PC, was below 3. Only its slope matters, so its mean
+;                   drifts: the CPU takes the mean of 128 cells once a picture, and the RSP takes a quarter of it off every cell
+;    the products   summed in the 48-bit accumulator and rounded once, at the end
+;    the ink        a byte a colour and cell; worked out with six more bits, and what lies between two bytes is decided by a
+;                   dither that changes with every cell and picture, so slow ink moves as far, on the average, as it should
+;    the pressure loses a 128th a picture: what the rounding adds up cannot grow
+;  THE STONES are a mask: no velocity in them, and a neighbour in stone counts with the cell's own pressure, so no water goes in.
+;  THE CONTROLLER is described in README.md. THE TOUR: a minute through the three pools, flat, in the basin and by the views.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the tour's first round:
+;    +00 "FLUI" when every step ran, "FAIL" when one was refused      +04 the steps that ran (511: all)
+;    +08 LpmRdpErrors   +0C LpmRdpDropped   +10 LpmT3dError           +14 mesh errors (this program's x 256 + LpmMeshError)
+;    +18 LpmFontError   +1C textures and draws refused                +20 the round's pictures   +24 late ones: longer than two fields to
+;    make, or on the screen for more than two     +68 of these, the ones the screen showed too long
+;    times in microseconds, a picture: +28 the CPU's, average         +2C the whole picture's, average   +30 its longest
+;    +34 the solver's, average   +38 its longest                      +3C the fewest pressure steps in the round
+;    +40 what was left of the RSP's drawing, then the solver's parts, averages: +44 the velocity carried, +48 the ink carried,
+;    +4C springs, curl, forces   +50 the pressure   +54 its slope     +58 the texture
+;    +5C from a picture's start to its SYNC_FULL, average   +60 longest: the RDP's end or the solver's, whichever is later
+;    +64 the meshes' bytes   +6C the bytes of RDP commands the CPU wrote for a picture, the most   +70 pictures in which they filled
+;    one of the library's two regions of 32 KB
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "fs_ids.pmi"
+
+ASM
+  .rspfile "fs_prog.n64rsp"               ; cartridge file 0
+  .cartfile "fs_small.pmft"               ; 1: Lato 11
+  .cartfile "fs_pools.bin"                ; 2: the pools' masks and stones
+  .cartfile "fs_look.bin"                 ; 3: the pictures
+  .cartfile "fs_title.pmft"               ; 4: Lato 14
+EndASM
+
+#PICTURES = $A0200000
+#PICTURES_END = $A0271000
+#FIELD = $3000                            ; a field: 72 rows of 144 bytes
+#FIRST_CELL = $248                        ; from a field's start to its cell (0, 0)
+#U0 = $A0271000 + #FIRST_CELL
+#V0 = #U0 + #FIELD
+#U1 = #V0 + #FIELD
+#V1 = #U1 + #FIELD
+#CURL = #V1 + #FIELD
+#DIVERGENCE = #CURL + #FIELD
+#PRESSURE = #DIVERGENCE + #FIELD
+#INK = $A0286000                          ; a colour: 144 rows of 144 bytes, $5400 apart; the second set $10000 on
+#INK_COLOUR = $5400
+#INK_FIRST = $488                         ; from a colour's start to its cell (0, 0)
+#POOLS = $A02A6000 : #POOLS_ROOM = $1A000
+#POOL = $4800                             ; a pool's mask; the grid's row 0 is $400 in
+#SHOWN = $A02C0000                        ; a picture: $8000
+#BLOCK = $A02D0000
+#PAINTS = $A02D0200
+#LOOK = $A02D1000 : #LOOK_ROOM = $4000
+#BALL = #LOOK                             ; 32 x 32 x 32 bits: a ball from above
+#MARBLE = #LOOK + $1000                   ; 64 x 32 x 16
+#FLOOR = #LOOK + $2000                    ; the same
+#GRANITE = #LOOK + $3000                  ; 32 x 32 x 16
+#GLOW = #LOOK + $3800                     ; 32 x 32 x 8
+#ZBUFFER = $A02E0000
+#MESHES = $80306000 : #MESHES_END = $80320000
+#WORK = $A0320000 : #WORK_ROOM = $10000
+#LISTS = $A0330000 : #LISTS_ROOM = $70000
+#FRAME = $A03A0000
+#OBJECTS = $A03A0800                      ; 0 what stands still, 1 - 4 the lanterns, 5 - 8 the springs' balls and the hand's
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+#PACE = 2                                 ; fields every picture stays: 30 pictures a second, steady
+#TIME_HIGH = 30500                        ; microseconds of a whole picture; two fields are 33,366. More: fewer pressure steps ...
+#TIME_LOW = 28500                         ; ... less: more again
+#RELAX_LEAST = 12                         ; never fewer, unless the player asks for fewer
+#ALL_STEPS = 511
+#CARD = 240                               ; pictures the title card stays
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#FOV = 50.0                               ; degrees up and down
+#PIXELS = 257.34                          ; 120 / tan 25: how large a unit is at distance 1
+#ALONE = 300                              ; pictures without a hand on the controller before the tour goes on
+#WASH = 26                                ; pictures in which the old ink fades before another pool
+#SPRINGS = 3                              ; springs of ink a pool
+#SPRING = 60                              ; bytes of one in the table
+#LEG = 40                                 ; bytes of a part of the tour
+
+Global rq.i, small.i, steps.i
+Global title.i, card.i = 1, cardOff.i     ; the title card's picture, 0: over; a button was pressed
+Global ownMost.i, crossed.i               ; the CPU's RDP commands in a picture, bytes, the most; pictures that filled a region
+Global cardAt.i, footAt.i                 ; the card's text and its last line: where, from the text's own height
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardText.q[2048]
+Global Dim part.i[8], Dim mark.i[8]       ; the solver's times by its parts, microseconds; their fences
+Global picture.i, sent.i, made.i          ; pictures sent, SYNC_FULLs sent, pictures the solver has made
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i
+Global cpuUs.i, drawUs.i, wholeUs.i, solverUs.i, late.i, overstay.i, twoFields.i, t_wholeMost.i, t_solver.i, t_solverMost.i, t_whole.i, t_cpu.i, ownErrs.i
+Global relax.i = 20, relaxMost.i = 20     ; pressure steps a picture; as many as asked for
+Global pool.i, pools.i, want.i, wash.i    ; the pool in use; how many there are; the one asked for; how far the old ink has faded
+Global fade.i                             ; what fades of the ink, 64ths of a step a picture
+Global view.i, flat.i = 1                 ; 0 the ink, 1 the velocity, 2 the pressure; 1 flat, 0 in the basin
+Global Dim texView.i[2], Dim texPool.i[2] ; what the two textures show, and of which pool
+Global bearing.d, away.d = 18.0, height.d = 10.0            ; the camera: degrees round the basin (0 south), its distance, its height
+Global ex.d, ey.d, ez.d
+Global leg.i, legAt.i, byHand.i, idle.i, held.i, roundOver.i, resultDone.i
+Global hx.d = 32.0, hy.d = 30.0, hu.i, hv.i, handOn.i, pour.i, autoAt.i         ; the hand in the water: where, how fast, whether it is there
+Global Dim sx.d[3], Dim sy.d[3]           ; the springs' places in the picture being made ...
+Global Dim shownX.d[8], Dim shownY.d[8], Dim shownHand.i[2]                     ; ... and in the two textures: 3 springs and the hand each
+Global t_pictures.i, t_draw.i, t_drawMost.i, relaxLeast.i = 99, Dim t_part.i[8]
+Global mx.i, my.i                         ; a brush's window: its first cell
+
+XIncludeFile "fs_scene.n64"
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SOLVER
+; ----------------------------------------------------------------------
+
+; The paper's colours with the pattern that hides the steps of five bits, for the RSP: 0 to 31 each, in 32nds of a step.
+Procedure Paper(r.i, g.i, b.i)
+  Protected y.i, x.i, c.i, p.i
+  For y = 0 To 3
+    For c = 0 To 2
+      p = r : If c = 1 : p = g : ElseIf c = 2 : p = b : EndIf
+      For x = 0 To 7
+        PokeW(#PAINTS + y * 48 + c * 16 + x * 2, p * 32 + (PeekB(?bayer + y * 4 + (x & 3)) & 255) * 60)
+      Next
+    Next
+  Next
+EndProcedure
+
+; The pressure's mean, from 128 of its cells (0 is stone): what the RSP adds to every cell, a quarter of it at a time, so that the
+; mean stays near 0. The water does not notice: it is moved by the pressure's slope alone. The view of the pressure needs it.
+Procedure.i Level()
+  Protected x.i, y.i, v.i, n.i, sum.i
+  For y = 4 To 60 Step 8
+    For x = 2 To 62 Step 4
+      v = PeekW(#PRESSURE + y * 144 + x * 2)
+      If v : sum = sum + v : n = n + 1 : EndIf
+    Next
+  Next
+  If n = 0 : ProcedureReturn 0 : EndIf
+  ProcedureReturn -(sum / n) / 4
+EndProcedure
+
+; What the RSP makes a texture of. The ink: paper + weight x ink, of which relief comes from the slope to the upper left: an edge
+; of light. A view: each colour is its paper + three weights x (the first field, the second, the first's size).
+Procedure Paints()
+  Protected p.i = #PAINTS + 192, at.i = ?poolTable + pool * 48, to.i = ?poolTable + want * 48, k.i, w.i
+  Protected Dim c.i[3]
+  If view = 0
+    For k = 0 To 2                                   ; from this pool's paper to the next one's while the ink fades
+      c[k] = (PeekL(at + k * 4) * (#WASH - wash) + PeekL(to + k * 4) * wash) * 32 / #WASH
+    Next
+    Paper(c[0], c[1], c[2])
+  ElseIf view = 1
+    Paper(11 * 32, 11 * 32, 11 * 32)
+  Else
+    Paper(6 * 32, 5 * 32, 10 * 32)
+  EndIf
+  w = PeekL(at + 12) + PeekL(at + 16) : If w > 32767 : w = 32767 : EndIf : If w < -32768 : w = -32768 : EndIf
+  PokeW(p, w & $FFFF) : PokeW(p + 2, (0 - PeekL(at + 16)) & $FFFF) : PokeW(p + 4, $7C00) : PokeW(p + 6, 4096)
+  PokeW(p + 8, 128) : PokeW(p + 10, 2) : PokeW(p + 12, 1) : PokeW(p + 14, 0)
+  at = ?views : If view = 2 : at = ?views + 22 : EndIf
+  For k = 0 To 10 : PokeW(p + 16 + k * 2, PeekW(at + k * 2)) : Next
+EndProcedure
+
+; The numbers of the pool in use that the solver takes.
+Procedure PoolStart()
+  Protected at.i = ?poolTable + pool * 48, w.i = #BLOCK + #FS_WORDS, k.i
+  For k = 0 To 2 : PokeW(w + 64 + k * 2, PeekL(at + 20) & $FFFF) : Next   ; the inks' lift, below 0 is up
+  PokeW(w + 72, PeekL(at + 24))                      ; the whirls' force
+  fade = PeekL(at + 28)
+EndProcedure
+
+; Another pool is asked for: the old ink fades, the springs rest, the paper changes; then the stones are the new ones.
+Procedure Rinse()
+  If want = pool
+    If wash : wash = 0 : PoolStart() : EndIf
+    ProcedureReturn
+  EndIf
+  wash = wash + 1 : fade = 700
+  If wash >= #WASH : wash = 0 : pool = want : PoolStart() : EndIf
+EndProcedure
+
+; Everything the solver writes, cleared; what of the parameter block stays the same.
+Procedure SolverStart()
+  Protected k.i, w.i = #BLOCK + #FS_WORDS
+  For k = #PICTURES_END To #POOLS - 8 Step 8 : PokeQ(k, 0) : Next
+  For k = 0 To 79 : PokeW(#BLOCK + k * 2, PeekW(?constants + k * 2)) : Next
+  PokeL(w, #U0 & $7FFFFF) : PokeL(w + 4, #V0 & $7FFFFF) : PokeL(w + 8, #U1 & $7FFFFF) : PokeL(w + 12, #V1 & $7FFFFF)
+  PokeL(w + 16, #CURL & $7FFFFF) : PokeL(w + 20, #DIVERGENCE & $7FFFFF) : PokeL(w + 24, #PRESSURE & $7FFFFF)
+  PokeL(w + 40, #INK_COLOUR) : PokeL(w + 60, #PAINTS & $7FFFFF)
+  For k = 64 To 95 Step 2 : PokeW(w + k, 0) : Next
+  PokeW(w + 70, 65300) : PokeW(w + 74, 40)                                ; the drag; the slope of the whirls' force
+  PokeW(w + 80, 15974) : PokeW(w + 82, -15974) : PokeW(w + 84, 32512)     ; the fastest flow: 3.9 cells a picture
+  PoolStart()
+EndProcedure
+
+; Where a brush's window of w x h cells begins on a grid of n: round (x, y), the columns a multiple of step.
+Procedure Window(x.i, y.i, dx.i, dy.i, mostX.i, mostY.i, stp.i)
+  mx = x - dx : my = y - dy
+  If mx < 0 : mx = 0 : EndIf : If mx > mostX : mx = mostX : EndIf
+  If my < 0 : my = 0 : EndIf : If my > mostY : my = mostY : EndIf
+  mx = mx & ~(stp - 1)
+EndProcedure
+
+; A round brush at (x, y), cells of the velocity's grid, r cells wide (up to 4.25): the water inside takes the speed (u, v), 4,096ths of a cell
+; a picture. ink 1: it also takes the colour red, green, blue, 0 to 255.
+Procedure Brush(x.d, y.d, r.d, u.i, v.i, ink.i, red.i, green.i, blue.i)
+  Protected b.i = #BLOCK & $7FFFFF, wx.d, wy.d
+  Window(LpmT3dTrunc(x), LpmT3dTrunc(y), 7, 7, 48, 48, 4) : wx = mx : wy = my
+  LpmRspqCmd7(rq, #FS_CMD_STIR, b, my * 144 + mx * 2, (LpmT3dTrunc((x - wx) * 64.0) << 16) | (LpmT3dTrunc((y - wy) * 64.0) & $FFFF), LpmT3dTrunc(128.0 / r), ((u & $FFFF) << 16) | (v & $FFFF), 0, 0)
+  If ink
+    x = x * 2.0 + 0.5 : y = y * 2.0 + 0.5 : r = r * 2.0
+    Window(LpmT3dTrunc(x), LpmT3dTrunc(y), 8, 8, 104, 110, 8) : wx = mx : wy = my
+    LpmRspqCmd7(rq, #FS_CMD_DROP, b, my * 144 + mx, (LpmT3dTrunc((x - wx) * 64.0) << 16) | (LpmT3dTrunc((y - wy) * 64.0) & $FFFF), LpmT3dTrunc(128.0 / r), (red << 23) | (green << 7), blue << 23, 0)
+  EndIf
+EndProcedure
+
+; What stirs the water in picture n: the pool's springs of ink, each swaying in its own way, and the hand.
+Procedure Springs(n.i)
+  Protected k.i, at.i, a.d, r.d, u.d, v.d, w.d, c.i
+  at = ?springTable + pool * (#SPRINGS * #SPRING)
+  For k = 0 To #SPRINGS - 1
+    a = PeekL(at + 36) : w = n : a = (a * w + PeekL(at + 40)) * 0.001        ; the sway's angle
+    w = PeekL(at + 12) : sx[k] = (w * LpmT3dSin(a) + PeekL(at)) * 0.1
+    w = PeekL(at + 16) : sy[k] = (w * LpmT3dCos(a) + PeekL(at + 4)) * 0.1
+    r = PeekL(at + 8) : r = r * 0.1
+    w = PeekL(at + 44) : a = a * w * 0.1
+    u = PeekL(at + 28) : u = u * LpmT3dCos(a) + PeekL(at + 20)
+    v = PeekL(at + 32) : v = PeekL(at + 24) - v * LpmT3dSin(a)
+    c = PeekL(at + 48)
+    If want = pool : Brush(sx[k], sy[k], r, LpmT3dTrunc(u), LpmT3dTrunc(v), 1, (c >> 16) & 255, (c >> 8) & 255, c & 255) : EndIf
+    at = at + #SPRING
+  Next
+  If handOn And (hu Or hv Or pour)
+    c = PeekL(?springTable + pool * (#SPRINGS * #SPRING) + 48)
+    Brush(hx, hy, 2.8, hu, hv, pour, (c >> 16) & 255, (c >> 8) & 255, c & 255)
+  EndIf
+EndProcedure
+
+; One picture of the water, into texture k: the RSP's commands.
+Procedure SolveSend(k.i)
+  Protected w.i = #BLOCK + #FS_WORDS, b.i = #BLOCK & $7FFFFF
+  Paints()
+  PokeW(w + 86, Level() & $FFFF)
+  PokeL(w + 28, (#POOLS + pool * #POOL + $400) & $7FFFFF)
+  PokeL(w + 32, (#INK + #INK_FIRST + (made & 1) * $10000) & $7FFFFF) : PokeL(w + 36, (#INK + #INK_FIRST + (~made & 1) * $10000) & $7FFFFF)
+  PokeL(w + 44, (#SHOWN + k * $8000) & $7FFFFF)
+  PokeL(w + 48, relax >> 1) : PokeL(w + 52, fade) : PokeL(w + 56, (made * 37) & 63)
+  mark[0] = LpmRspqFence()
+  LpmRspqCmd(rq, #FS_CMD_VELOCITY, b, 0, 0)
+  mark[1] = LpmRspqFence()
+  LpmRspqCmd(rq, #FS_CMD_INK, b, 0, 0)
+  mark[2] = LpmRspqFence()
+  Springs(made)
+  LpmRspqCmd(rq, #FS_CMD_DIFF, b, 0, 0)
+  LpmRspqCmd(rq, #FS_CMD_FORCE, b, 0, 0)
+  mark[3] = LpmRspqFence()
+  LpmRspqCmd(rq, #FS_CMD_DIFF, b, 1, 0)
+  LpmRspqCmd(rq, #FS_CMD_RELAX, b, 0, 0)
+  mark[4] = LpmRspqFence()
+  LpmRspqCmd(rq, #FS_CMD_FLOW, b, 0, 0)
+  mark[5] = LpmRspqFence()
+  If view = 0
+    LpmRspqCmd(rq, #FS_CMD_PAINT, b, 0, 0)
+  ElseIf view = 1
+    LpmRspqCmd(rq, #FS_CMD_SHOW, b, #U0 & $7FFFFF, #V0 & $7FFFFF)
+  Else
+    LpmRspqCmd(rq, #FS_CMD_SHOW, b, #PRESSURE & $7FFFFF, #PRESSURE & $7FFFFF)
+  EndIf
+  mark[6] = LpmRspqFence()
+EndProcedure
+
+; The CPU waits for every part of it and notes its time; it has nothing else to do then.
+Procedure SolveWait(k.i)
+  Protected t.i, n.i, was.i
+  t = LpmCpuCount() : was = t
+  For n = 0 To 6
+    LpmRspqWait(mark[n])
+    part[n] = Us(LpmCpuCount() - was)
+    was = LpmCpuCount()
+  Next
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  solverUs = 0
+  For n = 1 To 6 : solverUs = solverUs + part[n] : Next
+  made = made + 1
+  texView[k] = view : texPool[k] = pool : shownHand[k] = handOn
+  For n = 0 To 2 : shownX[k * 4 + n] = sx[n] : shownY[k * 4 + n] = sy[n] : Next
+  shownX[k * 4 + 3] = hx : shownY[k * 4 + 3] = hy
+EndProcedure
+
+; Once a picture, from the whole time of the last picture that has ended: too long, and the pressure takes fewer steps, two at a time.
+Procedure Load()
+  If wholeUs > #TIME_HIGH
+    relax = relax - 2 : If relax < #RELAX_LEAST : relax = #RELAX_LEAST : EndIf
+  ElseIf wholeUs < #TIME_LOW
+    relax = relax + 2
+  EndIf
+  If relax > relaxMost : relax = relaxMost : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; The water flat over the whole screen: the pool's middle, 128 x 96 texels of the ink, at 2 1/2 times the size. The RDP's 4 KB hold
+; 16 rows; 14 of them become 35 lines, the next piece starts at the row after, and the two further rows are what bilinear looks at.
+; A view has 64 x 64 texels: 32 rows at a time, 5 times the size.
+Procedure FromAbove(k.i)
+  Protected at.i = #SHOWN + k * $8000, n.i, y.i, y1.i, t.i
+  LpmRdpTextureForget(at)                            ; the RSP has written a new picture under this address
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  If texView[k]
+    If LpmRdpLoadTextureSub(at, 64, 0, 6, 64, 32, #LPM_TEX_RGBA16) = 0 : ownErrs = ownErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, 0, 320, 150, 0, 7 << 5, 205, 205)
+    If LpmRdpLoadTextureSub(at, 64, 0, 36, 64, 28, #LPM_TEX_RGBA16) = 0 : ownErrs = ownErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, 150, 320, 240, 0, 37 << 5, 205, 205)
+    ProcedureReturn
+  EndIf
+  For n = 0 To 6
+    t = 14 + n * 14 : y = n * 35 : y1 = y + 35 : If y1 > 240 : y1 = 240 : EndIf
+    If LpmRdpLoadTextureSub(at, 128, 0, t, 128, 16, #LPM_TEX_RGBA16) = 0 : ownErrs = ownErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, y, 320, y1, 0, t << 5, 410, 410)
+  Next
+EndProcedure
+
+; The ball's picture at the cell (x, y), r pixels in radius, in a colour, over its shadow.
+Procedure RoundBall(x.d, y.d, r.i, red.i, green.i, blue.i)
+  Protected px.i = LpmT3dTrunc(x * 5.0 + 1.5), py.i = LpmT3dTrunc((y - 7.0) * 5.0 + 1.5), s.i = 16384 / r
+  LpmRdpPrimColour(0, 0, 0, 90)
+  LpmRdpTextureRectSub(px - r + 3, py - r + 4, px + r + 3, py + r + 4, 0, 0, s, s)
+  LpmRdpPrimColour(red, green, blue, 255)
+  LpmRdpTextureRectSub(px - r, py - r, px + r, py + r, 0, 0, s, s)
+EndProcedure
+
+; What stands in the water, from above, over the flat picture of texture k: the stones, the springs, the hand.
+Procedure Balls(k.i)
+  Protected at.i = #POOLS + pools * #POOL + texPool[k] * 64, n.i, x.d, y.d
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  If LpmRdpLoadTexture(#BALL, 32, 32, #LPM_TEX_RGBA32) = 0 : ownErrs = ownErrs + 1 : EndIf
+  For n = 0 To 7
+    If PeekW(at + n * 8 + 6)
+      x = PeekW(at + n * 8) : y = PeekW(at + n * 8 + 2)
+      RoundBall(x / 64.0, y / 64.0, (PeekW(at + n * 8 + 4) * 5 + 48) >> 6, 255, 255, 255)
+    EndIf
+  Next
+  For n = 0 To #SPRINGS - 1 : RoundBall(shownX[k * 4 + n], shownY[k * 4 + n], 6, 255, 196, 90) : Next
+  If shownHand[k] : RoundBall(shownX[k * 4 + 3], shownY[k * 4 + 3], 9, 150, 235, 255) : EndIf
+  LpmRdpBlender(0)
+EndProcedure
+
+; A texture for the next meshes: loaded, and handed to the RDP in the order of the 3D pipeline's own commands.
+Procedure Texture(h.i)
+  LpmT3dRdpFlush(rq)
+  If h = 0 : ownErrs = ownErrs + 1 : EndIf
+  If LpmT3dTexture(h) = 0 : ownErrs = ownErrs + 1 : EndIf
+EndProcedure
+
+Procedure Draw(ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAME, #OBJECTS + ob * 128, m) = 0 : ownErrs = ownErrs + 1 : EndIf
+EndProcedure
+
+Procedure Place(ob.i, x.d, y.d, z.d, size.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x, y, z)
+  LpmT3dScale(#M, size, size, size)
+  LpmT3dObject(#OBJECTS + ob * 128, #M)
+EndProcedure
+
+; A lantern's glow at the world's point (x, y, z), w and h units in radius, and its strength.
+Procedure Glow(x.d, y.d, z.d, w.d, h.d, much.i)
+  Protected d.d, px.i, py.i, rx.i, ry.i
+  If LpmT3dProject(#P, #V, x, y, z) = 0 : ProcedureReturn : EndIf
+  d = LpmT3dSqrt((x - ex) * (x - ex) + (y - ey) * (y - ey) + (z - ez) * (z - ez))
+  px = LpmT3dTrunc(lpm_t3d_px) : py = LpmT3dTrunc(lpm_t3d_py)
+  rx = LpmT3dTrunc(#PIXELS * w / d) + 1 : ry = LpmT3dTrunc(#PIXELS * h / d) + 1
+  If px + rx < 1 Or px - rx > 319 Or py + ry < 1 Or py - ry > 239 : ProcedureReturn : EndIf
+  LpmRdpPrimColour(255, 214, 140, much)
+  LpmRdpTextureRectSub(px - rx, py - ry, px + rx, py + ry, 0, 0, 16384 / rx, 16384 / ry)
+EndProcedure
+
+; The basin in its hall. The frame block and the balls' object blocks are written now: the RSP has nothing to do, SolveWait has waited.
+Procedure Basin(k.i)
+  Protected at.i = #SHOWN + k * $8000, n.i, h.i, x.d, z.d, t.d
+  LpmT3dSinCos(LpmT3dRad(bearing))
+  ex = lpm_t3d_sin * away : ey = height : ez = lpm_t3d_cos * away
+  LpmT3dLookAt(#V, ex, ey, ez, 0.0, -0.4, 0.0, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(#FRAME, #P, #V)
+  For n = 0 To 3
+    If n < 3 : Place(5 + n, shownX[k * 4 + n] * 0.2 - 6.35, 0.10, shownY[k * 4 + n] * 0.2 - 6.35, 0.22) : EndIf
+    If n = 3 : Place(8, shownX[k * 4 + 3] * 0.2 - 6.35, 0.25, shownY[k * 4 + 3] * 0.2 - 6.35, 0.36) : EndIf
+  Next
+  LpmRdpModeFill(LpmRgb16(4, 4, 12))
+  LpmRdpFillRect(0, 0, 320, 240)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Texture(LpmRdpLoadTexture(#MARBLE, 64, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)) : Draw(0, marbles)
+  LpmRdpTextureForget(at)                            ; the RSP has written a new picture under this address
+  If texView[k]
+    For n = 0 To 4
+      h = 16 : If n = 4 : h = 8 : EndIf
+      Texture(LpmRdpLoadTextureSub(at, 64, 0, n * 14, 64, h, #LPM_TEX_RGBA16)) : Draw(0, small_water[n])
+    Next
+  Else
+    For n = 0 To 9
+      h = 16 : If n = 9 : h = 2 : EndIf
+      Texture(LpmRdpLoadTextureSub(at, 128, 0, n * 14, 128, h, #LPM_TEX_RGBA16)) : Draw(0, water[n])
+    Next
+  EndIf
+  Texture(LpmRdpLoadTexture(#GRANITE, 32, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)) : Draw(0, stones[texPool[k]])
+  Texture(LpmRdpLoadTexture(#FLOOR, 64, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)) : Draw(0, ground)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  For n = 1 To 4 : Draw(n, lamp) : Next
+  For n = 5 To 7 : Draw(n, ball) : Next
+  If shownHand[k] : Draw(8, ball) : EndIf
+  ; the lanterns' glows, and where the water mirrors them: on the way from the eye to the lantern's image under the water
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  If LpmRdpLoadTexture(#GLOW, 32, 32, #LPM_TEX_IA8) = 0 : ownErrs = ownErrs + 1 : EndIf
+  t = ey / (ey + 2.1)
+  For n = 0 To 3
+    x = -10.5 : If n & 1 : x = 10.5 : EndIf
+    z = -10.5 : If n & 2 : z = 10.5 : EndIf
+    Glow(x, 2.1, z, 1.9, 1.9, 200)
+    x = ex + t * (x - ex) : z = ez + t * (z - ez)
+    If x > -5.8 And x < 5.8 And z > -5.8 And z < 5.8 : Glow(x, 0.0, z, 0.6, 1.7, 150) : EndIf
+  Next
+  LpmRdpBlender(0)
+EndProcedure
+
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure Result()
+  Protected k.i, n.i = t_pictures
+  If n = 0 : n = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (sceneErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, ownErrs)
+  PokeL(#OUT + $20, t_pictures) : PokeL(#OUT + $24, late)
+  PokeL(#OUT + $28, t_cpu / n) : PokeL(#OUT + $2C, t_whole / n) : PokeL(#OUT + $30, t_wholeMost)
+  PokeL(#OUT + $34, t_solver / n) : PokeL(#OUT + $38, t_solverMost) : PokeL(#OUT + $3C, relaxLeast)
+  For k = 0 To 6 : PokeL(#OUT + $40 + k * 4, t_part[k] / n) : Next
+  PokeL(#OUT + $5C, t_draw / n) : PokeL(#OUT + $60, t_drawMost) : PokeL(#OUT + $64, sceneAt - #MESHES)
+  PokeL(#OUT + $68, overstay) : PokeL(#OUT + $6C, ownMost) : PokeL(#OUT + $70, crossed)
+  If steps = #ALL_STEPS : PokeL(#OUT, $464C5549) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("FLUIDSMOKE DONE")
+EndProcedure
+
+; The picture before has ended: its times (GrandHall's three).
+Procedure Ended()
+  Protected k.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  ; Late: it took longer than its two fields. Three buffers forgive one such picture: the screen has another ready, and shows every
+  ; picture for two fields still. So what the screen did is not enough to go by; a picture shown too long counts too.
+  k = Bool(LpmDisplayDeltaFields() > #PACE)
+  If k Or wholeUs > twoFields : late = late + 1 : overstay = overstay + k : EndIf
+  If roundOver = 0
+    t_pictures = t_pictures + 1
+    t_cpu = t_cpu + cpuUs : t_whole = t_whole + wholeUs : t_solver = t_solver + solverUs : t_draw = t_draw + drawUs
+    For k = 0 To 6 : t_part[k] = t_part[k] + part[k] : Next
+    If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+    If solverUs > t_solverMost : t_solverMost = solverUs : EndIf
+    If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+    If relax < relaxLeast : relaxLeast = relax : EndIf
+  ElseIf resultDone = 0
+    resultDone = 1
+    Result()
+  EndIf
+  Load()
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The lines at the foot of the picture; k is the view it shows.
+Procedure HeadUp(k.i)
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(0, 191, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If k = 0 : a = "^1Ink^0" : ElseIf k = 1 : a = "^1Velocity^0" : Else : a = "^1Pressure^0" : EndIf
+  a = a + "   64 x 64 cells, ink 128 x 128   " + Str(relax) + " pressure steps"
+  LpmTextPrint(small, 20, 191, a)
+  a = Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   CPU " + Tenth(cpuUs / 100) + " ms   picture " + Tenth(wholeUs / 100) + " ms   late " + Str(late)
+  LpmTextPrint(small, 20, 204, a)
+  a = "RSP ms: carry " + Tenth((part[1] + part[2]) / 100) + "  force " + Tenth(part[3] / 100) + "  pressure " + Tenth((part[4] + part[5]) / 100) + "  picture " + Tenth(part[6] / 100)
+  LpmTextPrint(small, 20, 217, a)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TOUR AND THE CONTROLLER
+; ----------------------------------------------------------------------
+
+; The tour's next picture. A part of it: its pictures, its pool, flat or in the basin, its view, and the camera's way: bearing
+; (tenths of a degree), distance and height (tenths of a unit) at its start and at its end. The next part's pool is asked for
+; before this one ends, so that the old ink has gone by then.
+Procedure Tour()
+  Protected a.i = ?legs + leg * #LEG, n.i, b.i, f.d, g.d
+  n = PeekL(a)
+  want = PeekL(a + 4) : flat = PeekL(a + 8) : view = PeekL(a + 12)
+  If legAt >= n - #WASH
+    b = a + #LEG : If PeekL(b) = 0 : b = ?legs : EndIf
+    want = PeekL(b + 4)
+  EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.1 : f = f * 0.1
+  bearing = PeekL(a + 16) * g + PeekL(a + 28) * f
+  away = PeekL(a + 20) * g + PeekL(a + 32) * f
+  height = PeekL(a + 24) * g + PeekL(a + 36) * f
+  legAt = legAt + 1
+  If legAt >= n
+    legAt = 0 : leg = leg + 1
+    If PeekL(?legs + leg * #LEG) = 0 : leg = 0 : roundOver = 1 : EndIf
+  EndIf
+EndProcedure
+
+; The hand moved to (x, y), cells: how fast, for the water.
+Procedure HandTo(x.d, y.d)
+  If x < 4.0 : x = 4.0 : EndIf : If x > 59.0 : x = 59.0 : EndIf
+  If y < 9.0 : y = 9.0 : EndIf : If y > 58.0 : y = 58.0 : EndIf
+  If flat And y > 43.0 : y = 43.0 : EndIf            ; above the lines of text
+  hu = 0 : hv = 0
+  If handOn
+    hu = LpmT3dTrunc((x - hx) * 5000.0) : hv = LpmT3dTrunc((y - hy) * 5000.0)
+    If hu > 12000 : hu = 12000 : EndIf : If hu < -12000 : hu = -12000 : EndIf
+    If hv > 12000 : hv = 12000 : EndIf : If hv < -12000 : hv = -12000 : EndIf
+  EndIf
+  hx = x : hy = y : handOn = 1
+EndProcedure
+
+; The tour's own hand: it stirs the pool of paper with a slow figure of eight.
+Procedure AutoHand()
+  Protected a.d
+  pour = 0
+  If pool = 1 And want = 1
+    a = autoAt : a = a * 0.045 : autoAt = autoAt + 1
+    HandTo(32.0 + 19.0 * LpmT3dSin(a), 26.0 + 13.0 * LpmT3dSin(a * 2.0 + 0.5))
+  Else
+    handOn = 0 : autoAt = 0
+  EndIf
+EndProcedure
+
+; The controller: any use of it stops the tour where it is; after ten seconds without one the tour goes on.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, dx.d, dy.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : leg = 0 : legAt = 0 : byHand = 0 : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1 : hu = 0 : hv = 0 : pour = 0
+      If idle > #ALONE : byHand = 0 : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 2 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_B : flat = 1 - flat : EndIf
+  If p & #LPM_PAD_C_RIGHT : want = want + 1 : If want >= pools : want = 0 : EndIf : EndIf
+  If p & #LPM_PAD_C_LEFT : want = want - 1 : If want < 0 : want = pools - 1 : EndIf : EndIf
+  If p & #LPM_PAD_R : relaxMost = relaxMost + 4 : If relaxMost > 40 : relaxMost = 40 : EndIf : relax = relaxMost : EndIf
+  If p & #LPM_PAD_L : relaxMost = relaxMost - 4 : If relaxMost < 4 : relaxMost = 4 : EndIf : relax = relaxMost : EndIf
+  If b & #LPM_PAD_LEFT : bearing = bearing - 1.5 : EndIf
+  If b & #LPM_PAD_RIGHT : bearing = bearing + 1.5 : EndIf
+  If b & #LPM_PAD_UP : height = height + 0.15 : If height > 16.0 : height = 16.0 : EndIf : EndIf
+  If b & #LPM_PAD_DOWN : height = height - 0.15 : If height < 4.0 : height = 4.0 : EndIf : EndIf
+  pour = Bool(b & #LPM_PAD_C_DOWN)
+  dx = x * 0.012 : dy = y * -0.012
+  If flat = 0                                        ; the stick's way as the camera looks
+    LpmT3dSinCos(LpmT3dRad(bearing))
+    dx = (x * lpm_t3d_cos - y * lpm_t3d_sin) * 0.012 : dy = (x * lpm_t3d_sin + y * lpm_t3d_cos) * -0.012
+  EndIf
+  HandTo(hx + dx, hy + dy)
+EndProcedure
+
+; The title card, over the first pool's water, which is already running. A button ends it.
+Procedure TitleCard()
+  LpmRdpModeFlat(0, 0, 12, 165)
+  LpmRdpFillRect(0, 0, 320, 240)
+  LpmRdpModeFlat(255, 200, 60, 255)
+  LpmRdpFillRect(20, 34, 304, 35)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  LpmTextPrint(title, 162, 13, "PureMetal tech demo: ink in water")
+  LpmTextDraw(@cardText[0], 20, cardAt)
+  LpmTextPrint(small, 162, footAt, "^1PureMetal Forge   LibPureMetal64^0   The font: Lato")
+EndProcedure
+
+; The card is over: the tour begins, and with it the round's counts.
+Procedure TourStart()
+  Protected k.i
+  card = 0 : late = 0 : overstay = 0
+  t_pictures = 0 : t_cpu = 0 : t_whole = 0 : t_solver = 0 : t_draw = 0 : t_wholeMost = 0 : t_solverMost = 0 : t_drawMost = 0 : relaxLeast = 99
+  For k = 0 To 7 : t_part[k] = 0 : Next
+EndProcedure
+
+; One picture: the water as the solver left it at the last one, and, while the RDP draws it, the solver's next.
+Procedure DrawPicture()
+  Protected fb.i, n.i, region.i, k.i = picture & 1
+  If card And (card > #CARD Or cardOff) : TourStart() : EndIf
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  startAt = LpmCpuCount() : waited = 0
+  ; every picture's RDP commands start in an empty buffer: a pair of another size is another pair. Else the RSP would come to a
+  ; buffer's end in the middle of every second picture, and wait there until the RDP has read it
+  If LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (picture & 1) * 2048) = 0 : ownErrs = ownErrs + 1 : EndIf
+  ; and so do the CPU's own commands: the kick with nothing left to hand over only moves to the other of the library's two regions,
+  ; which the RDP read two pictures ago. A region that fills in the middle of a picture is handed over like a SYNC_FULL, and the RSP
+  ; would wait there until the RDP has read all before it
+  LpmRdpKick()
+  region = lpm_rdp_end
+  If card
+    card = card + 1
+    LpmPadRead() : If LpmPadPressed(0) : cardOff = 1 : held = 1 : EndIf
+  Else
+    Hand()
+    If byHand = 0 : Tour() : AutoHand() : EndIf
+  EndIf
+  Rinse()
+  LpmRdpAttach(fb)
+  If flat
+    FromAbove(k)
+    Balls(k)
+  Else
+    Basin(k)
+  EndIf
+  If card : TitleCard() : Else : HeadUp(texView[k]) : EndIf
+  LpmRspqRdpFlush(rq)                                ; the last of the drawing, into the 3D pipeline's list like the rest ...
+  SolveSend(~picture & 1)
+  LpmRspqRdpDetachShow(rq, fb)                       ; ... and the SYNC_FULL, a list of its own, behind the solver
+  sent = sent + 1
+  If lpm_rdp_end <> region : crossed = crossed + 1 : EndIf
+  n = lpm_rdp_ptr - (lpm_rdp_end - #LPM_RDP_LIST_USE) : If n > ownMost : ownMost = n : EndIf
+  SolveWait(~picture & 1)
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, $A0400000, $A0800000)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  twoFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  Ran(1, Bool(small <> 0))
+  k = LoadFile(2, #POOLS, #POOLS_ROOM)
+  pools = k / (#POOL + 64)
+  Ran(2, Bool(k <> 0 And pools * (#POOL + 64) = k))
+  Ran(3, LoadFile(3, #LOOK, #LOOK_ROOM))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(4, rq)
+  Ran(5, Bool(LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM) <> 0 And LpmT3dWork(#WORK, #WORK_ROOM) <> 0))
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, 1.0, 60.0)
+  MakeScene()
+  Ran(6, Bool(sceneErrs = 0))
+  k = LoadFile(4, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(7, Bool(title <> 0))
+  LpmTextParams(284, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 0)
+  k = LpmTextLayout(@cardText[0], 2048 * 8, small, "^1The water^0: a fluid solver on the RSP, 64 x 64 cells, 30 times a second." + nl + "^1The ink^0: three colours, 128 x 128 cells, carried by the flow." + nl + "^1The pressure^0: 4 to 40 steps a picture, two at a time." + nl + nl + "^1Your hand^0: the stick stirs. A or Z: the next view. B: flat or the basin. C left, right: another pool. L, R: pressure steps." + nl + nl + "The method: Jos Stam, " + q + "Stable Fluids" + q + ", 1999." + nl + "Fluid on the N64's RSP was done before: Plasma Pong 64 by acheronfail, 2026.")
+  footAt = 224 - LpmFontLineHeight(small)            ; the last line ends where a television may hide the picture's foot ...
+  cardAt = 36 + (footAt - 36 - LpmTextHeight(k)) / 2 ; ... and the text stands in the middle between the rule and it
+  Ran(8, Bool(k <> 0 And cardAt >= 38))              ; it must fit
+  Place(0, 0.0, 0.0, 0.0, 1.0)
+  Place(1, -10.5, 2.1, -10.5, 0.42) : Place(2, 10.5, 2.1, -10.5, 0.42) : Place(3, -10.5, 2.1, 10.5, 0.42) : Place(4, 10.5, 2.1, 10.5, 0.42)
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("FLUIDSMOKE: steps " + Str(steps) + ", font " + Str(LpmFontError()) + ", scene " + Str(sceneErrs) + ", mesh " + Str(LpmMeshError()) + ", 3D " + Str(LpmT3dError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  SolverStart()
+  SolveSend(0) : SolveWait(0)
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The assembly's constants (fs_ids.pmi, the parameter block): 80 halves.
+constants:
+  Data.w 16, 48, 2, 1, 32, -384, $FFFF, 0                                 ; fs_advect: where the water came from
+  Data.w $8000, $8000, $8000, $8000, $8000, $8000, $8000, $8000
+  Data.w 0, 2, 4, 6, 8, 10, 12, 14
+  Data.w 32, 1, $C000, $4000, 64, $3FC0, 4, $FF00                         ; the ink's
+  Data.w 1024, 63, 23, 41, -512, 0, 0, 0
+  Data.w 5, 38, 20, 51, 12, 45, 27, 59, 33, 9, 48, 17, 56, 2, 40, 24      ; its dither
+  Data.w 512, 64, 2048, 16, 0, 0, 0, 0, 0, 64, 128, 192, 256, 320, 384, 448        ; fs_force: the brushes
+  Data.w -2048, 1, -1, 0, 0, 0, 0, 0                                      ; fs_press
+bayer:
+  Data.b 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+; The views' colours: how much the two fields are made larger, then for red, green and blue the weights of the first, the second and
+; the first's size. The velocity: right is red, left blue-green, down green, up violet. The pressure: high is warm, low is blue.
+views:
+  Data.w 5, 5, 16000, 0, 0, -8000, 14000, 0, -8000, -14000, 0
+  Data.w 28, 0, 24000, 0, 0, 0, 0, 14000, -24000, 0, 0
+; The pools: the paper's red, green, blue (0 to 31), the ink's weight, its relief, the lift, the whirls' force, what fades.
+poolTable:
+  Data.l 1, 1, 4, 32767, 5000, -100, 9000, 5, 0, 0, 0, 0
+  Data.l 30, 29, 26, -30000, -7000, 0, 6000, 1, 0, 0, 0, 0
+  Data.l 0, 3, 4, 32767, 6000, -60, 12000, 5, 0, 0, 0, 0
+; The pools' springs, three each: the middle x, y and the radius in tenths of a cell; how far it sways across and down; the ink's speed
+; across and down (4,096ths of a cell a picture) and how much that sways; the sway's angle a picture and at the start, thousandths; how
+; much faster the speed sways, tenths; the ink: light that is added in dark water, light that is taken from the paper.
+springTable:
+  Data.l 320, 420, 24, 30, 0, 0, -3600, 1500, 0, 25, 0, 17, $FA8C14, 0, 0
+  Data.l 140, 430, 22, 20, 0, 900, -3000, 900, 0, 31, 1000, 13, $145AFA, 0, 0
+  Data.l 500, 430, 22, 20, 0, -900, -3000, 900, 0, 28, 3000, 15, $E6146E, 0, 0
+  Data.l 320, 260, 22, 150, 120, 0, 0, 4200, 4200, 21, 0, 10, $EBBE1E, 0, 0
+  Data.l 320, 260, 22, 150, 120, 0, 0, 4200, 4200, 21, 2090, 10, $14BE96, 0, 0
+  Data.l 320, 260, 22, 150, 120, 0, 0, 4200, 4200, 21, 4190, 10, $1E3CEB, 0, 0
+  Data.l 60, 410, 22, 0, 15, 4600, -1700, 0, 900, 30, 0, 14, $14E678, 0, 0
+  Data.l 570, 410, 22, 0, 15, -4600, -1700, 0, 900, 27, 2000, 16, $9632FA, 0, 0
+  Data.l 320, 430, 18, 80, 0, 0, -2600, 600, 0, 17, 0, 10, $F0AA3C, 0, 0
+; The tour: 1,800 pictures, a minute.
+legs:
+  Data.l 240, 0, 1, 0, 0, 190, 110, 0, 190, 110
+  Data.l 100, 0, 1, 1, 0, 190, 110, 0, 190, 110
+  Data.l 100, 0, 1, 2, 0, 190, 110, 0, 190, 110
+  Data.l 320, 0, 0, 0, -200, 200, 110, 750, 130, 80
+  Data.l 240, 1, 1, 0, 0, 190, 110, 0, 190, 110
+  Data.l 260, 1, 0, 0, -500, 150, 130, 400, 115, 65
+  Data.l 100, 1, 0, 1, 400, 115, 65, 700, 150, 110
+  Data.l 320, 2, 0, 0, 2100, 210, 90, 1300, 120, 100
+  Data.l 120, 2, 1, 0, 0, 190, 110, 0, 190, 110
+  Data.l 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+EndDataSection
+
+Main()

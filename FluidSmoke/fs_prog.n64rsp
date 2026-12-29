@@ -1,0 +1,38 @@
+; ======================================================================
+;  fs_prog.n64rsp - the RSP program of the ink in water: the 3D pipeline and the solver
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads one
+;  SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this program adds four:
+;     1  what the water carries along (fs_advect.n64rsp)
+;     2  the brushes and the forces (fs_force.n64rsp)
+;     3  the pressure (fs_press.n64rsp)
+;    10  the picture (fs_paint.n64rsp)
+;  Every change from one kind of work to another loads a segment, so the program does each kind once a picture.
+; ======================================================================
+XIncludeFile "fs_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #FS_SEG_ADVECT) | (1 << #FS_SEG_FORCE) | (1 << #FS_SEG_PRESS) | (1 << #FS_SEG_PAINT)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "fs_advect.n64rsp"
+XIncludeFile "fs_force.n64rsp"
+XIncludeFile "fs_press.n64rsp"
+XIncludeFile "fs_paint.n64rsp"
+
+; (by ranges of the numbers in fs_ids.pmi, not by a Select: this part stays in memory, and there is room for little)
+Procedure RspqCommand(id.l)
+  If id = #T3D_DRAW
+    T3dDraw()
+  ElseIf id < #FS_CMD_STIR
+    If RspqSegment(#FS_SEG_ADVECT) : FsAdvect() : EndIf
+  ElseIf id < #FS_CMD_DIFF
+    If RspqSegment(#FS_SEG_FORCE) : FsForce() : EndIf
+  ElseIf id < #FS_CMD_PAINT
+    If RspqSegment(#FS_SEG_PRESS) : FsPress() : EndIf
+  ElseIf id < #FS_CMD_LAST
+    If RspqSegment(#FS_SEG_PAINT) : FsPaint() : EndIf
+  EndIf
+EndProcedure
+
+LpmRspqKernel()

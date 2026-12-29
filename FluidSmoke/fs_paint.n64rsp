@@ -1,0 +1,275 @@
+; ======================================================================
+;  fs_paint.n64rsp - ink in water, segment 10: the solver's numbers as a texture
+; ======================================================================
+;  FsPaint: two commands. RspqArg(0) is the parameter block's address (fs_ids.pmi).
+;    #FS_CMD_PAINT  the ink, 128 x 128 x 16 bits: paper + weight x ink + relief x the ink one cell up to the left. With a weight
+;                   above 0 the inks are lights in dark water, below 0 they take their colour out of white paper
+;    #FS_CMD_SHOW   RspqArg(1) and (2) two fields a and b: 64 x 64 x 16 bits, each colour a weighted sum of a, b and a's size
+;  Five bits a colour are few for soft clouds: the paper's table holds a 4 x 4 pattern that hides the steps.
+; ======================================================================
+#RSP_SEGMENT_FsPaint = #FS_SEG_PAINT
+ProcedureNaked FsPaint()
+  ASM
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu k0, zero, global_rspq_scratch+2224    ; the constants and, at + 160, the parameter block (fs_ids.pmi)
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 287
+    lw k1, global_rspq_scratch+2444(zero)       ; the paints
+    addiu k0, zero, global_rspq_scratch+1696
+    jal rspqk_dma_in
+    addiu v0, zero, 239
+    addiu t0, zero, global_rspq_scratch+1888
+    lqv $v28[0], 0(t0)                          ; the ink's weight, the relief's, $7C00, 4096, 128, 2, 1
+    lqv $v27[0], 16(t0)
+    lqv $v26[0], 32(t0)
+    vxor $v30, $v30, $v30
+    lw s6, global_rspq_scratch+2428(zero)       ; the picture
+    lw t0, global_rspq_id(zero)
+    addiu t1, zero, 41                          ; #FS_CMD_SHOW
+    beq t0, t1, fsq_show
+    addu s0, zero, zero
+    lw s5, global_rspq_scratch+2420(zero)       ; the ink
+    lw s7, global_rspq_scratch+2424(zero)
+    addiu s1, zero, global_rspq_scratch+16      ; the row above
+    addiu s2, zero, global_rspq_scratch+400     ; the row
+    addiu s3, zero, global_rspq_scratch+784     ; the next one
+    sw zero, global_rspq_scratch+12(zero)       ; nothing to the left of the first cell
+    addu t2, s1, zero
+    addiu t3, s5, -144
+    addiu k0, t2, 0
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 128
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 256
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t2, s2, zero
+    addiu t3, s5, 0
+    addiu k0, t2, 0
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 128
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 256
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+fsq_row:
+    jal rspqk_dma_idle
+    nop
+    addu t2, s3, zero
+    addiu t3, s5, 144
+    addiu k0, t2, 0
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 128
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu t3, t3, s7
+    addiu k0, t2, 256
+    addu k1, t3, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    andi t0, s0, 3
+    sll t1, t0, 5
+    sll t0, t0, 4
+    addu t0, t0, t1
+    addiu t0, t0, global_rspq_scratch+1696
+    lqv $v20[0], 0(t0)                          ; the row's paper with its dither: red, green, blue
+    lqv $v21[0], 16(t0)
+    lqv $v22[0], 32(t0)
+    addu a0, s2, zero
+    addiu a1, s1, -1
+    andi s4, s0, 1
+    sll s4, s4, 8
+    addiu s4, s4, global_rspq_scratch+1168
+    addu a2, s4, zero
+    addiu a3, zero, 8
+    ; 16 picture elements a turn: colour = paper + weight x ink + relief x the ink up to the left
+fsq_cells:
+    luv $v0[0], 0(a0)                           ; red
+    luv $v4[0], 256(a0)                         ; blue
+    luv $v13[0], 136(a1)
+    luv $v12[0], 136(a0)                        ; green
+    luv $v10[0], 8(a0)                          ; red
+    luv $v11[0], 8(a1)
+    luv $v2[0], 128(a0)                         ; green
+    luv $v14[0], 264(a0)                        ; blue
+    vmulf $v16, $v10, $v28[0]
+    luv $v3[0], 128(a1)
+    vmacf $v10, $v11, $v28[1]
+    luv $v5[0], 256(a1)
+    vmulf $v16, $v12, $v28[0]
+    luv $v15[0], 264(a1)
+    vmacf $v12, $v13, $v28[1]
+    vmulf $v16, $v14, $v28[0]
+    luv $v1[0], 0(a1)
+    addiu a0, a0, 16
+    addiu a1, a1, 16
+    vmacf $v14, $v15, $v28[1]
+    vmulf $v6, $v0, $v28[0]
+    addiu a3, a3, -1
+    vmacf $v0, $v1, $v28[1]
+    vmulf $v6, $v2, $v28[0]
+    vmacf $v2, $v3, $v28[1]
+    vmulf $v6, $v4, $v28[0]
+    vmacf $v4, $v5, $v28[1]
+    vadd $v12, $v12, $v21
+    vadd $v2, $v2, $v21
+    vadd $v10, $v10, $v20
+    vadd $v0, $v0, $v20
+    vge $v12, $v12, $v30
+    vge $v2, $v2, $v30
+    vge $v10, $v10, $v30
+    vge $v0, $v0, $v30
+    vadd $v4, $v4, $v22
+    vadd $v14, $v14, $v22
+    vand $v12, $v12, $v28[2]
+    vand $v2, $v2, $v28[2]
+    vge $v4, $v4, $v30
+    vge $v14, $v14, $v30
+    vand $v0, $v0, $v28[2]                      ; five bits of each
+    vand $v10, $v10, $v28[2]                    ; five bits of each
+    vand $v4, $v4, $v28[2]
+    vand $v14, $v14, $v28[2]
+    vmudl $v7, $v2, $v28[3]                     ; green to bits 10 .. 6
+    vmadl $v7, $v4, $v28[4]                     ; blue to 5 .. 1
+    vmadn $v7, $v0, $v28[5]                     ; red to 15 .. 11
+    vmudl $v17, $v12, $v28[3]                   ; green to bits 10 .. 6
+    vmadl $v17, $v14, $v28[4]                   ; blue to 5 .. 1
+    vmadn $v17, $v10, $v28[5]                   ; red to 15 .. 11
+    vor $v7, $v7, $v28[6]                       ; opaque
+    vor $v17, $v17, $v28[6]                     ; opaque
+    sqv $v7[0], 0(a2)
+    sqv $v17[0], 16(a2)
+    bne a3, zero, fsq_cells
+    addiu a2, a2, 32
+    addu k0, s4, zero
+    addu k1, s6, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 255
+    addu t0, s1, zero
+    addu s1, s2, zero
+    addu s2, s3, zero
+    addu s3, t0, zero
+    addiu s5, s5, 144
+    addiu s6, s6, 256
+    addiu s0, s0, 1
+    addiu t0, zero, 128
+    bne s0, t0, fsq_row
+    nop
+    j fsq_leave
+    nop
+    ; THE VELOCITY OR THE PRESSURE AS COLOURS, 64 x 64: each colour = its paper + three weights x (a, b, the size of a)
+fsq_show:
+    lw s4, global_rspqarg+4(zero)
+    lw s5, global_rspqarg+8(zero)
+fsq_s_row:
+    addiu k0, zero, global_rspq_scratch+0
+    addu k1, s4, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+128
+    addu k1, s5, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 127
+    andi t0, s0, 3
+    sll t1, t0, 5
+    sll t0, t0, 4
+    addu t0, t0, t1
+    addiu t0, t0, global_rspq_scratch+1696
+    lqv $v20[0], 0(t0)
+    lqv $v21[0], 16(t0)
+    lqv $v22[0], 32(t0)
+    addiu a0, zero, global_rspq_scratch+0
+    andi s3, s0, 1
+    sll s3, s3, 7
+    addiu s3, s3, global_rspq_scratch+1152
+    addu a2, s3, zero
+    addiu a3, zero, 8
+fsq_s_cells:
+    lqv $v0[0], 0(a0)
+    lqv $v1[0], 128(a0)
+    addiu a0, a0, 16
+    addiu a3, a3, -1
+    vmudh $v0, $v0, $v27[0]                     ; made large; held at 1
+    vmudh $v1, $v1, $v27[1]
+    vabs $v2, $v0, $v0
+    vmulf $v4, $v0, $v27[5]
+    vmacf $v4, $v1, $v27[6]
+    vmacf $v4, $v2, $v27[7]
+    vmulf $v5, $v0, $v26[0]
+    vmacf $v5, $v1, $v26[1]
+    vmacf $v5, $v2, $v26[2]
+    vmulf $v3, $v0, $v27[2]
+    vmacf $v3, $v1, $v27[3]
+    vmacf $v3, $v2, $v27[4]
+    vadd $v4, $v4, $v21
+    vadd $v5, $v5, $v22
+    vadd $v3, $v3, $v20
+    vge $v4, $v4, $v30
+    vge $v5, $v5, $v30
+    vge $v3, $v3, $v30
+    vand $v4, $v4, $v28[2]
+    vand $v5, $v5, $v28[2]
+    vand $v3, $v3, $v28[2]                      ; five bits of each
+    vmudl $v7, $v4, $v28[3]                     ; green to bits 10 .. 6
+    vmadl $v7, $v5, $v28[4]                     ; blue to 5 .. 1
+    vmadn $v7, $v3, $v28[5]                     ; red to 15 .. 11
+    vor $v7, $v7, $v28[6]                       ; opaque
+    sqv $v7[0], 0(a2)
+    bne a3, zero, fsq_s_cells
+    addiu a2, a2, 16
+    addu k0, s3, zero
+    addu k1, s6, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 127
+    addiu s4, s4, 144
+    addiu s5, s5, 144
+    addiu s6, s6, 128
+    addiu s0, s0, 1
+    addiu t0, zero, 64
+    bne s0, t0, fsq_s_row
+    nop
+fsq_leave:
+    jal rspqk_dma_idle                          ; every row has landed
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
