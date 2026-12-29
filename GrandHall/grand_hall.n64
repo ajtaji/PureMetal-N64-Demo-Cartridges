@@ -1,0 +1,974 @@
+; ======================================================================
+;  grand_hall.n64 - PureMetal tech demo: the grand hall (Nintendo 64)
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  The teapot is Martin Newell's classic Utah Teapot.
+;
+;  WHAT IT IS. Four demos in one picture: the hall of MegaTexture, 64 x 16 x 64 units under 25 MB of pictures; in its middle, on
+;  a low dais, the chrome teapot of SphereUV, 3 units tall, which shows the hall in its surface, with two lights that circle it;
+;  two fountains of sparks that fall from the lights, and the column of particles of TexParticles round the teapot; and the bloom of
+;  HdrBloom, by which the bright things glow.
+;  It needs the Expansion Pak.
+;
+;  HOW IT WORKS. The hall is mt_engine.n64, taken from the MegaTexture folder as it is; that file explains itself. This file
+;  is the room, the teapot, the camera, the controller, the text and the picture loop:
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free
+;    2. DrawPicture sends the picture: the hall, the dais, the chrome, the teapot, the lights, the particles, the bloom, the lines
+;    3. inside it, while the RSP and the RDP draw the scene, Prepare makes the next one: controller, camera, blocks, the load
+;       controller, the particles' step, MtChoose; then the bloom, which needs the scene finished, and the lines
+;  THE LIGHT. The hall is drawn at 72 hundredths of its light, and the bloom takes what is brighter than that: the sparks, the
+;  lights, the chrome's highlights glow, and the hall's print, which is mostly on white, stays clear.
+;  THE LOAD. One controller follows the whole picture's time, CPU and RDP together (Load). When it runs short the particles go
+;  first, down to 256, then the hall's LoD bias rises; when there is time again the bias comes down first.
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. The cross up /
+;  down: the LoD bias (more: coarser, fewer tiles). L / R: fewer particles, more. A or Z: the next view. Start: the tour again.
+;  With no hand on it for ten seconds the tour goes on by itself.
+;  THE VIEWS: 0 everything, 1 no bloom, 2 no particles, 3 the hall's tiles tinted by the level they were drawn from (without the
+;  bloom, which would colour the tints), 4 the teapot plain: lit, but with no reflection, 5 the hall from its coarsest level alone.
+;  THE START. A title card of two pages, six seconds each; any button goes on. Meanwhile the tiles of the tour's first view come
+;  from the cartridge, so that the hall's first picture has them all.
+;  THE TOUR, about a minute: in from the south, round the teapot with one view after another, close round it, up over the column of
+;  sparks, down along the floor to the plaque on the south wall and its small print, along the west wall, back to the start.
+;
+;  THE MEMORY MAP (8 MB; $A addresses are the uncached view, $8 the cached one). Below 4 MB it is the hall's:
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  512 tiles of 2,048 bytes, 1 MB, to $A0371000         written by the PI, read by the RDP
+;    $A0371000  the Z buffer, 153,600 bytes, to $A0396800            the RDP's
+;    $A0397000  1,024 object blocks of 96 bytes, to $A03AF000        written by the CPU, read by the RSP
+;    $A03AF000  two frame blocks of 768 bytes, the hall's            written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;  and the rest is the Expansion Pak's:
+;    $80400000  the teapot's mesh without its spout, 192 KB          built by the CPU; the RSP writes its colours and S, T
+;    $80430000  the dais, 32 KB; $80438000 and $80439000 the two lights, 4 KB each                   built by the CPU
+;    $A043A000  the reflection, 64 x 32 x 16, 4 KB                   written by the PI, read by the RDP
+;    $A043B000  the sparks' pictures, 64 x 32 x 16, 4 KB            written by the PI, read by the RDP
+;    $A0440000  the teapot's file while its mesh is built, 64 KB     written by the PI, read by the CPU
+;    $A0450000  two frame blocks for the things in the hall and, from $A0450800, two for the spout, 1 KB each; $A0451000 their object blocks, 128 bytes each;
+;               $A0452000 the chrome's numbers, 2 x 128 bytes        written by the CPU, read by the RSP
+;               $A0452400 the particles' camera, 2 x 256 bytes       written by the CPU, read by the RSP
+;               $A0452800 how many particles were drawn, 2 x 16      written by the RSP, read by the CPU
+;               $A0452840 the bloom's sums, 16 bytes                 written by the RSP, read by the CPU
+;    $A0460000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $A0480000  the 3D pipeline's two RDP lists, 2 x 128 KB, to $A04C0000       written by the RSP, read by the RDP
+;    $80500000  the particles' states, 1,024 x 32 bytes; $80508000 and $8050A000 two tables of 8 KB (sines, colours, the
+;               random number)                                      the CPU's alone
+;    $80510000  the particles as the RSP takes them, 2 x 16 KB      written by the CPU, read by the RSP
+;    $A0520000  their RDP lists, 2 x 40 KB, to $A0534000            written by the RSP, read by the RDP
+;    $A0540000  the bloom's small picture, 40 x 26 x 32, and $A0542000 its half-blurred one    written by the RSP, read by both
+;    $80550000  the spout's mesh, 64 KB                              built by the CPU; the RSP writes its colours and S, T
+;    $80600000 - $807FEFFF  nothing (the display library's second pool, which this picture size never uses)
+;    $807FF000  THE LAST 4 KB ARE LEFT ALONE: programs that load a cartridge over a cable keep themselves there
+;
+;  THE WORK SPLIT. CPU: the camera, the choice of tiles, the cache, the lists, the particles' movement. RSP: every vertex, the reflection's
+;  coordinates and the teapot's light, the particles, the bloom's small picture. RDP: every pixel, every load into TMEM. PI: the tiles.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the round's last picture; as far as + 6C the hall's:
+;    +00 "GRND" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran (511: all)         +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 draws or textures the engine saw refused                     +18 the round's pictures
+;    +1C tiles drawn in the round  +20 most in a picture    +24 tiles loaded in the round   +28 most in a picture
+;    +2C cache misses in the round +30 most in a picture    +34 late pictures (up for more than 3 fields)
+;    +38 fields the round took     +3C the CPU's time a picture, average, and +40 most, in microseconds
+;    +44 the drawing's time a picture (from the first hand-over to the RDP's last pixel), average, and +48 most
+;    +4C pictures over the budget  +50 tiles given up       +54 times no slot could be taken +58 the RDP's texture loads
+;    +5C LpmDisplayLateFields      +60 the automatic bias at the end (256 is 1)              +64 pinned tiles
+;    +68 the pack's bytes          +6C cache hits in the round
+;    +70 the whole picture's time (from the start of its sending until both the CPU and the RDP are done), average, +74 most
+;    +78 mesh errors (this program's count x 256 + LpmMeshError)      +7C LpmFontError
+;    +80 draws refused, the things in the hall                        +84 pictures up for more than 4 fields
+;    +88 the automatic bias's top in the round, 256 is 1              +A4 its average
+;    +A8 tiles missing in the hall's first picture                    +AC the title card's picture from which none was, 0: never
+;    +8C particles drawn a picture, average                           +90 most in a picture
+;    +94 particles in the air at the end                              +98 fewest in the round
+;    +9C "HDR1" when the bloom's command has run    +A0 the light it found in the last picture with a bloom
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "../MegaTexture/mt_engine.n64"
+XIncludeFile "gh_ids.pmi"
+XIncludeFile "gh_physics.n64"
+
+ASM
+  .rspfile "gh_prog.n64rsp"               ; cartridge file 0
+  .cartfile "gh_small.pmft"               ; 1: Lato 11
+  .cartfile "mega.mtx"                    ; 2: the hall's pictures
+  .cartfile "gh_teapot.bin"               ; 3: the teapot's vertices and triangles
+  .cartfile "gh_env.bin"                  ; 4: the reflection
+  .cartfile "gh_sparks.bin"               ; 5: the sparks' pictures
+  .cartfile "gh_title.pmft"               ; 6: Lato 14
+EndASM
+
+#PICTURES = $A0200000
+#TILES = $A0271000
+#ZBUFFER = $A0371000
+#BLOCKS = $A0397000
+#FRAMES = $A03AF000
+#OUT = $A03B0000
+#PROG = $A03B1000
+#TEAPOT = $80400000 : #TEAPOT_ROOM = $30000
+#SPOUT = $80550000 : #SPOUT_ROOM = $10000
+#DAIS = $80430000 : #DAIS_ROOM = $8000
+#ORB1 = $80438000 : #ORB2 = $80439000 : #ORB_ROOM = $1000
+#ENV = $A043A000
+#SHEET = $A043B000
+#CART = $A0440000 : #CART_ROOM = $10000
+#FRAMES2 = $A0450000                      ; a picture: $400
+#FRAMES3 = $A0450800                      ; a picture: $400
+#OBJECTS = $A0451000                      ; a picture: $400 (the teapot, light 1, light 2); the dais at + $800
+#CHROME = $A0452000                       ; a picture: $80
+#CAMERA = $A0452400                       ; a picture: $100
+#DRAWN = $A0452800                        ; a picture: $10
+#SUMS = $A0452840
+#WORK = $A0460000 : #WORK_ROOM = $10000
+#LISTS = $A0480000 : #LISTS_ROOM = $40000
+#STATES = $80500000                       ; light 1's fountain, then light 2's ($2000 each: 256), then the column (512)
+#TABLE_F = $80508000                      ; the fountains' table
+#TABLE_C = $8050A000                      ; the column's
+#PACKED = $80510000                       ; a picture: $4000
+#RDPLISTS = $A0520000                     ; a picture: $A000, 32 bytes a particle and 24 at most
+#GLOW_A = $A0540000
+#GLOW_B = $A0542000
+#POOL2 = $A0600000 : #POOL2_END = $A07FF000
+
+#P = 0                                    ; matrix slots: the projection, the view, a model, view x model, projection x view
+#V = 1
+#M = 2
+#MV = 3
+#VP = 4
+#FOV = 60.0                               ; degrees up and down
+#PIXELS = 207.846                         ; 240 / (2 x tan 30): MtChoose's pixels
+#NEAR = 0.25
+#FAR = 100.0                              ; the hall's longest diagonal is 92
+#ALONE = 200                              ; pictures without a hand on the controller before the round goes on
+#CX = 32.0 : #CZ = 32.0                   ; the hall's middle: the dais
+#DAIS_TOP = 0.5
+#SIZE = 1.45                              ; the teapot's file is 2.06 tall, from -0.78 to 1.28
+#STEP = 0.05                              ; a picture's time in seconds: everything moves by pictures, as the camera does
+#LEG = 7                                  ; fields of a stop - see Tour
+#CARD = 120                               ; pictures a page of the title card stays
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second, steady
+#ALL_STEPS = 511
+; THE PARTICLES: a quarter are light 1's fountain, a quarter light 2's, half the column. Always a multiple of 32, so that each
+; part is a whole number of the RSP's blocks of 8.
+#SPARKS = 512                             ; at the start
+#SPARKS_LEAST = 256
+#SPARKS_MOST = 1024
+; THE BLOOM: what is brighter than #GLOW_FROM of 255 glows; the hall is drawn at #HALL_LIGHT of 255, just below it.
+#HALL_LIGHT = 184
+#GLOW_FROM = 188
+#GLOW_GAIN = 2048                         ; 256 is 1
+#GLOW_MOST = 200                          ; how much of a pixel the brightest glow takes, of 255
+; THE LOAD, microseconds of a whole picture; three fields are 50,050.
+#TIME_HIGH = 46000                        ; more: give something up
+#TIME_LOW = 40000                         ; less: take something back
+#COST_UP = #MT_COST_HIGH + 1000           ; what the hall's engine is told, to raise its bias, ...
+#COST_HOLD = (#MT_COST_HIGH + #MT_COST_LOW) / 2                                 ; ... to leave it ...
+#COST_DOWN = #MT_COST_LOW - 1000          ; ... and to lower it
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]     ; the two fonts; the title card's texts laid out
+Global Dim meshes.q[(#MT_MESH_BYTES + 16) / 8]
+Global Dim frustum.l[48]
+Global Dim fence.i[2]
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d, view.i     ; the eye; degrees: yaw 0 looks north, 90 east; pitch up
+Global legAt.i, leg.i, tourAt.i, byHand.i, idle.i, held.i
+Global firstMisses.i, loadedAt.i, t_auto.i
+Global seconds.d                                    ; the moving things' clock
+Global l1x.d, l1y.d, l1z.d, l2x.d, l2y.d, l2z.d     ; the two lights
+Global teapot.i, groups.i, spout.i, spoutGroups.i, dais.i, orb1.i, orb2.i, meshErrs.i, drawErrs.i
+Global made.i, picture.i, sent.i                    ; pictures prepared, pictures sent, SYNC_FULLs sent
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i    ; Count: this picture's start, the RDP's last end, the CPU's; ticks the CPU waited
+Global s_nodes.i, s_hits.i, s_misses.i, s_loads.i, s_view.i, s_round.i, n_round.i  ; what this picture shows; the next: of the round?
+Global t_pictures.i, t_tiles.i, t_tilesMost.i, t_loads.i, t_loadsMost.i, t_misses.i, t_missesMost.i, t_hits.i
+Global t_fields.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i, t_autoMost.i, t_done.i, t_end.i
+Global cpuUs.i, drawUs.i, wholeUs.i, loadsShown.i, late.i, tooLate.i
+Global wanted.i = #SPARKS, sparks.i = #SPARKS, drawn.i, drawnOf.i, seed.i = $13579BDF     ; particles asked for, in the air; of the picture before: drawn, of how many
+Global Dim inAir.i[2]                               ; in the air in picture 0 / 1's set
+Global t_drawn.i, t_drawnMost.i, t_least.i = #SPARKS_MOST
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. 1, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; The hall: where the six surfaces stand, as in the hall's own demo. Seen from inside, a wall's tile (0, 0) is its top left.
+Procedure Hall()
+  MtPlace(0, 0, 0, 0, 1, 0, 0, 0, 0, 1)             ; the floor
+  MtPlace(1, 0, 16, 64, 1, 0, 0, 0, 0, -1)          ; the ceiling
+  MtPlace(2, 0, 16, 0, 1, 0, 0, 0, -1, 0)           ; the north wall, z = 0
+  MtPlace(3, 64, 16, 0, 0, 0, 1, 0, -1, 0)          ; the east wall, x = 64
+  MtPlace(4, 64, 16, 64, -1, 0, 0, 0, -1, 0)        ; the south wall, z = 64
+  MtPlace(5, 0, 16, 64, 0, 0, -1, 0, -1, 0)         ; the west wall, x = 0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE THINGS IN THE HALL
+; ----------------------------------------------------------------------
+
+; One part of the teapot's file (gh_assets.py; it is in memory at #CART) as a mesh at at: SphereUV's LoadCurvedMesh. Vertices v0
+; to v1 - 1, triangles t0 to t1 - 1. The colours and S, T written here are the RSP's to replace.
+Procedure.i LoadPart(at.i, room.i, v0.i, v1.i, t0.i, t1.i)
+  Protected i.i, p.i
+  If LpmMeshBegin(at, room, 8) = 0 : ProcedureReturn 0 : EndIf
+  p = #CART + 16 + v0 * 12
+  For i = v0 To v1 - 1
+    If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), $FFFFFF, 1008, 496) < 0 : ProcedureReturn 0 : EndIf
+    p = p + 12
+  Next
+  p = #CART + 16 + PeekL(#CART) * 12 + t0 * 6
+  For i = t0 To t1 - 1
+    If LpmMeshTriangle((PeekW(p) & $FFFF) - v0, (PeekW(p + 2) & $FFFF) - v0, (PeekW(p + 4) & $FFFF) - v0) = 0 : ProcedureReturn 0 : EndIf
+    p = p + 6
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; The teapot in two meshes: the spout alone, because its mouth is open and it is drawn with its back sides, and all the rest.
+Procedure LoadTeapot()
+  If LoadFile(3, #CART, #CART_ROOM)
+    teapot = LoadPart(#TEAPOT, #TEAPOT_ROOM, 0, PeekL(#CART + 8), 0, PeekL(#CART + 12))
+    spout = LoadPart(#SPOUT, #SPOUT_ROOM, PeekL(#CART + 8), PeekL(#CART), PeekL(#CART + 12), PeekL(#CART + 4))
+  EndIf
+  If teapot = 0 Or spout = 0 : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+  groups = PeekL(teapot + 20) >> 3 : spoutGroups = PeekL(spout + 20) >> 3          ; their vertices in groups of eight
+EndProcedure
+
+; A light: SphereUV's orb of 16 triangles, one colour.
+Procedure.i MakeOrb(at.i, rgb.i)
+  Protected top.i, bot.i, i.i, nx.i, nz.i
+  Protected Dim ring.i[8]
+  If LpmMeshBegin(at, #ORB_ROOM, 8) = 0 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(0, 256, 0, 0, 32767, 0, rgb, 0, 0)
+  bot = LpmMeshVertex(0, -256, 0, 0, -32767, 0, rgb, 0, 0)
+  For i = 0 To 7
+    nx = LpmT3dTrunc(LpmT3dCos(i * 0.78539816) * 256.0) : nz = LpmT3dTrunc(LpmT3dSin(i * 0.78539816) * 256.0)
+    ring[i] = LpmMeshVertex(nx, 0, nz, nx * 127, 0, nz * 127, rgb, 0, 0)
+  Next
+  For i = 0 To 7
+    LpmMeshTriangle(top, ring[(i + 1) & 7], ring[i])
+    LpmMeshTriangle(bot, ring[i], ring[(i + 1) & 7])
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; One band of the dais: a strip round the axis from radius r0 at height y0 to radius r1 at height y1, 24 pieces, seen from
+; outside or from above. c0, c1: grey levels at the two edges; warm 1: gold instead of stone. side 1: a wall, lit more on
+; the side towards the south.
+Procedure DaisBand(r0.d, y0.d, r1.d, y1.d, c0.i, c1.i, warm.i, side.i)
+  Protected i.i, k.i, a.i, c.i, l.i
+  Protected Dim v.i[4], Dim r.d[2], Dim y.d[2], Dim g.i[2]
+  r[0] = r0 * 256.0 : r[1] = r1 * 256.0 : y[0] = y0 * 256.0 : y[1] = y1 * 256.0 : g[0] = c0 : g[1] = c1
+  For i = 0 To 23
+    For k = 0 To 3                                    ; the next edge low, this edge low, this edge high, the next edge high
+      a = i + Bool(k = 0 Or k = 3) : l = k >> 1
+      c = g[l]
+      If side : c = c * (200 + LpmT3dTrunc(55.0 * LpmT3dSin(a * 0.26179939))) / 255 : EndIf
+      If warm : c = (c << 16) | ((c * 200 / 255) << 8) | (c * 96 / 255) : Else : c = (c << 16) | ((c * 246 / 255) << 8) | (c * 232 / 255) : EndIf
+      v[k] = LpmMeshVertex(LpmT3dTrunc(LpmT3dCos(a * 0.26179939) * r[l]), LpmT3dTrunc(y[l]), LpmT3dTrunc(LpmT3dSin(a * 0.26179939) * r[l]), 0, 32767, 0, c, 0, 0)
+    Next
+    LpmMeshQuad(v[0], v[1], v[2], v[3])
+  Next
+EndProcedure
+
+; The dais: two steps with a gold edge, its colours worked out here once (no lighting). Darker under the teapot's foot.
+Procedure.i MakeDais()
+  If LpmMeshBegin(#DAIS, #DAIS_ROOM, 8) = 0 : ProcedureReturn 0 : EndIf
+  DaisBand(2.80, 0.00, 2.80, 0.25, 120, 170, 0, 1)
+  DaisBand(2.80, 0.25, 2.30, 0.25, 205, 150, 0, 0)
+  DaisBand(2.30, 0.25, 2.30, 0.42, 110, 165, 0, 1)
+  DaisBand(2.30, 0.42, 2.30, 0.50, 255, 255, 1, 1)
+  DaisBand(2.30, 0.50, 2.16, 0.50, 255, 235, 1, 0)
+  DaisBand(2.16, 0.50, 1.25, 0.50, 215, 175, 0, 0)
+  DaisBand(1.25, 0.50, 0.02, 0.50, 175, 60, 0, 0)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+Procedure Turned(ob.i, x.d, y.d, z.d, deg.d, size.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x, y, z)
+  LpmT3dRotate(#M, deg, 0.0, 1.0, 0.0)
+  LpmT3dScale(#M, size, size, size)
+  LpmT3dObject(ob, #M)
+EndProcedure
+
+Procedure Lights()
+  l1x = #CX + 3.25 * LpmT3dCos(seconds * 1.15)
+  l1y = 2.75 + 0.55 * LpmT3dSin(seconds * 1.70)
+  l1z = #CZ + 3.25 * LpmT3dSin(seconds * 1.15)
+  l2x = #CX + 3.50 * LpmT3dCos(-seconds * 0.92 + 2.40)
+  l2y = 2.45 + 0.55 * LpmT3dCos(seconds * 1.45)
+  l2z = #CZ + 3.50 * LpmT3dSin(-seconds * 0.92 + 2.40)
+EndProcedure
+
+; Three numbers of the chrome's table: the direction (x, y, z), turned into the teapot's own space (slot #M's turn, without
+; its size), in 32767ths.
+Procedure Inward(at.i, x.d, y.d, z.d)
+  Protected k.i
+  For k = 0 To 2
+    PokeW(at + k * 2, LpmT3dTrunc((LpmT3dM(#M, 0, k) * x + LpmT3dM(#M, 1, k) * y + LpmT3dM(#M, 2, k) * z) * 32767.0 / #SIZE) & $FFFF)
+  Next
+  PokeW(at + 6, 0)
+EndProcedure
+
+; One light of the chrome: from the teapot's middle (tx ty tz) the way to the light and the way half between it and the eye
+; at at, its colour (rgb, less with the distance, times much) at c and its highlight's (times gleam) at h.
+Procedure ChromeLight(at.i, c.i, h.i, tx.d, ty.d, tz.d, x.d, y.d, z.d, rgb.i, shine.i, much.d, gleam.d)
+  Protected vx.d = ex - tx, vy.d = ey - ty, vz.d = ez - tz, d.d, att.d, k.i
+  d = LpmT3dSqrt(vx * vx + vy * vy + vz * vz) : If d < 0.001 : d = 1.0 : EndIf
+  vx = vx / d : vy = vy / d : vz = vz / d
+  x = x - tx : y = y - ty : z = z - tz
+  d = x * x + y * y + z * z
+  att = 1.0 / (1.0 + 0.020 * d)
+  d = LpmT3dSqrt(d) : If d < 0.001 : d = 1.0 : EndIf
+  x = x / d : y = y / d : z = z / d
+  Inward(at, x, y, z)
+  x = x + vx : y = y + vy : z = z + vz
+  d = LpmT3dSqrt(x * x + y * y + z * z) : If d < 0.001 : d = 1.0 : EndIf
+  Inward(at + 8, x / d, y / d, z / d)
+  For k = 0 To 2
+    PokeW(c + k * 2, LpmT3dTrunc(((rgb >> (16 - k * 8)) & 255) * att * much))
+    PokeW(h + k * 2, LpmT3dTrunc(((shine >> (16 - k * 8)) & 255) * att * gleam))
+  Next
+  PokeW(c + 6, 0) : PokeW(h + 6, 0)
+EndProcedure
+
+; The teapot's object block at ob and the 128 bytes the chrome's RSP command wants at at (gh_sphere.n64rsp lists them).
+; THE REFLECTION'S WAY is SphereUV's: the map belongs to the room, so the first row of view x model is turned back by the
+; camera's bearing round the teapot. The reflection then slides over the chrome as the camera goes round it.
+; THE LIGHT is strong because it multiplies the map, which is darker than 1. The plain teapot has no map: with the same numbers it
+; would be white all over. Its own keep the brightest face below 220 of 255, and below the bloom's threshold but for highlights.
+Procedure Chrome(ob.i, at.i)
+  Protected ty.d = #DAIS_TOP + 0.78 * #SIZE, hx.d = ex - #CX, hz.d = ez - #CZ, hr.d, c.d = 1.0, s.d, k.i, base.d = 1.0, much.d = 1.0, gleam.d = 1.0
+  If view = 4 : base = 0.4 : much = 0.38 : gleam = 0.1 : EndIf
+  Turned(ob, #CX, ty, #CZ, seconds * 14.0, #SIZE)
+  hr = LpmT3dSqrt(hx * hx + hz * hz)
+  If hr > 0.001 : c = hz / hr : s = hx / hr : EndIf
+  LpmT3dMul(#MV, #V, #M)
+  For k = 0 To 2
+    PokeW(at + k * 2, LpmT3dTrunc((c * LpmT3dM(#MV, 0, k) + s * LpmT3dM(#MV, 2, k)) * 944.0 / #SIZE) & $FFFF)
+    PokeW(at + 16 + k * 2, LpmT3dTrunc(LpmT3dM(#MV, 1, k) * -448.0 / #SIZE) & $FFFF)
+  Next
+  PokeW(at + 6, 1008) : PokeQ(at + 8, 0)               ; the map's middle, 32nds of a texel
+  PokeW(at + 22, 496) : PokeQ(at + 24, 0)
+  PokeW(at + 64, LpmT3dTrunc(126.0 * base)) : PokeW(at + 66, LpmT3dTrunc(136.0 * base)) : PokeW(at + 68, LpmT3dTrunc(160.0 * base))    ; what is there without a light
+  ChromeLight(at + 32, at + 72, at + 88, #CX, ty, #CZ, l1x, l1y, l1z, $2EEBFF, $C3FFFF, much, gleam)
+  ChromeLight(at + 48, at + 80, at + 96, #CX, ty, #CZ, l2x, l2y, l2z, $FFA826, $FFEB91, much, gleam)
+  PokeW(at + 70, 255) : PokeQ(at + 104, 0)
+  PokeQ(at + 112, $00FF00FF00FF00FF) : PokeQ(at + 120, $00FF00FF00FF00FF)
+EndProcedure
+; ----------------------------------------------------------------------
+;  THE PARTICLES
+; ----------------------------------------------------------------------
+; They live in a space of their own: its middle is the dais's, its floor the hall's. gh_physics.n64 moves them and packs them
+; for the RSP; gh_sparks.n64rsp draws them.
+
+Procedure.d Chance()                                 ; 0 to 1
+  seed = (seed * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((seed >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+; A table for the physics: 1,024 sines, then four times 256 colours (red, green, blue, alpha) by age, then the random number.
+Procedure Table(at.i, column.i)
+  Protected k.i, h.i, r.i, g.i, b.i, a.i, t.i
+  For k = 0 To 1023 : PokeW(at + k * 2, LpmT3dTrunc(LpmT3dSin(k * 0.00613592315) * 32767.0)) : Next
+  For h = 0 To 3
+    For k = 0 To 255
+      If column                                      ; TexParticles' storm: cyan, amber, white gold, violet
+        If h = 0 : r = 68 : g = 230 : b = 255 : a = 195 : ElseIf h = 1 : r = 255 : g = 165 : b = 48 : a = 195 : ElseIf h = 2 : r = 255 : g = 252 : b = 225 : a = 245 : Else : r = 165 : g = 135 : b = 255 : a = 175 : EndIf
+      Else                                           ; white at the start, then the light's colour (0 cyan, 1 gold), gone at the end
+        t = k * 4 : If t > 255 : t = 255 : EndIf
+        If h = 0 : r = 255 - t * 175 / 255 : g = 255 - t * 20 / 255 : b = 255 : Else : r = 255 : g = 255 - t * 75 / 255 : b = 225 - t * 175 / 255 : EndIf
+        a = 250 : If k > 180 : a = 250 * (255 - k) / 75 : EndIf
+      EndIf
+      PokeL(at + 2048 + h * 1024 + k * 4, (r << 24) | (g << 16) | (b << 8) | a)
+    Next
+  Next
+  PokeL(at + 6144, $2468ACE1)
+EndProcedure
+
+; One particle's state (gh_physics.n64 lists the fields): lengths in units, the time it lives in seconds.
+Procedure State(p.i, x.d, y.d, z.d, vx.i, vy.i, vz.i, lives.d, size.d, tile.i, hue.i)
+  PokeL(p, LpmT3dTrunc(x * 65536.0)) : PokeL(p + 4, LpmT3dTrunc(y * 65536.0)) : PokeL(p + 8, LpmT3dTrunc(z * 65536.0))
+  PokeL(p + 12, vx) : PokeL(p + 16, vy) : PokeL(p + 20, vz)
+  PokeW(p + 24, LpmT3dTrunc(Chance() * 65000.0) + 1) : PokeW(p + 26, LpmT3dTrunc(65535.0 / lives))
+  PokeW(p + 28, LpmT3dTrunc(size * 256.0)) : PokeB(p + 30, tile) : PokeB(p + 31, hue)
+EndProcedure
+
+; Every particle's start: TexParticles' numbers for its fountain and its storm, the storm's radius kept to the dais's edge so
+; that it is a column with the teapot inside.
+Procedure MakeSparks()
+  Protected i.i, k.i, a.d, r.d, v.d, tile.i, hue.i
+  Table(#TABLE_F, 0) : Table(#TABLE_C, 1)
+  For i = 0 To 511
+    a = Chance() * 6.2831853 : v = 65536.0 * (1.1 + Chance() * 2.0)
+    tile = 4 : If i & 3 = 3 : tile = 6 : EndIf       ; a star, every fourth a glowing ball
+    State(#STATES + i * 32, 0.0, 0.95, 0.0, LpmT3dTrunc(LpmT3dCos(a) * v), LpmT3dTrunc((5.4 + Chance() * 3.0) * 65536.0), LpmT3dTrunc(LpmT3dSin(a) * v), 2.6 + Chance() * 2.0, 0.13 + Chance() * 0.09, tile, i >> 8)
+  Next
+  For i = 0 To 511
+    a = Chance() : r = 1.75 + Chance() * 0.45
+    If i & 3 = 0 : tile = 4 : hue = 2 : ElseIf i & 3 = 1 : tile = 6 : hue = 1 : ElseIf i & 3 = 2 : tile = 2 : hue = 0 : Else : tile = 7 : hue = 3 : EndIf
+    k = 17200 : If i & 1 : k = -17200 : EndIf        ; turns a second x 65,536: 1.65 radians, half of them each way
+    State(#STATES + $4000 + i * 32, r * LpmT3dCos(a * 6.2831853), 0.3 + Chance() * 4.6, r * LpmT3dSin(a * 6.2831853), k, LpmT3dTrunc(r * 65536.0), LpmT3dTrunc(a * 65535.0), 2.5 + Chance() * 2.5, 0.10 + Chance() * 0.07, tile, hue)
+  Next
+EndProcedure
+
+; The physics starts a spark at (0, 0.95, 0) of its space and writes 0 for its age there, and only there. Those of the n
+; particles at p that have just started are moved to the light at (x, y, z), in the state and in the packed block at packed;
+; the physics has written that back from the cache already, so it is changed in memory.
+Procedure AtLight(p.i, packed.i, n.i, x.d, y.d, z.d)
+  Protected i.i, w.i, dx.i = LpmT3dTrunc((x - #CX) * 65536.0), dy.i = LpmT3dTrunc((y - 0.95) * 65536.0), dz.i = LpmT3dTrunc((z - #CZ) * 65536.0)
+  packed = $A0000000 | (packed & $1FFFFFFF)
+  For i = 0 To n - 1
+    If (PeekL(p + 24) & $FFFF0000) = 0
+      w = packed + (i >> 3) * 128 + (i & 7) * 2
+      PokeL(p, PeekL(p) + dx) : PokeL(p + 4, PeekL(p + 4) + dy) : PokeL(p + 8, PeekL(p + 8) + dz)
+      PokeW(w, PeekL(p) >> 8) : PokeW(w + 16, PeekL(p + 4) >> 8) : PokeW(w + 32, PeekL(p + 8) >> 8)
+    EndIf
+    p = p + 32
+  Next
+EndProcedure
+
+; All particles one picture on, packed into set k. The lights are where that picture shows them.
+Procedure StepSparks(k.i)
+  Protected q.i = sparks >> 2, to.i = #PACKED + k * $4000, frame.i = LpmT3dTrunc(seconds * 12.0) & $FFFF
+  StepAndPackParticlesAsm(#STATES, to, q, 2, 3277, frame, #TABLE_F, 0)                       ; 3,277 / 65,536: a 20th of a second
+  AtLight(#STATES, to, q, l1x, l1y, l1z)
+  StepAndPackParticlesAsm(#STATES + $2000, to + q * 16, q, 2, 3277, frame, #TABLE_F, 0)
+  AtLight(#STATES + $2000, to + q * 16, q, l2x, l2y, l2z)
+  StepAndPackParticlesAsm(#STATES + $4000, to + q * 32, q * 2, 3, 3277, frame, #TABLE_C, 0)
+  inAir[k] = q * 4
+EndProcedure
+
+; The 224 bytes the particles' RSP command wants, at at; it writes the number drawn to count. TexParticles' numbers: the
+; projection scaled as the 3D pipeline scales it (4 / near), so that both make the same depth; the particles' space moved to
+; the dais.
+Procedure SparkCamera(at.i, count.i)
+  Protected r.i, c.i, fx.i, v.d, scale.d = 4.0 / #NEAR
+  LpmT3dMul(#VP, #P, #V)
+  LpmT3dTranslate(#VP, #CX, 0.0, #CZ)
+  For r = 0 To 3
+    For c = 0 To 3
+      v = LpmT3dM(#VP, r, c) * scale
+      If c < 3 : v = v / 256.0 : EndIf               ; places are in 256ths
+      fx = LpmT3dTrunc(v * 65536.0)
+      PokeW(at + r * 16 + c * 2, (fx >> 16) & $FFFF) : PokeW(at + r * 16 + 8 + c * 2, fx & $FFFF)
+    Next
+  Next
+  ; the picture's scales: x 1 1/4, y -1 + 1/16 of 65,536ths, depth, the radius; and its middle
+  PokeW(at + 64, 1) : PokeW(at + 66, $4000) : PokeW(at + 68, -1) : PokeW(at + 70, $1000)
+  PokeW(at + 72, $007F) : PokeW(at + 74, $FE00) : PokeW(at + 76, LpmT3dTrunc(240.0 * LpmT3dM(#P, 1, 1) * scale)) : PokeW(at + 78, 256)
+  PokeW(at + 80, 160) : PokeW(at + 82, 120) : PokeW(at + 84, 16384) : PokeW(at + 86, 1)
+  PokeW(at + 88, 0) : PokeW(at + 90, 4) : PokeW(at + 92, 63) : PokeW(at + 94, 32767)
+  PokeW(at + 96, 7168)                               ; a sprite's 14 inner texels over 2 x radius pixels: the step a pixel
+  For r = 1 To 26 : PokeW(at + 96 + r * 2, 7168 / r) : Next
+  PokeL(at + 160, count & $7FFFFF)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LOAD CONTROLLER
+; ----------------------------------------------------------------------
+
+; Once a picture, from the whole time of the last picture that has ended. The hall's engine moves its bias by the time it is
+; given in mt_cost, up over #MT_COST_HIGH and down under #MT_COST_LOW; here it is told which of the three is wanted.
+Procedure Load()
+  mt_cost = #COST_HOLD
+  If wholeUs > #TIME_HIGH
+    If sparks > #SPARKS_LEAST : sparks = sparks - 32 : Else : mt_cost = #COST_UP : EndIf
+  ElseIf wholeUs < #TIME_LOW
+    If mt_auto > 256 And mt_nodes < #MT_EASY : mt_cost = #COST_DOWN : Else : sparks = sparks + 32 : EndIf
+  EndIf
+  If sparks > wanted : sparks = wanted : EndIf
+EndProcedure
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+; The tour's place at picture legAt of leg leg: between two stops the way is eased at both ends. A stop is a bearing round the dais
+; (0: south of it, looking north; 90: east), a distance and a height, and the point looked at; a distance below 0 is
+; on the bearing's other side, so that the way can lead over the middle. The views change at pictures of the whole tour.
+; 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d, x.d, y.d, z.d
+  Protected Dim at.d[6]
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + leg * (#LEG * 4) : b = a + #LEG * 4
+  n = PeekL(b)
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  For k = 0 To 5 : at[k] = PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f : Next
+  LpmT3dSinCos(LpmT3dRad(at[0]))
+  ex = #CX + at[1] * lpm_t3d_sin : ey = at[2] : ez = #CZ + at[1] * lpm_t3d_cos
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  legAt = legAt + 1 : tourAt = tourAt + 1
+  If legAt >= n : legAt = 0 : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the round's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 5 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : wanted = wanted + 64 : If wanted > #SPARKS_MOST : wanted = #SPARKS_MOST : EndIf : EndIf
+  If p & #LPM_PAD_L : wanted = wanted - 64 : If wanted < #SPARKS_LEAST : wanted = #SPARKS_LEAST : EndIf : EndIf
+  If p & #LPM_PAD_UP : mt_bias = mt_bias + 32 : If mt_bias > 1024 : mt_bias = 1024 : EndIf : EndIf
+  If p & #LPM_PAD_DOWN : mt_bias = mt_bias - 32 : If mt_bias < 128 : mt_bias = 128 : EndIf : EndIf
+  yaw = yaw + x * 0.045
+  If b & #LPM_PAD_C_UP : pitch = pitch + 2.25 : If pitch > 85.0 : pitch = 85.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 2.25 : If pitch < -85.0 : pitch = -85.0 : EndIf : EndIf
+  f = y * 0.0045 : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.27 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.27 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + LpmT3dSin(LpmT3dRad(pitch)) * f          ; walking the way one looks: up to the ceiling too
+  If ex < 0.6 : ex = 0.6 : EndIf : If ex > 63.4 : ex = 63.4 : EndIf
+  If ey < 0.6 : ey = 0.6 : EndIf : If ey > 15.4 : ey = 15.4 : EndIf
+  If ez < 0.6 : ez = 0.6 : EndIf : If ez > 63.4 : ez = 63.4 : EndIf
+EndProcedure
+
+; The three frame blocks of picture k (0 or 1) and the frustum, from the camera. The hall's tiles have no colour of their own;
+; the things in the hall have one at every corner, and only the spout shows back sides.
+Procedure Look(k.i)
+  Protected cp.d, dx.d, dy.d, dz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex, ey, ez, ex + dx, ey + dy, ez + dz, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z)
+  LpmT3dFrame(#FRAMES + k * 768, #P, #V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(#FRAMES2 + k * $400, #P, #V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE)               ; the spout: its back sides show in its mouth
+  LpmT3dFrame(#FRAMES3 + k * $400, #P, #V)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Everything the next picture needs before a command of it can be written: the camera, the blocks, the choice of tiles.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i, ob.i = #OBJECTS + k * $400
+  t = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the round
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  seconds = seconds + #STEP
+  Lights()
+  Look(k)
+  Chrome(ob, #CHROME + k * $80)
+  Turned(ob + $80, l1x, l1y, l1z, seconds * 120.0, 0.14)
+  Turned(ob + $100, l2x, l2y, l2z, -seconds * 110.0, 0.14)
+  Load()
+  If sparks < t_least And t_end = 0 : t_least = sparks : EndIf
+  StepSparks(k)
+  SparkCamera(#CAMERA + k * $100, #DRAWN + k * $10)
+  MtChoose(ex, ey, ez, @frustum[0], #PIXELS, Bool(view = 5))
+  If mt_auto > t_autoMost And t_end = 0 : t_autoMost = mt_auto : EndIf
+  MtPump()
+  made = made + 1
+EndProcedure
+
+; The round's counts: the picture that has just ended.
+Procedure Count()
+  t_pictures = t_pictures + 1
+  t_tiles = t_tiles + s_nodes : If s_nodes > t_tilesMost : t_tilesMost = s_nodes : EndIf
+  t_misses = t_misses + s_misses : If s_misses > t_missesMost : t_missesMost = s_misses : EndIf
+  t_hits = t_hits + s_hits : t_auto = t_auto + mt_auto
+  t_loads = t_loads + s_loads : If s_loads > t_loadsMost : t_loadsMost = s_loads : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_drawn = t_drawn + drawn : If drawn > t_drawnMost : t_drawnMost = drawn : EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, mt_refused) : PokeL(#OUT + $18, t_pictures) : PokeL(#OUT + $1C, t_tiles) : PokeL(#OUT + $20, t_tilesMost)
+  PokeL(#OUT + $24, t_loads) : PokeL(#OUT + $28, t_loadsMost) : PokeL(#OUT + $2C, t_misses) : PokeL(#OUT + $30, t_missesMost)
+  PokeL(#OUT + $34, late) : PokeL(#OUT + $38, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $3C, t_cpu / k) : PokeL(#OUT + $40, t_cpuMost)
+  PokeL(#OUT + $44, t_draw / k) : PokeL(#OUT + $48, t_drawMost) : PokeL(#OUT + $4C, mt_over) : PokeL(#OUT + $50, mt_gone)
+  PokeL(#OUT + $54, mt_noroom) : PokeL(#OUT + $58, LpmRdpTextureLoads()) : PokeL(#OUT + $5C, LpmDisplayLateFields()) : PokeL(#OUT + $60, mt_auto)
+  PokeL(#OUT + $64, mt_pins) : PokeL(#OUT + $68, mt_pack_bytes) : PokeL(#OUT + $6C, t_hits)
+  PokeL(#OUT + $70, t_whole / k) : PokeL(#OUT + $74, t_wholeMost) : PokeL(#OUT + $78, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $7C, LpmFontError())
+  PokeL(#OUT + $80, drawErrs) : PokeL(#OUT + $84, tooLate) : PokeL(#OUT + $88, t_autoMost)
+  PokeL(#OUT + $A4, t_auto / k) : PokeL(#OUT + $A8, firstMisses) : PokeL(#OUT + $AC, loadedAt)
+  PokeL(#OUT + $8C, t_drawn / k) : PokeL(#OUT + $90, t_drawnMost) : PokeL(#OUT + $94, sparks) : PokeL(#OUT + $98, t_least)
+  PokeL(#OUT + $9C, PeekL(#SUMS + 12)) : PokeL(#OUT + $A0, PeekL(#SUMS + 4))
+  If steps = #ALL_STEPS : PokeL(#OUT, $47524E44) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("GRANDHALL DONE")
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free, and gives the PI its work meanwhile.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI)
+    MtPump()
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The picture before has ended: its times, its counts.
+;   cpuUs    what the CPU did for it, its waits for the RSP and the RDP left out
+;   drawUs   from the start of its sending to the RDP's last pixel
+;   wholeUs  from the same start until the CPU and the RDP were both done: the time a picture must fit in #PACE fields
+Procedure Ended()
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  drawn = PeekL(#DRAWN + ((picture - 1) & 1) * $10) : drawnOf = inAir[(picture - 1) & 1]
+  If s_view = 2 : drawn = 0 : EndIf
+  If LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+  If LpmDisplayDeltaFields() > #PACE + 1 : tooLate = tooLate + 1 : EndIf
+  If s_round : Count() : EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 160)
+  LpmRdpFillRect(0, 178, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1The grand hall^0" : ElseIf s_view = 1 : a = "^1No bloom^0" : ElseIf s_view = 2 : a = "^1No particles^0" : ElseIf s_view = 3 : a = "^1LoD colours^0" : ElseIf s_view = 4 : a = "^1The teapot plain^0" : Else : a = "^1Coarsest level^0" : EndIf
+  a = a + "   pack " + Tenth((mt_pack_bytes + 50000) / 100000) + " MB   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s"
+  LpmTextPrint(small, 20, 178, a)
+  a = "tiles " + Str(s_nodes) + "   loaded " + Str(loadsShown) + "   hits " + Str(s_hits) + "   misses " + Str(s_misses)
+  LpmTextPrint(small, 20, 191, a)
+  a = "bias " + Tenth(mt_bias * mt_auto * 10 / 65536) + "   CPU " + Tenth(cpuUs / 100) + " ms   drawing " + Tenth(drawUs / 100) + " ms   late " + Str(late)
+  LpmTextPrint(small, 20, 204, a)
+  a = "particles " + Str(drawn) + " of " + Str(drawnOf) + "   " + "picture " + Tenth(wholeUs / 100) + " ms   most " + Tenth(t_wholeMost / 100) + " ms"
+  LpmTextPrint(small, 20, 217, a)
+EndProcedure
+
+; The things in the hall, after it: with the Z buffer. The chrome's command writes the teapot's two meshes, the draws after it
+; read them: the queue keeps them in order, and they are the same meshes for all pictures.
+Procedure Things(k.i)
+  Protected h.i, fr.i = #FRAMES2 + k * $400, ob.i = #OBJECTS + k * $400
+  LpmRspqCmd(rq, #GH_CMD_SPHERE, (teapot + 80) & $7FFFFF, groups, (#CHROME + k * $80) & $7FFFFF)
+  LpmRspqCmd(rq, #GH_CMD_SPHERE, (spout + 80) & $7FFFFF, spoutGroups, (#CHROME + k * $80) & $7FFFFF)
+  h = LpmRdpLoadTexture(#ENV, 64, 32, #LPM_TEX_RGBA16)
+  If s_view = 4                                      ; the teapot plain: its light alone
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Else
+    LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  EndIf
+  LpmT3dRdpFlush(rq)
+  If LpmT3dTexture(h) = 0 Or h = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr, ob, teapot) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, #FRAMES3 + k * $400, ob, spout) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, #OBJECTS + $800, dais) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr, ob + $80, orb1) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr, ob + $100, orb2) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+; The particles of set k, after everything that has depth: tested against the Z buffer, not written into it. The lessons of
+; TexParticles: rectangles need the mode without perspective; the mode and the sheet's load must be with the RDP before the RSP
+; hands it its own list (LpmRspqRdpFlush); the tile is the handle's low three bits less one.
+Procedure DrawSparks(k.i)
+  Protected h.i = LpmRdpLoadTexture(#SHEET, 64, 32, #LPM_TEX_IA16)
+  If h = 0 : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpAlphaCompare(26)                             ; the sprites' clear corners are not blended
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpPrimDepth(0)                                 ; the RSP sends a depth with every particle
+  LpmRspqRdpFlush(rq)
+  LpmRspqCmd7(rq, #GH_CMD_SPARKS, (#PACKED + k * $4000) & $7FFFFF, inAir[k] >> 3, (#CAMERA + k * $100) & $7FFFFF, (#RDPLISTS + k * $A000) & $7FFFFF, (h & 7) - 1, 0, 240)
+  LpmRdpSyncPipe()
+  LpmRdpForget()                                     ; the RSP has set the primitive colour: the library must not take its own for set
+  LpmRdpPrimDepth(-1)
+  LpmRdpBlender(0)
+  LpmRdpAlphaCompare(0)
+  LpmRdpScissor(0, 0, 320, 240)
+EndProcedure
+
+; The bloom over the scene in fb, which target (LpmRdpDetachTarget's answer) says when it is finished: HdrBloom's steps. The RSP
+; takes the bright parts at an eighth of the size and blurs them, the RDP stretches them over the picture from line 36 down.
+; The glow's colour is the blurred light lifted towards a warm white: the blender can only fade from the picture to a colour,
+; and to a darker one it would dim the walls.
+Procedure Glow(target.i, fb.i)
+  Protected t.i = LpmCpuCount()
+  LpmRdpTargetDone(target)
+  LpmRspqCmd7(rq, #GH_CMD_DOWN, fb & $1FFFFFFF, #GLOW_A & $1FFFFFFF, #SUMS & $1FFFFFFF, #GLOW_FROM, #GLOW_GAIN, 0, 0)
+  LpmRspqCmd(rq, #GH_CMD_BLUR_H, #GLOW_A & $1FFFFFFF, #GLOW_B & $1FFFFFFF, 0)
+  LpmRspqCmd(rq, #GH_CMD_BLUR_V, #GLOW_B & $1FFFFFFF, #GLOW_A & $1FFFFFFF, 1)
+  LpmRspqSync()
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  LpmRdpTextureForget(#GLOW_A)                       ; TMEM may still hold the last picture's under this address
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpPrimColour(170, 165, 150, #GLOW_MOST)
+  LpmRdpLoadTextureSub(#GLOW_A, 40, 0, 0, 40, 14, #LPM_TEX_RGBA32)
+  LpmRdpTextureRectSub(0, 36, 320, 136, 0, 16, 128, 128)
+  LpmRdpLoadTextureSub(#GLOW_A, 40, 0, 12, 40, 14, #LPM_TEX_RGBA32)
+  LpmRdpTextureRectSub(0, 136, 320, 240, 0, 13 << 5, 128, 128)
+  LpmRdpKick()                                       ; the RDP draws it while the CPU writes the lines
+EndProcedure
+; One picture: the one Prepare made last. The next one is prepared inside it, while the RSP and the RDP have this one's work.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, target.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_nodes = mt_nodes : s_hits = mt_hits : s_misses = mt_misses : s_view = view : s_round = n_round
+  If picture = 0 : firstMisses = s_misses : EndIf
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpAttach(fb)
+  If view <> 1 And view <> 3 : LpmRdpAttachTarget(fb, 320, 240, 16, 320) : EndIf      ; the bloom reads it: it needs an end of its own
+  LpmRdpModeFill(LpmRgb16(8, 10, 24))
+  LpmRdpFillRect(0, 0, 320, 240)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  If view = 3                                        ; MtDraw tints with the primitive colour
+    LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Else
+    LpmRdpEnvColour(#HALL_LIGHT, #HALL_LIGHT, #HALL_LIGHT, 255)
+    LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  EndIf
+  MtDraw(rq, #FRAMES + k * 768, Bool(view = 3))
+  Things(k)
+  If view <> 2 : DrawSparks(k) : EndIf
+  s_loads = mt_loads : loadsShown = s_loads          ; (MtChoose starts the count again)
+  If s_view <> 1 And s_view <> 3
+    target = LpmRdpDetachTarget()
+    sent = sent + 1                                  ; the target's end counts as one more SYNC_FULL
+    Prepare()
+    Glow(target, fb)
+  Else
+    Prepare()
+  EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  HeadUp()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages. Behind it the tiles of the tour's first view come from the cartridge. A button turns the page; past
+; the second one it leads only when no tile is missing any more.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i, on.i, all.i
+  Tour() : TourAgain()                               ; the camera at the tour's start
+  For page = 0 To 1
+    on = 0
+    For n = 1 To #CARD
+      Look(0)
+      mt_cost = #COST_HOLD
+      MtChoose(ex, ey, ez, @frustum[0], #PIXELS, 0)
+      MtPump()
+      all = all + 1
+      If mt_misses = 0 And loadedAt = 0 : loadedAt = all : EndIf
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: the grand hall")
+        LpmTextDraw(@cardA[0], 16, 38)
+        LpmTextPrint(small, 160, 194, "The teapot: Martin Newell's Utah Teapot. The font: Lato.")
+      Else
+        LpmTextPrint(title, 160, 13, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, 42)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : on = 1 : EndIf
+      If on And (page = 0 Or mt_misses = 0) : Break : EndIf
+    Next
+  Next
+  held = 1
+  LpmRspqWait(LpmRspqFence())                        ; nobody reads the frame blocks now
+  mt_over = 0 : mt_gone = 0 : mt_noroom = 0
+EndProcedure
+
+Procedure NeedsPak()
+  Protected fb.i
+  fb = LpmDisplayTryGet()
+  If fb
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(small, 160, 104, "^1This demo needs the Expansion Pak (8 MB).")
+    LpmRdpDetachShow(fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #TILES, #POOL2, #POOL2_END)     ; the pictures below the tiles
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  If LpmMemorySize() < $800000 : NeedsPak() : EndIf
+  k = LoadFile(6, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Hall()
+  Ran(3, MtOpen(LpmCartFile(2), #TILES, #BLOCKS, (@meshes[0] + 15) & ~15))
+  If mt_error = #MT_OK : Ran(4, MtPin()) : EndIf
+  LoadTeapot()
+  dais = MakeDais() : If dais = 0 : meshErrs = meshErrs + 1 : EndIf
+  orb1 = MakeOrb(#ORB1, $73FFFF) : If orb1 = 0 : meshErrs = meshErrs + 1 : EndIf
+  orb2 = MakeOrb(#ORB2, $FFDC6E) : If orb2 = 0 : meshErrs = meshErrs + 1 : EndIf
+  Ran(5, Bool(meshErrs = 0))
+  Turned(#OBJECTS + $800, #CX, 0.0, #CZ, 0.0, 1.0)
+  Ran(6, LoadFile(4, #ENV, 4096))
+  Ran(7, LoadFile(5, #SHEET, 4096))
+  MakeSparks()
+  sparks = #SPARKS_MOST                              ; five seconds before the first picture: every spark has started at its light
+  For k = 1 To 100 : seconds = seconds + #STEP : Lights() : StepSparks(k & 1) : Next
+  For k = 0 To 3 : PokeL(#SUMS + k * 4, 0) : Next
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real hardware by James Lambert in " + q + "megatextures" + q + ", his entry for the 2023 N64brew game jam (video: " + q + "How I implemented MegaTextures on real Nintendo 64 hardware" + q + "). This program is an independent implementation in PureMetal, made from the public description of the idea. It contains none of his code, tools or art.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The mega texture hall^0: 25 MB of pictures through 4 KB of texture memory." + nl + "^1The chrome teapot^0: a round reflection of the hall and two moving lights, worked out by the RSP." + nl + "^1The particles^0: drawn by one command of the RSP." + nl + "^1The bloom^0: made by the RSP from the finished picture." + nl + "High-res deferred textures are a cartridge of their own.")
+  Ran(8, Bool(n <> 0 And k <> 0))
+  If steps <> #ALL_STEPS
+    Result()                                        ; and the reason on the debug log
+    LpmDebugPrint("GRANDHALL: steps " + Str(steps) + ", mt_error " + Str(mt_error) + ", font " + Str(LpmFontError()) + ", mesh " + Str(LpmMeshError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The tour's stops: pictures from the stop before; the bearing in hundredths of a degree, the distance from the dais's middle and
+; the eye's height in hundredths of a unit; the point looked at, x y z in hundredths. A 0 for the pictures ends it.
+stops:
+  Data.l 1, 0, 2800, 500, 3200, 250, 3200                 ; the start: in the south, the teapot ahead
+  Data.l 100, 3000, 1100, 420, 3200, 220, 3200            ; in
+  Data.l 280, 25000, 900, 360, 3200, 220, 3200            ; slowly round it, through the views
+  Data.l 190, 45000, 500, 270, 3200, 200, 3200            ; close round it: the room in the chrome
+  Data.l 80, 45000, 340, 900, 3120, 50, 3200              ; up on the east side
+  Data.l 70, 45000, -500, 650, 1800, 100, 4000            ; over the sparks, looking down
+  Data.l 100, 49119, -2126, 130, 1500, 260, 6400          ; down to the floor, towards the south wall
+  Data.l 80, 50761, -3174, 310, 1500, 310, 6400           ; to the plaque's small print
+  Data.l 70, 49875, -3564, 310, 850, 310, 6400            ; along its lines
+  Data.l 60, 49773, -2973, 400, 0, 420, 5700              ; away from it, to the west wall
+  Data.l 50, 48769, -2780, 500, 0, 560, 3800              ; turning along it
+  Data.l 80, 44756, -2352, 620, 0, 640, 2200              ; along it
+  Data.l 110, 54000, -2800, 500, 3200, 250, 3200          ; back to the start
+  Data.l 0, 0, 0, 0, 0, 0, 0
+; The views: from this picture of the tour on, this one. All of them once, in the order of the A button.
+marks:
+  Data.l 0, 0, 125, 1, 175, 2, 225, 3, 275, 4, 325, 5, 375, 0, $7FFFFFFF, 0
+EndDataSection
+
+Main()

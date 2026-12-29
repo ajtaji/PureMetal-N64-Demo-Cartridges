@@ -1,0 +1,589 @@
+; ======================================================================
+;  gh_physics.n64 - the particles' movement: one picture's step, and the packing for the RSP
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  From the demo TexParticles (tex_particles.n64), its assembly unchanged. The grand hall uses its scene 2 (a fountain:
+;  gravity, a bounce on the floor at 0.10, a new start at (0, 0.95, 0) when a spark's time is over) and its scene 3 (a column:
+;  each particle on its circle, all rising, from 5.0 back down to 0.3). Scenes 0 and 1 are that demo's own.
+;  ARGUMENTS: stateAt the states, 32 bytes each; soaAt where the packed blocks go, 128 bytes for 8 particles; n how many, a
+;  multiple of 8; scene; dtQ16 the step in 65,536ths of a second; animF the flames' frame; lutAt a table; paused 1: only pack.
+;  All three addresses are cached ones; the routine writes the packed blocks back to memory itself.
+;  A STATE: +0 x, +4 y, +8 z, +12 vx, +16 vy, +20 vz in 65,536ths (scene 3: +12 turns a second, +16 the radius, +20 the
+;           angle, 65,536 a turn); 16 bits each: +24 the age, 65,536 is the end, +26 the age it gains a second, +28 the radius in
+;           256ths of a unit; bytes: +30 the sprite, +31 the row of colours
+;  A PACKED BLOCK: 8 x of 16 bits each: +0 x, +16 y, +32 z in 256ths, +48 the radius; 8 of 32 bits: +64 the colour, +96 the
+;           sprite's place in the sheet, bit 0 mirrored
+;  A TABLE: +0 1,024 sines of 16 bits, +2048 four rows of 256 colours by age, +6144 the random number
+; ======================================================================
+ProcedureNaked StepAndPackParticlesAsm(stateAt.i, soaAt.i, n.i, scene.i, dtQ16.i, animF.i, lutAt.i, paused.i)
+  ASM
+    daddiu sp, sp, -72
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sd    ra, 64(sp)
+
+    sll   s0, a0, 0                     ; s0 = sign-extended KSEG0 statePtr (+32/particle)
+    sll   s1, a1, 0                     ; s1 = sign-extended KSEG0 soaBlockBase (+128/8 particles)
+    daddu s2, zero, zero                ; s2 = i
+    daddu s3, a2, zero                  ; s3 = n
+    daddu s4, a3, zero                  ; s4 = scene (0..3)
+    daddu s5, a4, zero                  ; s5 = dtQ16
+    sll   s7, a6, 0                     ; s7 = sign-extended KSEG0 lutAt (+0 sinLUT, +2048 colorLUT, +6144 rng)
+    lw    s6, 6144(s7)                  ; s6 = persistent Xorshift32 RNG
+
+    blez  s3, sp_done
+    nop
+
+sp_loop:
+    lw    t0, 0(s0)                     ; t0 = x (Q16.16)
+    lw    t1, 4(s0)                     ; t1 = y (Q16.16)
+    lw    t2, 8(s0)                     ; t2 = z (Q16.16)
+    lhu   t3, 24(s0)                    ; t3 = life01 (0..65535)
+
+    bne   a7, zero, sp_pack             ; paused -> skip physics!
+    nop
+
+    ; Advance life01 += (lifeStep * dtQ16) >> 16
+    lhu   v0, 26(s0)
+    mult  v0, s5
+    mflo  v0
+    srl   v0, v0, 16
+    addu  t3, t3, v0
+
+    ; Dispatch by scene (0, 1, 2, 3)
+    beq   s4, zero, sp_s0
+    ori   v0, zero, 1
+    beq   s4, v0, sp_s1
+    ori   v0, zero, 2
+    beq   s4, v0, sp_s2
+    nop
+    j     sp_s3
+    nop
+
+    ; ---------------- SCENE 0: INFERNO BRAZIER VORTEX ----------------
+sp_s0:
+    srl   v0, t3, 16
+    bne   v0, zero, sp_s0_respawn
+    nop
+    ; Swirl acceleration: ax = -1.25*z - 0.25*x, az = +1.25*x - 0.25*z
+    lw    a0, 12(s0)                    ; vx
+    lw    a1, 16(s0)                    ; vy
+    lw    a2, 20(s0)                    ; vz
+
+    subu  v0, zero, t2
+    sra   v1, t2, 2
+    subu  v0, v0, v1
+    sra   v1, t0, 2
+    subu  v0, v0, v1                    ; v0 = ax
+    sra   v0, v0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a0, a0, v0                    ; vx += ax * dt
+
+    sra   v1, t0, 2
+    addu  v0, t0, v1
+    sra   v1, t2, 2
+    subu  v0, v0, v1                    ; v0 = az
+    sra   v0, v0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0                    ; vz += az * dt
+
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t0, t0, v0                    ; x += vx * dt
+
+    sra   v0, a1, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0                    ; y += vy * dt
+
+    sra   v0, a2, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t2, t2, v0                    ; z += vz * dt
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a2, 20(s0)
+    sh    t3, 24(s0)
+    j     sp_pack
+    nop
+
+sp_s0_respawn:
+    ; Inline Xorshift32 PRNG -> s6
+    sll   v0, s6, 13
+    xor   s6, s6, v0
+    srl   v0, s6, 17
+    xor   s6, s6, v0
+    sll   v0, s6, 5
+    xor   s6, s6, v0
+
+    andi  a0, s6, 1023                  ; angIdx
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a1, 0(v0)                     ; a1 = sinA (Q15)
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a2, 0(v0)                     ; a2 = cosA (Q15)
+
+    lbu   a3, 31(s0)                    ; hue (0=flame, 1=spark, 2=smoke)
+    addu  t3, zero, zero                ; life01 = 0
+    bne   a3, zero, sp_s0_r_other
+    nop
+    ; Hue 0: swirling flame at brazier
+    srl   v0, s6, 10
+    andi  v0, v0, 0x7FFF                ; 0..0.50 (Q16.16)
+    addiu a0, v0, 9175                  ; rad = 0.14..0.64
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11                    ; x = rad * cosA
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11                    ; z = rad * sinA
+    srl   v0, s6, 18
+    andi  v0, v0, 0x3FFF                ; 0..0.25
+    lui   t1, 1                         ; 65536 (1.0)
+    addiu t1, t1, -9830                 ; 0.85
+    addu  t1, t1, v0                    ; y = 0.85..1.10
+    subu  v0, zero, a1
+    sll   v0, v0, 2                     ; vx = -sinA * 2.0
+    sll   v1, a2, 2                     ; vz =  cosA * 2.0
+    srl   a4, s6, 12
+    andi  a4, a4, 0xFFFF                ; 0..1.0
+    lui   a0, 2                         ; 2.0
+    addu  a0, a0, a4                    ; vy = 2.0..3.0
+    j     sp_s0_r_store
+    nop
+
+sp_s0_r_other:
+    ori   v0, zero, 1
+    bne   a3, v0, sp_s0_r_smoke
+    nop
+    ; Hue 1: golden embers orbiting wider around sanctuary
+    srl   v0, s6, 10
+    andi  v0, v0, 0xFFFF
+    sll   v0, v0, 2                     ; 0..4.0
+    lui   a0, 1
+    addiu a0, a0, -22938                ; 0.65
+    addu  a0, a0, v0                    ; rad = 0.65..4.65
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11
+    srl   v0, s6, 16
+    andi  v0, v0, 0xFFFF                ; 0..1.0
+    addiu t1, v0, 22938                 ; y = 0.35..1.35
+    subu  v0, zero, a1
+    sll   v0, v0, 2                     ; vx
+    sll   v1, a2, 2                     ; vz
+    srl   a4, s6, 14
+    andi  a4, a4, 0xFFFF
+    lui   a0, 1
+    addu  a0, a0, a4                    ; vy = 1.0..2.0
+    j     sp_s0_r_store
+    nop
+
+sp_s0_r_smoke:
+    ; Hue 2: rising smoke wisps
+    srl   v0, s6, 10
+    andi  v0, v0, 0xBFFF                ; 0..0.75
+    addiu a0, v0, 13107                 ; rad = 0.20..0.95
+    sra   v1, a0, 4
+    mult  v1, a2
+    mflo  t0
+    sra   t0, t0, 11
+    mult  v1, a1
+    mflo  t2
+    sra   t2, t2, 11
+    srl   v0, s6, 16
+    andi  v0, v0, 0x7FFF                ; 0..0.5
+    lui   t1, 2
+    addiu t1, t1, -19660                ; 1.70
+    addu  t1, t1, v0
+    sra   v0, a2, 1                     ; gentle drift vx
+    sra   v1, a1, 1                     ; gentle drift vz
+    lui   a0, 1
+    addiu a0, a0, 19660                 ; vy = 1.3
+
+sp_s0_r_store:
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    v0, 12(s0)
+    sw    a0, 16(s0)
+    sw    v1, 20(s0)
+    sh    zero, 24(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 1: COSMIC SPIRAL GALAXY ----------------
+sp_s1:
+    andi  t3, t3, 0xFFFF
+    sh    t3, 24(s0)
+    lw    a0, 12(s0)                    ; dAng
+    lw    a1, 16(s0)                    ; rad (Q16.16)
+    lw    a2, 20(s0)                    ; ang (0..65535)
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0
+    andi  a2, a2, 0xFFFF
+    sw    a2, 20(s0)
+
+    srl   a0, a2, 6                     ; idx (0..1023)
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a3, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a4, 0(v0)                     ; cosA
+
+    sra   v1, a1, 4
+    mult  v1, a4
+    mflo  t0
+    sra   t0, t0, 11                    ; x = rad * cosA
+    mult  v1, a3
+    mflo  t2
+    sra   t2, t2, 11                    ; z = rad * sinA
+
+    ; Tilted 3D galactic disk: y = 2.45 + 0.25*x + 0.125*z + thickness
+    lui   t1, 2
+    ori   t1, t1, 29491                 ; 2.45 * 65536 = 160563
+    sra   v0, t0, 2
+    addu  t1, t1, v0
+    sra   v0, t2, 3
+    addu  t1, t1, v0
+    andi  v0, s2, 15
+    addiu v0, v0, -8
+    sll   v0, v0, 11                    ; +-0.25 galactic disk thickness
+    addu  t1, t1, v0
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 2: CRYSTAL SPARK FOUNTAIN (GRAVITY + BOUNCE!) ----------------
+sp_s2:
+    srl   v0, t3, 16
+    bne   v0, zero, sp_s2_respawn
+    nop
+    lw    a0, 12(s0)                    ; vx
+    lw    a1, 16(s0)                    ; vy
+    lw    a2, 20(s0)                    ; vz
+
+    ; vy -= 9.8 * dt (9.8 * 65536 >> 4 = 40141)
+    ori   v0, zero, 40141
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    subu  a1, a1, v0
+
+    sra   v0, a1, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0                    ; y += vy * dt
+
+    ; Elastic floor bounce at y < 0.10 (6554)
+    slti  v0, t1, 6554
+    beq   v0, zero, sp_s2_nobounce
+    nop
+    ori   t1, zero, 6554
+    ; vy = -(vy * 42 >> 6), vx = vx * 54 >> 6, vz = vz * 54 >> 6
+    sra   v0, a1, 6
+    ori   v1, zero, 42
+    mult  v0, v1
+    mflo  v0
+    subu  a1, zero, v0
+    sra   v0, a0, 6
+    ori   v1, zero, 54
+    mult  v0, v1
+    mflo  a0
+    sra   v0, a2, 6
+    mult  v0, v1
+    mflo  a2
+
+sp_s2_nobounce:
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t0, t0, v0                    ; x += vx * dt
+
+    sra   v0, a2, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t2, t2, v0                    ; z += vz * dt
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a1, 16(s0)
+    sw    a2, 20(s0)
+    sh    t3, 24(s0)
+    j     sp_pack
+    nop
+
+sp_s2_respawn:
+    sll   v0, s6, 13
+    xor   s6, s6, v0
+    srl   v0, s6, 17
+    xor   s6, s6, v0
+    sll   v0, s6, 5
+    xor   s6, s6, v0
+
+    andi  a0, s6, 1023
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a1, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a2, 0(v0)                     ; cosA
+
+    ; Launch speed spd = 1.1..3.5 (Q16.16)
+    srl   v0, s6, 10
+    andi  v0, v0, 0xFFFF
+    sll   v0, v0, 1                     ; 0..2.0
+    lui   a3, 1
+    addiu a3, a3, 6554                  ; 1.1
+    addu  a3, a3, v0                    ; spd = 1.1..3.1
+    sra   v1, a3, 4
+    mult  v1, a2
+    mflo  a0
+    sra   a0, a0, 11                    ; vx = spd * cosA
+    mult  v1, a1
+    mflo  a2
+    sra   a2, a2, 11                    ; vz = spd * sinA
+
+    ; vy = 5.4..8.4
+    srl   v0, s6, 14
+    andi  v0, v0, 0xFFFF
+    sll   v1, v0, 1
+    addu  v0, v0, v1                    ; 0..3.0
+    lui   a1, 5
+    ori   a1, a1, 26214                 ; 5.4
+    addu  a1, a1, v0
+
+    ; x, z in +-0.22, y = 0.95
+    sra   t0, a0, 4
+    sra   t2, a2, 4
+    lui   t1, 1
+    addiu t1, t1, -3277                 ; 0.95
+    addu  t3, zero, zero
+
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+    sw    a0, 12(s0)
+    sw    a1, 16(s0)
+    sw    a2, 20(s0)
+    sh    zero, 24(s0)
+    j     sp_pack
+    nop
+
+    ; ---------------- SCENE 3: 2,048 HYPER-VORTEX STORM ----------------
+sp_s3:
+    andi  t3, t3, 0xFFFF
+    sh    t3, 24(s0)
+    lw    a0, 12(s0)                    ; dAng (+-17200)
+    lw    a1, 16(s0)                    ; rad
+    lw    a2, 20(s0)                    ; ang
+    sra   v0, a0, 4
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  a2, a2, v0
+    andi  a2, a2, 0xFFFF
+    sw    a2, 20(s0)
+
+    srl   a0, a2, 6
+    sll   v0, a0, 1
+    daddu v0, s7, v0
+    lh    a3, 0(v0)                     ; sinA
+    addiu v0, a0, 256
+    andi  v0, v0, 1023
+    sll   v0, v0, 1
+    daddu v0, s7, v0
+    lh    a4, 0(v0)                     ; cosA
+
+    sra   v1, a1, 4
+    mult  v1, a4
+    mflo  t0
+    sra   t0, t0, 11                    ; x
+    mult  v1, a3
+    mflo  t2
+    sra   t2, t2, 11                    ; z
+
+    ; y += 0.95 * dt (0.95 * 65536 >> 4 = 3891); wrap > 5.0 (327680) by -4.7 (308019)
+    ori   v0, zero, 3891
+    mult  v0, s5
+    mflo  v0
+    sra   v0, v0, 12
+    addu  t1, t1, v0
+    lui   v1, 5                         ; 327680
+    slt   v0, v1, t1
+    beq   v0, zero, sp_s3_yok
+    nop
+    lui   v1, 4
+    ori   v1, v1, 45875                 ; 308019 (4.7)
+    subu  t1, t1, v1
+sp_s3_yok:
+    sw    t0, 0(s0)
+    sw    t1, 4(s0)
+    sw    t2, 8(s0)
+
+    ; ---------------- PACK DIRECTLY INTO 128-BYTE RSP SOA BLOCK! ----------------
+sp_pack:
+    andi  v0, s2, 7                     ; lane = i & 7
+    bne   v0, zero, sp_no_cde
+    nop
+    ; Lane 0: Create Dirty Exclusive for all 8 lines (128 B) — ZERO RDRAM read-allocate fills!
+    cache 0xD, 0(s1)
+    cache 0xD, 16(s1)
+    cache 0xD, 32(s1)
+    cache 0xD, 48(s1)
+    cache 0xD, 64(s1)
+    cache 0xD, 80(s1)
+    cache 0xD, 96(s1)
+    cache 0xD, 112(s1)
+sp_no_cde:
+    sll   t8, v0, 1                     ; lane * 2
+    sll   t9, v0, 2                     ; lane * 4
+    daddu a0, s1, t8                    ; a0 = soaBlockBase + lane*2
+    daddu a1, s1, t9                    ; a1 = soaBlockBase + lane*4
+
+    sra   v0, t0, 8
+    sh    v0, 0(a0)                     ; SOA +0: X (s7.8)
+    sra   v0, t1, 8
+    sh    v0, 16(a0)                    ; SOA +16: Y (s7.8)
+    sra   v0, t2, 8
+    sh    v0, 32(a0)                    ; SOA +32: Z (s7.8)
+
+    lh    v1, 28(s0)                    ; base rad (Q8.8)
+    lbu   a2, 31(s0)                    ; hue (0..3)
+    srl   a3, t3, 8
+    andi  a3, a3, 255                   ; frac8 (0..255)
+
+    ; Scene 0 flame grows gently as it rises: rad * (192 + frac8/2) >> 8
+    bne   s4, zero, sp_sz_ok
+    nop
+    bne   a2, zero, sp_sz_ok
+    nop
+    srl   v0, a3, 1
+    addiu v0, v0, 192
+    mult  v1, v0
+    mflo  v1
+    sra   v1, v1, 8
+sp_sz_ok:
+    sh    v1, 48(a0)                    ; SOA +48: SZ (Q8.8)
+
+    ; Fast 1-load RGBA color/alpha LUT lookup: lutAt + 2048 + hue*1024 + frac8*4!
+    sll   v0, a2, 10
+    sll   v1, a3, 2
+    addu  v0, v0, v1
+    daddu v0, s7, v0
+    lw    v0, 2048(v0)
+    sw    v0, 64(a1)                    ; SOA +64: RGBA32!
+
+    ; Animated sprite tile + organic horizontal mirror bit!
+    lbu   a4, 30(s0)                    ; tile (0..7)
+    bne   s4, zero, sp_anim_s3
+    nop
+    bne   a2, zero, sp_tile_ok
+    nop
+    addu  a4, a4, a5                    ; Scene 0 flame 4-frame animation
+    andi  a4, a4, 3
+    j     sp_tile_ok
+    nop
+sp_anim_s3:
+    ori   v0, zero, 3
+    bne   s4, v0, sp_tile_ok
+    nop
+    slti  v0, a4, 4
+    beq   v0, zero, sp_tile_ok
+    nop
+    addu  a4, a4, a5                    ; Scene 3 energy 4-frame animation
+    andi  a4, a4, 3
+sp_tile_ok:
+    andi  v0, a4, 3
+    sll   v0, v0, 25                    ; ((tile & 3) * 512) << 16
+    srl   v1, a4, 2
+    andi  v1, v1, 1
+    sll   v1, v1, 9                     ; ((tile >> 2) & 1) * 512
+    srl   a0, a5, 2
+    addu  a0, a0, s2
+    andi  a0, a0, 1                     ; mirror bit
+    or    v0, v0, v1
+    or    v0, v0, a0
+    sw    v0, 96(a1)                    ; SOA +96: (s0 << 16) | t0 | mir!
+
+    daddiu s0, s0, 32
+    addiu s2, s2, 1
+    andi  v0, s2, 7
+    bne   v0, zero, sp_next
+    nop
+    ; Block complete: flush all 8 lines (128 B) straight to RDRAM while hot in L1!
+    cache 0x19, 0(s1)
+    cache 0x19, 16(s1)
+    cache 0x19, 32(s1)
+    cache 0x19, 48(s1)
+    cache 0x19, 64(s1)
+    cache 0x19, 80(s1)
+    cache 0x19, 96(s1)
+    cache 0x19, 112(s1)
+    daddiu s1, s1, 128                  ; advance SOA block every 8 particles!
+sp_next:
+    slt   v0, s2, s3
+    bne   v0, zero, sp_loop
+    nop
+
+sp_done:
+    sw    s6, 6144(s7)                  ; save updated PRNG state
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    ld    ra, 64(sp)
+    jr    ra
+    daddiu sp, sp, 72
+  EndASM
+EndProcedure

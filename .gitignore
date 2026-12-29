@@ -22,3 +22,4 @@ dist/
 *.mtx
 mega.other
 MegaTexture/*.z64
+GrandHall/*.z64

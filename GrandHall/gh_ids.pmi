@@ -1,0 +1,21 @@
+; ======================================================================
+;  gh_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's. These are the numbers the four demos use.
+#GH_CMD_DOWN = 32                 ; gh_bloom.n64rsp
+#GH_CMD_BLUR_H = 33               ; (HdrBlur's assembly knows this number)
+#GH_CMD_BLUR_V = 34
+#GH_CMD_SPARKS = 61               ; gh_sparks.n64rsp
+#GH_CMD_SPHERE = 63               ; gh_sphere.n64rsp
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+; SphereUV and TexParticles both use 10 in their own programs, so the particles moved to 12.
+#GH_SEG_DOWN = 1
+#GH_SEG_BLUR = 2
+#GH_SEG_SPHERE = 10
+#GH_SEG_SPARKS = 12               ; with the library's RspqRdpHand, which the particles call

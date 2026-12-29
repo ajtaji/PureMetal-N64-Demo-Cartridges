@@ -1,0 +1,52 @@
+; ======================================================================
+;  gh_prog.n64rsp - the RSP program of the grand hall: the 3D pipeline, the chrome, the particles, the bloom
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays (the
+;  queue itself, the parts the 3D pipeline calls all the time, RspqCommand below) and loads one SEGMENT of up to 2,560
+;  bytes above it when a command needs it: one DMA, and none when it is there already. The 3D pipeline has eight segments;
+;  this program adds four:
+;     1  the bloom's bright parts (gh_bloom.n64rsp), 888 bytes
+;     2  the bloom's blur, 776 bytes
+;    10  the chrome (gh_sphere.n64rsp), 552 bytes
+;    12  the particles (gh_sparks.n64rsp) and the library's RspqRdpHand, 1,552 bytes
+;  What stays takes 1,504 bytes of its 1,536 and the data 3,992 of 4,096: the stack grows down into the 104 left, and the
+;  deepest call needs 88.
+;  So the picture's order counts: every change from one kind of work to another loads a segment. The program does each
+;  kind once: the hall, the chrome, the teapot and the orbs, the particles, the bloom.
+;  MEMORY. It lies on the cartridge as a file and is copied once to $A03B1000 (grand_hall.n64, its memory map).
+;  PARTS OF THE PIPELINE. Textured triangles and the clipper; skinned meshes and draw lists are left out.
+; ======================================================================
+XIncludeFile "gh_ids.pmi"
+#LPM_RSPQ_RDP_HAND = 1
+#RSP_SEGMENT_RspqRdpHand = #GH_SEG_SPARKS
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #GH_SEG_DOWN) | (1 << #GH_SEG_BLUR) | (1 << #GH_SEG_SPHERE) | (1 << #GH_SEG_SPARKS)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "gh_sphere.n64rsp"
+XIncludeFile "gh_sparks.n64rsp"
+XIncludeFile "gh_bloom.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #GH_CMD_SPHERE
+      If RspqSegment(#GH_SEG_SPHERE) : SphereUvLit() : EndIf
+    Case #GH_CMD_SPARKS
+      If RspqSegment(#GH_SEG_SPARKS) : DrawParticles() : EndIf
+    Case #GH_CMD_DOWN
+      If RspqSegment(#GH_SEG_DOWN) : HdrDownsample() : EndIf
+    Case #GH_CMD_BLUR_H, #GH_CMD_BLUR_V
+      If RspqSegment(#GH_SEG_BLUR) : HdrBlur() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

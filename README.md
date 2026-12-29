@@ -25,6 +25,7 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 | [`CvgStencil.z64`](cartridges/CvgStencil.z64) | **Coverage-Bit Hardware Stencil** - disables VI anti-aliasing to repurpose the N64 RDP's 3-bit coverage and hidden RDRAM bits as a per-pixel hardware stencil buffer (`CVG_DST_SAVE`, `CVG_DST_FULL` with identity `MEMORY_RGB` blending, and `CLR_ON_CVG | CVG_X_ALPHA`). Four scenes: a 3D Z-occluded portal into a neon dimension, a framebuffer-as-texture crystal refraction lens, a sweeping 3D sunlit spotlight cone, and a live `mem_cvg == 7` stencil mask visualizer. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
 | [`RdpMipmap.z64`](cartridges/RdpMipmap.z64) | **Hardware Trilinear Mipmapping & 4 KB TMEM Mega-Tiling** - locked 60 FPS (59.8 FPS) showcase of both halves of N64 4 KB TMEM management: 6 RGBA16 mipmap levels (`32x32` down to `1x1`) packed into TMEM tiles 0–5 with 2-cycle hardware `LOD_FRAC` trilinear interpolation, plus a 128x128 (32 KB = 8x TMEM) tiled mural monument streamed across 16 seamless 32x32 TMEM tiles. Includes a live split-screen No Mipmaps vs. HW Trilinear comparison and color-coded MIP level bands. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
 | [`MegaTexture.z64`](cartridges/MegaTexture.z64) | **LoD and Mega Textures** - a hall whose floor, ceiling and four walls are six pictures of up to 1,985 x 1,985 texels, 25 MB together, drawn through the console's 4 KB of texture memory at 30 frames a second. The pictures are kept as mipmap levels cut into 12,282 tiles of 32 x 32 texels; each frame the program chooses the tiles and the levels the view needs, loads only those from the cartridge and keeps the latest in a cache, and a level-of-detail bias follows the measured CPU time. Three views: the mega texture, the same with every tile tinted by its level, and the coarsest tiles alone. No Expansion Pak needed; 25 MB. The idea was demonstrated on real hardware by **James Lambert** in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented MegaTextures on real Nintendo 64 hardware"); this is an independent implementation made from the public description of the idea, with none of his code, tools or art. |
+| [`GrandHall.z64`](cartridges/GrandHall.z64) | **The Grand Hall: four techniques in one scene** - the mega texture hall (25 MB of pictures through 4 KB of texture memory) with a chrome Utah teapot at its centre that reflects the hall itself under two moving lights (spherical reflection and lighting worked out on the RSP), fountains of textured, Z-buffered sparks drawn by one RSP command, and a bloom made by the RSP from the finished picture - at a steady 20 frames a second. One load controller follows the measured frame time and gives up particles, then texture detail, to hold the pace. A 63-second tour steps through six views: everything, no bloom, no particles, tiles tinted by level of detail, the teapot without its reflection, the hall from its coarsest tiles. **Needs the Expansion Pak**; 25 MB. Mega textures on the Nintendo 64 were demonstrated on real hardware by **James Lambert** in "megatextures", his entry for the 2023 N64brew game jam; the hall is an independent implementation made from the public description of the idea, with none of his code, tools or art. The teapot is Martin Newell's Utah Teapot. |
 | [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
@@ -48,6 +49,9 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 <img src="screenshots/mega-texture-hall.png" width="320" alt="LoD and Mega Textures: the hall, recorded from a console">
 <img src="screenshots/mega-texture-print.png" width="320" alt="LoD and Mega Textures: the small print on the wall">
 <img src="screenshots/mega-texture-lod.png" width="320" alt="LoD and Mega Textures: every tile tinted by its level of detail">
+<img src="screenshots/grand-hall.png" width="320" alt="The Grand Hall: the mega texture hall with the chrome teapot, recorded from a console">
+<img src="screenshots/grand-hall-teapot.png" width="320" alt="The Grand Hall: the teapot, the sparks and the bloom">
+<img src="screenshots/grand-hall-chrome.png" width="320" alt="The Grand Hall: the hall read in the chrome">
 <img src="screenshots/nes-emulator-logo.png" width="320" alt="NES Emulator for Nintendo 64: the start">
 </p>
 
@@ -310,6 +314,18 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `mt_testpack.py` | a stand-in pack whose tiles carry their surface, level, row and column, and the check of any pack |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the build and the decisions taken |
 | `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+
+| `GrandHall/` | |
+|---|---|
+| `grand_hall.n64` | the demo: the hall, the teapot, the lights, the title card, the tour and its views, the load controller, the memory map |
+| `gh_prog.n64rsp`, `gh_ids.pmi` | the RSP queue program: `lpm_t3d` plus the three commands below |
+| `gh_sphere.n64rsp` | the teapot's command: spherical reflection fused with two point lights and their highlights |
+| `gh_sparks.n64rsp`, `gh_physics.n64` | the particles' command, and their fixed-point physics in VR4300 assembly |
+| `gh_bloom.n64rsp` | the bloom: made by the RSP from the finished picture |
+| `gh_assets.py` | makes the teapot, its reflection map (from the hall's own pictures) and the sparks at build time |
+| `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, the build and the decisions taken |
+
+The Grand Hall uses the mega texture engine, the picture tools and the font from `MegaTexture/` beside it; nothing of them is copied.
 
 | `Showcase/` | |
 |---|---|

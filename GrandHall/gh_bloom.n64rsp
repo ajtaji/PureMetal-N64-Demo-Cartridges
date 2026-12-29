@@ -1,0 +1,419 @@
+; ======================================================================
+;  gh_bloom.n64rsp - the bloom's two commands: the bright parts at an eighth of the size, and their blur
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  From the demo HdrBloom (hdr_bloom_post.n64rsp), its assembly unchanged: HdrDownsample and HdrBlur. The two tables they
+;  read stood in a third segment there that did nothing else; here they stand at the end of this file.
+;  THE STEPS. #GH_CMD_DOWN reads the finished picture (320 x 240, 16 bits) from line 35 on, one line in eight and four pixels
+;  in sixteen, takes the threshold away, multiplies by the gain and writes 40 x 26 pixels of 32 bits. #GH_CMD_BLUR_H and
+;  #GH_CMD_BLUR_V blur that with the weights 1 4 6 4 1, across and down. The RDP then stretches it over the picture (the
+;  CPU's Bloom in grand_hall.n64).
+;  #GH_CMD_DOWN:   RspqArg 0 the picture, 1 where the 40 x 26 go, 2 sixteen bytes for the sums, 3 threshold, 4 gain x 256
+;  #GH_CMD_BLUR_H: 0 from, 1 to.     #GH_CMD_BLUR_V: 0 from, 1 to.     Physical addresses all.
+;  HdrBlur looks at the command's number itself, 33 for the first: #GH_CMD_BLUR_H must stay 33.
+;  SCRATCH of HdrDownsample: 0..1279 two lines of the picture, the one worked on and the one coming in; 1280..1599 two lines
+;  of the result; 1600..1711 the sums; 2512..2547 the saved registers.
+; ======================================================================
+#RSP_SEGMENT_HdrDownsample = #GH_SEG_DOWN
+ProcedureNaked HdrDownsample()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+
+    addiu t0, zero, hdr_k_unpack
+    lqv $v10[0], 0(t0)                      ; [0]=256(>>8) [1]=8192(>>3) [2]=4(<<2) [3]=0xF8 [4]=128 [5]=255
+    vxor $v11, $v11, $v11                   ; $v11 = 0
+    lw t1, global_rspqarg+12(zero)          ; thresh
+    addiu t3, zero, global_rspq_scratch+1600
+    sh t1, 0(t3) : sh t1, 2(t3) : sh t1, 4(t3) : sh t1, 6(t3)
+    sh t1, 8(t3) : sh t1, 10(t3) : sh t1, 12(t3) : sh t1, 14(t3)
+    lqv $v12[0], 0(t3)                      ; $v12 = [thresh x 8]
+    lw t1, global_rspqarg+16(zero)          ; gainQ8
+    sll t1, t1, 1
+    sh t1, 0(t3)
+    lsv $v13[0], 0(t3)                      ; $v13[0] = gain * 2
+
+    lw s0, global_rspqarg+0(zero)           ; fbRow RDRAM ptr (advances 5120B = 8 rows)
+    lw s1, global_rspqarg+4(zero)           ; bloomRow RDRAM ptr (advances 160B)
+    addu s2, zero, zero                     ; lumSum
+    addu s3, zero, zero                     ; bloomSum
+    addu s4, zero, zero                     ; maxChan
+    vxor $v16, $v16, $v16                   ; running max
+    addu s5, zero, zero                     ; y = 0..29
+
+    ; Waited fetch of row 0 (y=32+3 = row 35, offset 35*640 = 22400B) into rowBuf0
+    addiu k0, zero, global_rspq_scratch+0
+    addiu k1, s0, 22400
+    jal rspqk_dma_in
+    addiu v0, zero, 639
+
+hdrd40_row:
+    andi s6, s5, 1                          ; parity = y & 1
+    ; Async prefetch next row (if y < 25) into other rowBuf
+    slti at, s5, 25
+    beq at, zero, hdrd40_nopre
+    xori a5, s6, 1
+    sll k0, a5, 9 : sll at, a5, 7 : addu k0, k0, at ; other * 640
+    addiu k0, k0, global_rspq_scratch
+    addiu k1, s0, 27520                     ; +5120 + 22400
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+hdrd40_nopre:
+
+    sll t0, s6, 9 : sll at, s6, 7 : addu t0, t0, at ; parity * 640
+    addiu t0, t0, global_rspq_scratch       ; rowBuf[parity]
+    sll t9, s6, 7 : sll at, s6, 5 : addu t9, t9, at ; parity * 160
+    addiu t9, t9, global_rspq_scratch+1280  ; outBuf[parity]
+    addiu t3, zero, global_rspq_scratch+1600
+    vxor $v14, $v14, $v14                   ; row lum acc
+    vxor $v15, $v15, $v15                   ; row bloom acc
+    addiu a4, zero, 20                      ; 20 pairs = 40 bloom pixels (320px / 8)
+
+hdrd40_pair:
+    ; Load only the 4 center RGBA16 pixels (lanes 0,1 = pixA; lanes 2,3 = pixB) into 1 VU vector!
+    lsv $v0[0], 6(t0)
+    lsv $v0[2], 8(t0)
+    lsv $v0[4], 22(t0)
+    lsv $v0[6], 24(t0)
+    ; Unpack R, G, B (0..248) in 3 VU ops (half the VU/DMEM work!)
+    vmudl $v2, $v0, $v10[0]                 ; R
+    vmudl $v4, $v0, $v10[1]                 ; G
+    vmudn $v6, $v0, $v10[2]                 ; B
+    vand $v2, $v2, $v10[3]
+    vand $v4, $v4, $v10[3]
+    vand $v6, $v6, $v10[3]
+    sqv $v2[0], 0(t3)
+    sqv $v4[0], 16(t3)
+    sqv $v6[0], 32(t3)
+    ; Pack [Ra, Ga, Ba, maxA, Rb, Gb, Bb, maxB] into tmp+96 for VU lum/thresh/gain!
+    lhu t1, 0(t3)  : lhu t2, 2(t3)  : addu a5, t1, t2 : srl a5, a5, 1 : sh a5, 96(t3)
+    lhu t1, 16(t3) : lhu t2, 18(t3) : addu a6, t1, t2 : srl a6, a6, 1 : sh a6, 98(t3)
+    lhu t1, 32(t3) : lhu t2, 34(t3) : addu a7, t1, t2 : srl a7, a7, 1 : sh a7, 100(t3)
+    slt at, a5, a6 : beq at, zero, hdrd40_ma1 : nop : addu a5, a6, zero
+hdrd40_ma1:
+    slt at, a5, a7 : beq at, zero, hdrd40_ma2 : nop : addu a5, a7, zero
+hdrd40_ma2:
+    sh a5, 102(t3)
+    lhu t1, 4(t3)  : lhu t2, 6(t3)  : addu a5, t1, t2 : srl a5, a5, 1 : sh a5, 104(t3)
+    lhu t1, 20(t3) : lhu t2, 22(t3) : addu a6, t1, t2 : srl a6, a6, 1 : sh a6, 106(t3)
+    lhu t1, 36(t3) : lhu t2, 38(t3) : addu a7, t1, t2 : srl a7, a7, 1 : sh a7, 108(t3)
+    slt at, a5, a6 : beq at, zero, hdrd40_mb1 : nop : addu a5, a6, zero
+hdrd40_mb1:
+    slt at, a5, a7 : beq at, zero, hdrd40_mb2 : nop : addu a5, a7, zero
+hdrd40_mb2:
+    sh a5, 110(t3)
+
+    lqv $v8[0], 96(t3)                      ; $v8 = [Ra Ga Ba 0 | Rb Gb Bb 0]
+    vadd $v14, $v14, $v8                    ; lumSum
+    vge $v16, $v16, $v8                     ; maxChan
+    vsub $v8, $v8, $v12                     ; - thresh
+    vge $v8, $v8, $v11                      ; max(0)
+    vmudn $v8, $v8, $v10[4]                 ; <<7
+    vmudm $v8, $v8, $v13[0]                 ; * gain / 256
+    vlt $v8, $v8, $v10[5]                   ; <= 255
+    vadd $v15, $v15, $v8                    ; bloomSum
+    vmudn $v8, $v8, $v10[4]                 ; <<7 for suv
+    suv $v8[0], 0(t9)
+
+    addiu t0, t0, 32                        ; advance 16 RGBA16 pixels
+    addiu a4, a4, -1
+    bne a4, zero, hdrd40_pair
+    addiu t9, t9, 8
+
+    ; Fold row VU accumulators into 32-bit lumSum (s2) and bloomSum (s3)
+    sqv $v14[0], 0(t3) : sqv $v15[0], 16(t3)
+    lhu t1, 0(t3) : lhu t2, 2(t3) : lhu a5, 4(t3)
+    addu s2, s2, t1 : addu s2, s2, t2 : addu s2, s2, a5
+    lhu t1, 8(t3) : lhu t2, 10(t3) : lhu a5, 12(t3)
+    addu s2, s2, t1 : addu s2, s2, t2 : addu s2, s2, a5
+    lhu t1, 16(t3) : lhu t2, 18(t3) : lhu a5, 20(t3)
+    addu s3, s3, t1 : addu s3, s3, t2 : addu s3, s3, a5
+    lhu t1, 24(t3) : lhu t2, 26(t3) : lhu a5, 28(t3)
+    addu s3, s3, t1 : addu s3, s3, t2 : addu s3, s3, a5
+
+    ; Wait for prefetched next row, then async write 40px bloom row (160B)
+    jal rspqk_dma_idle
+    nop
+    sll k0, s6, 7 : sll at, s6, 5 : addu k0, k0, at
+    addiu k0, k0, global_rspq_scratch+1280
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+
+    addiu s0, s0, 5120                      ; 8 rows of 320 RGBA16 = 5,120 B
+    addiu s1, s1, 160                       ; 40 RGBA32 pixels = 160 B
+    addiu s5, s5, 1
+    slti at, s5, 26                         ; 26 rows (y=32..239 -> full viewport to bottom edge!)
+    bne at, zero, hdrd40_row
+    nop
+
+    ; Scale lumSum & bloomSum x5 to match 80x60 scale (960 -> 4800), fold maxChan, write "HDR1"
+    sll at, s2, 2 : addu s2, s2, at
+    sll at, s3, 2 : addu s3, s3, at
+    addiu t3, zero, global_rspq_scratch+1600
+    sqv $v16[0], 0(t3)
+    lhu t1, 0(t3) : lhu t2, 2(t3) : lhu a5, 4(t3)
+    addu s4, t1, zero
+    slt at, s4, t2 : beq at, zero, hdrd40_mx1 : nop : addu s4, t2, zero
+hdrd40_mx1:
+    slt at, s4, a5 : beq at, zero, hdrd40_mx2 : nop : addu s4, a5, zero
+hdrd40_mx2:
+    lw k1, global_rspqarg+8(zero)
+    beq k1, zero, hdrd40_done
+    addiu k0, zero, global_rspq_scratch+1600
+    sw s2, 0(k0)
+    sw s3, 4(k0)
+    sw s4, 8(k0)
+    lui t0, 0x4844
+    ori t0, t0, 0x5231
+    sw t0, 12(k0)
+    jal rspqk_dma_out
+    addiu v0, zero, 15
+
+hdrd40_done:
+    jal rspqk_dma_idle
+    nop
+    lw s7, global_rspq_scratch+2544(zero) : lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero) : lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero) : lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero) : lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+#RSP_SEGMENT_HdrBlur = #GH_SEG_BLUR
+ProcedureNaked HdrBlur()
+  ASM
+    lw t0, global_rspq_id(zero)
+    addiu t1, zero, 33                      ; #HDR_CMD_BLUR_H
+    beq t0, t1, hdrbh_entry
+    nop
+    j hdrbv_entry
+    nop
+
+hdrbh_entry:
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+
+    addiu t0, zero, hdr_k_blur
+    lqv $v10[0], 0(t0)                      ; [0]=4096 [1]=16384 [2]=24576
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    addiu s2, zero, 26                      ; 26 rows (40x26 = 4.16 KB!)
+
+hdrbh_row:
+    addiu k0, zero, global_rspq_scratch+16
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 159                     ; 40 RGBA32 pixels = 160B
+
+    addiu t0, zero, global_rspq_scratch+16
+    lw t2, 0(t0)
+    sw t2, -8(t0) : sw t2, -4(t0)
+    lw t2, 156(t0)
+    sw t2, 160(t0) : sw t2, 164(t0)
+
+    addiu t1, t0, -4
+    addiu t3, zero, global_rspq_scratch+256
+    addiu a4, zero, 10                      ; 10 quads = 40 pixels
+
+hdrbh_px:
+    luv $v0[0], -8(t0)
+    luv $v1[0], 0(t1)
+    luv $v6[0], 0(t0)
+    vmudm $v12, $v0, $v10[0]
+    luv $v7[0], 8(t1)
+    vmadm $v12, $v1, $v10[1]
+    luv $v2[0], 8(t0)
+    vmadm $v12, $v6, $v10[2]
+    luv $v3[0], 16(t1)
+    vmadm $v12, $v7, $v10[1]
+    luv $v4[0], 16(t0)
+    vmadm $v12, $v2, $v10[0]
+    addiu t0, t0, 16
+    vmudm $v13, $v6, $v10[0]
+    addiu t1, t1, 16
+    vmadm $v13, $v7, $v10[1]
+    addiu a4, a4, -1
+    vmadm $v13, $v2, $v10[2]
+    suv $v12[0], 0(t3)
+    vmadm $v13, $v3, $v10[1]
+    vmadm $v13, $v4, $v10[0]
+    suv $v13[0], 8(t3)
+    bne a4, zero, hdrbh_px
+    addiu t3, t3, 16
+
+    addiu k0, zero, global_rspq_scratch+256
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+
+    addiu s0, s0, 160
+    addiu s1, s1, 160
+    addiu s2, s2, -1
+    bne s2, zero, hdrbh_row
+    nop
+
+    jal rspqk_dma_idle
+    nop
+    lw s2, global_rspq_scratch+2524(zero) : lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero) : lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+
+hdrbv_entry:
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+
+    addiu t0, zero, hdr_k_blur
+    lqv $v10[0], 0(t0)
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+
+    ; 5-row sliding ring (160B per row = 800B total)
+    addiu k0, zero, global_rspq_scratch+320
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 159
+    addiu k0, zero, global_rspq_scratch+480
+    addiu k1, s0, 160
+    jal rspqk_dma_in_async
+    addiu v0, zero, 159
+    addiu k0, zero, global_rspq_scratch+640
+    addiu k1, s0, 320
+    jal rspqk_dma_in
+    addiu v0, zero, 159
+
+    addiu t0, zero, global_rspq_scratch+320
+    addiu t1, zero, global_rspq_scratch+0
+    addiu t2, zero, global_rspq_scratch+160
+    addiu a4, zero, 10                      ; 10 x 16B = 160B
+hdrbv_cp:
+    lqv $v0[0], 0(t0)
+    sqv $v0[0], 0(t1)
+    sqv $v0[0], 0(t2)
+    addiu t0, t0, 16 : addiu t1, t1, 16
+    addiu a4, a4, -1
+    bne a4, zero, hdrbv_cp
+    addiu t2, t2, 16
+
+    addiu s3, zero, global_rspq_scratch+0
+    addiu s4, zero, global_rspq_scratch+160
+    addiu s5, zero, global_rspq_scratch+320
+    addiu s6, zero, global_rspq_scratch+480
+    addiu s7, zero, global_rspq_scratch+640
+    addu s2, zero, zero
+
+hdrbv_row:
+    addu t0, s3, zero : addu t1, s4, zero : addu t2, s5, zero
+    addu t3, s6, zero : addu a5, s7, zero
+    addiu a6, zero, global_rspq_scratch+800
+    addiu a4, zero, 10                      ; 10 quads = 40 pixels
+
+hdrbv_px:
+    luv $v0[0], 0(t0)
+    luv $v1[0], 0(t1)
+    luv $v2[0], 0(t2)
+    vmudm $v12, $v0, $v10[0]
+    luv $v3[0], 0(t3)
+    vmadm $v12, $v1, $v10[1]
+    luv $v4[0], 0(a5)
+    vmadm $v12, $v2, $v10[2]
+    luv $v5[0], 8(t0)
+    vmadm $v12, $v3, $v10[1]
+    luv $v6[0], 8(t1)
+    vmadm $v12, $v4, $v10[0]
+    luv $v7[0], 8(t2)
+    vmudm $v13, $v5, $v10[0]
+    luv $v8[0], 8(t3)
+    vmadm $v13, $v6, $v10[1]
+    luv $v9[0], 8(a5)
+    vmadm $v13, $v7, $v10[2]
+    addiu t0, t0, 16
+    vmadm $v13, $v8, $v10[1]
+    addiu t1, t1, 16
+    vmadm $v13, $v9, $v10[0]
+    addiu t2, t2, 16
+    addiu t3, t3, 16
+    addiu a5, a5, 16
+    suv $v12[0], 0(a6)
+    suv $v13[0], 8(a6)
+    addiu a4, a4, -1
+    bne a4, zero, hdrbv_px
+    addiu a6, a6, 16
+
+    ; R, G, B, and A all gained 1.32x in BlurH and 1.32x in BlurV (1.74x total, VU-clamped!)
+    addiu k0, zero, global_rspq_scratch+800
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+
+    addiu a7, s2, 3
+    slti at, a7, 26
+    bne at, zero, hdrbv_ok
+    nop
+    addiu a7, zero, 25
+hdrbv_ok:
+    sll t8, a7, 7 : sll t9, a7, 5 : addu t8, t8, t9 ; a7 * 160
+    addu k0, s3, zero
+    addu k1, s0, t8
+    jal rspqk_dma_in
+    addiu v0, zero, 159
+
+    addu t0, s3, zero
+    addu s3, s4, zero : addu s4, s5, zero : addu s5, s6, zero : addu s6, s7, zero
+    addu s7, t0, zero
+
+    addiu s1, s1, 160
+    addiu s2, s2, 1
+    slti at, s2, 26
+    bne at, zero, hdrbv_row
+    nop
+
+    jal rspqk_dma_idle
+    nop
+    lw s7, global_rspq_scratch+2544(zero) : lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero) : lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero) : lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero) : lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+.data
+.align 16
+hdr_k_blur:
+    .half 5407, 21627, 32440, 32, 128, 255, 8192, 512
+hdr_k_unpack:
+    .half 256, 8192, 4, 248, 128, 255, 0, 0
+.text
+  EndASM
+EndProcedure
