@@ -1,0 +1,10 @@
+; ======================================================================
+;  fp_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#FP_CMD_LISTS = 40                ; fp_lists.n64rsp: the lights moved, the tiles' lists made
+#FP_CMD_LIGHT = 41                ; fp_light.n64rsp: the vertices of the meshes in view lit from the lists
+#FP_CMD_STAMP = 42                ; fp_light.n64rsp: the clock, and how far the RDP has been given commands
+; The code segments: the 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#FP_SEG_LISTS = 1
+#FP_SEG_LIGHT = 2

@@ -1,0 +1,30 @@
+; ======================================================================
+;  fp_prog.n64rsp - the RSP program of the Forward+ demo: the 3D pipeline, the tile lists, the light of the vertices
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads
+;  one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has its own segments; this program adds
+;  two. The RSP works through the queue in order: so the lists are made before the vertices are lit, and the vertices are lit
+;  before the pipeline draws their meshes, without a wait of the CPU's in between.
+;  PARTS OF THE PIPELINE: textured triangles and the clipper. Skinned meshes are left out.
+; ======================================================================
+XIncludeFile "fp_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #FP_SEG_LISTS) | (1 << #FP_SEG_LIGHT)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "fp_lists.n64rsp"
+XIncludeFile "fp_light.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #FP_CMD_LISTS
+      If RspqSegment(#FP_SEG_LISTS) : TileLists() : EndIf
+    Default                                          ; #FP_CMD_LIGHT and #FP_CMD_STAMP
+      If RspqSegment(#FP_SEG_LIGHT) : LightVertices() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()
