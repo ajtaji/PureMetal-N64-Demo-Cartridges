@@ -33,7 +33,7 @@ Take the controller and the scene is yours; after ten seconds without a hand on 
 |---|---|
 | Stick | the wind, as the camera sees it; in its middle there is none |
 | B | a pin lets go: a fifth of the flag's edge, a corner of the silk, one of six pins of every banner |
-| A or Z | the view: the picture, or the strain in colours |
+| A or Z | the view: the picture, or the strain in colors |
 | L, R | fewer relaxation passes, more: 1 to 12 |
 | C buttons | the camera: round, up, down |
 | Cross left, cross right | the scene |
@@ -58,7 +58,7 @@ start to the RDP's last pixel, and how far the edges of a measured row are off t
   turn from either end.
 - **The arithmetic** is 16-bit: 8,192 to a unit, so a cloth lives in a box of 8 units. The correction needs no root and no
   division: a short series of Jakobsen's own.
-- **The mesh** has strips of 16 columns. The RSP writes places, normals and the strain's colours into it, and the library's 3D pipeline draws
+- **The mesh** has strips of 16 columns. The RSP writes places, normals and the strain's colors into it, and the library's 3D pipeline draws
   it: the front with the scene's lights, the back with every light turned round, and on both a weaker light from behind.
 - **The shadow** is the same mesh pressed flat on the floor. Where it lies on itself it is no darker. It falls on the floor only, not
   on the columns or the ball's foot.
@@ -80,7 +80,7 @@ the built one is in [`../cartridges`](../cartridges).
 | `cl_mesh.n64rsp` | its normals, its strain, its mesh |
 | `cl_ids.pmi` | the numbers both processors use |
 | `cl_assets.py` | draws the flag, the silk, the banners, stone, marble, clouds, glass |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 | `build.ps1` | the build |
 
 ## Decisions

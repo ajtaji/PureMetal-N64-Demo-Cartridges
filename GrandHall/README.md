@@ -36,7 +36,7 @@ teapot:
 | The grand hall | everything |
 | No bloom | the same without the glow |
 | No particles | the same without the sparks |
-| LoD colours | every tile of the hall tinted by the level it was drawn from; without the bloom, which would colour the tints |
+| LoD colours | every tile of the hall tinted by the level it was drawn from; without the bloom, which would color the tints |
 | The teapot plain | the teapot with its light but without its reflection |
 | Coarsest level | the hall from its coarsest tiles alone |
 
@@ -79,12 +79,12 @@ font are used from the MegaTexture folder; nothing of them is copied here.
   50, first the particles go, 32 a picture down to 256; then the hall's LoD bias rises.
   On the way back the bias comes down first.
 - **The hall is drawn at 72 % of its light**, just below what the bloom takes for bright. Its pages are white; with a threshold
-  alone they would glow more than the sparks and wash their print out. The glow's colour is lifted towards a warm white,
-  because the blender fades from the picture to a colour and a dark one would dim the walls.
+  alone they would glow more than the sparks and wash their print out. The glow's color is lifted toward a warm white,
+  because the blender fades from the picture to a color and a dark one would dim the walls.
 - **The spout is a mesh of its own**, drawn with its back sides: its mouth is open, and without them it had holes.
 - **The bloom starts at line 36**, as in HdrBloom: the picture's top 36 lines do not glow.
 
 ## What is not done
 
-The tour stands still for a moment at each of its stops. Two neighbouring levels of the hall are not blended into each other, so
+The tour stands still for a moment at each of its stops. Two neighboring levels of the hall are not blended into each other, so
 a tile changes its level at once.

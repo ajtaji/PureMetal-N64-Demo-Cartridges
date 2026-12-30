@@ -48,7 +48,7 @@ Expansion Pak. The built cartridge is in [`../cartridges`](../cartridges).
 | `mt_gen.py` | the real pack: draws the six pictures, makes their levels, cuts the tiles |
 | `mt_testpack.py` | the stand-in pack, and `--verify` for any pack |
 | `build.ps1` | the build |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 
 ## Decisions
 
@@ -70,4 +70,4 @@ Expansion Pak. The built cartridge is in [`../cartridges`](../cartridges).
 
 ## What is not done
 
-Two neighbouring levels are not blended into each other, so a tile changes its level at once.
+Two neighboring levels are not blended into each other, so a tile changes its level at once.

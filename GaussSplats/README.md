@@ -1,6 +1,6 @@
 # PureMetal tech demo: Gaussian splats
 
-A still life on the Nintendo 64 made of soft, overlapping, slanted blobs of colour, up to 4,096 of them. There is no triangle mesh of
+A still life on the Nintendo 64 made of soft, overlapping, slanted blobs of color, up to 4,096 of them. There is no triangle mesh of
 the fruit, the flowers, the vase or the cloth.
 
 The idea of the primitive and its projection is that of "3D Gaussian Splatting for Real-Time Radiance Field Rendering", Kerbl,
@@ -60,7 +60,7 @@ Measured in the emulator over one round of the tour (1,530 pictures, none late):
 
 1. **The CPU sorts.** Splats that face away from the eye are left out, the others go through a counting sort with 2,048 places,
    farthest first, in VR4300 assembly (`gs_sort.n64`).
-2. **The RSP projects.** One command takes the sorted numbers, fetches eight splats at a time, brings each one's centre and three
+2. **The RSP projects.** One command takes the sorted numbers, fetches eight splats at a time, brings each one's center and three
    axes into the picture and writes one leaning rectangle for it (`gs_splats.n64rsp`).
 3. **The RDP blends.** Each rectangle is one textured triangle command with one picture of 32 x 32 texels, a Gaussian falloff,
    blended over what is there.
@@ -73,7 +73,7 @@ Splats have been shown on other old consoles before this:
 - on the Dreamcast: dcsplat, 2026.
 
 The nearest work on the Nintendo 64 is the particles of Tiny3D by HailToDodongo, 2024: an RSP program that turns points into
-rectangles with a size, a colour and a depth test. They face the screen and are not sorted. No code or text of these projects was
+rectangles with a size, a color and a depth test. They face the screen and are not sorted. No code or text of these projects was
 read or used for this demo.
 
 ## Building
@@ -96,7 +96,7 @@ draws the still life on the PC (with Pillow), for whoever changes the scene.
 | `gs_prog.n64rsp`, `gs_ids.pmi` | the RSP program; the numbers both processors use |
 | `gs_make.py` | the still life and its splats |
 | `build.ps1` | the build |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 
 ## Decisions
 
@@ -112,7 +112,7 @@ draws the still life on the PC (with Pillow), for whoever changes the scene.
 
 ## What is not done
 
-Every splat has one depth, so where one cuts through the wooden foot the cut is straight. The order is that of the centres, so
-two large splats that cross can change places at once when the camera moves. The colours do not change with the direction of
+Every splat has one depth, so where one cuts through the wooden foot the cut is straight. The order is that of the centers, so
+two large splats that cross can change places at once when the camera moves. The colors do not change with the direction of
 view, as they do in the paper. With few splats small things (the grapes) lose their shape. The controller's functions have not
 been tried by a run.

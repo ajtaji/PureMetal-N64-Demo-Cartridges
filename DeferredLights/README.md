@@ -22,8 +22,8 @@ The textures are the ordinary small ones, drawn by the RDP.
 
 ## What it shows
 
-A dark crypt, 16 x 20 metres, with columns, arches, vaults and tombs, on the Nintendo 64. 32 to 48 small coloured lights wander
-through it. Each lights the stone pixel by pixel with its own colour, reach and fall-off, and where they meet their colours add up.
+A dark crypt, about 52 x 66 feet, with columns, arches, vaults and tombs, on the Nintendo 64. 32 to 48 small colored lights wander
+through it. Each lights the stone pixel by pixel with its own color, reach and fall-off, and where they meet their colors add up.
 
 | Control | |
 |---|---|
@@ -40,8 +40,8 @@ without a hand on the controller it goes on.
 | View | |
 |---|---|
 | Lit | the finished picture |
-| Colour only | the stone's own colour with a fixed shade, before any light |
-| Normals | which way the stone faces, as colours, at half the size |
+| Colour only | the stone's own color with a fixed shade, before any light |
+| Normals | which way the stone faces, as colors, at half the size |
 | The light buffer | the light alone, at half the size |
 | Lights a tile | the finished picture, each tile tinted by the length of its list: blue to 4, green to 9, yellow to 15, red to 23, then purple |
 
@@ -51,8 +51,8 @@ of the stone together with the light, of the light alone, and of the multiplicat
 
 ## How it works
 
-1. The RDP draws the stone's normals as colours, 160 x 120, with a depth buffer of that size.
-2. The RDP draws the stone's colour, 320 x 240.
+1. The RDP draws the stone's normals as colors, 160 x 120, with a depth buffer of that size.
+2. The RDP draws the stone's color, 320 x 240.
 3. Beside that the RSP makes the light buffer, 160 x 120. For each tile of 16 x 16 screen pixels it takes the tile's list, leaves out
    the lights that do not reach the tile's depths, and lights the pixels eight at a time: the place from the depth, the normal, then
    each light's angle and fall-off.
@@ -95,7 +95,7 @@ one is in [`../cartridges`](../cartridges). `-Room` builds a plain room with two
 | `dl_ids.pmi` | the numbers both processors use |
 | `dl_crypt.py` | the crypt, its stone, the lights' ways, the glow |
 | `build.ps1` | the build |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 
 ## Decisions
 
@@ -103,9 +103,9 @@ one is in [`../cartridges`](../cartridges). `-Room` builds a plain room with two
   time for them. The stone keeps its full size, so its joints stay sharp under a soft light.
 - **The RDP multiplies**, with its two textures at once and its own filter for the light. The RSP has no time left for it.
 - **The normals have a pass of their own**, at half the size, and coarser meshes: a flat wall has the same normal all over it.
-- **The fall-off** is colour x min(1, 3 x max(0, normal . way to the light)) x (1 - u) squared, u the squared distance in reaches. It
+- **The fall-off** is color x min(1, 3 x max(0, normal . way to the light)) x (1 - u) squared, u the squared distance in reaches. It
   ends at the reach, so a tile can leave a light out, and it needs no square root.
-- **The light goes into the queue before the end of the colour buffer.** That end is a list the RSP can hand over only when the RDP
+- **The light goes into the queue before the end of the color buffer.** That end is a list the RSP can hand over only when the RDP
   has read all before it. Behind it the light waited until the stone was drawn, and the two stood in line.
 - **Every picture's triangles begin in an empty buffer.** Otherwise a buffer would run full in the middle of a picture, and the RSP
   would wait there until the RDP has read it. The fullest picture of the tour makes 215,080 bytes of commands; a buffer holds 254 KB.
@@ -131,6 +131,6 @@ That the walk's views fit a buffer is worked out, not measured: a model of the t
 tour's measured figure, gave at most 214 KB for 2,500 places and directions taken at random, and 227 KB for the worst found by
 searching along the walls.
 
-The lights cast no shadows and shine through walls and columns. The stone has no shine, only its colour. Along an edge the light of one
+The lights cast no shadows and shine through walls and columns. The stone has no shine, only its color. Along an edge the light of one
 side runs up to a pixel or two into the other, and where a bright and a dark side meet the edge has steps. A list holds 63 lights at
 most. The controller has not been tried by hand.

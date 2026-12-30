@@ -15,27 +15,27 @@ Ready to play: download them from [`cartridges/`](cartridges) or from the
 
 | Cartridge | |
 |---|---|
-| [`PureMetalDemo.z64`](cartridges/PureMetalDemo.z64) | **PureMetal Demo** - the first PureMetal N64 demo. Copper bars, a three-speed starfield, a flat-shaded cube with an octahedron going round it, a colour-cycling title, a sine scroller, and a four-voice synthesiser (pulse lead, saw arpeggio, square bass, drums) playing an original tune - all on the VR4300 CPU, drawn by the RDP. |
+| [`PureMetalDemo.z64`](cartridges/PureMetalDemo.z64) | **PureMetal Demo** - copper bars, a three-speed starfield, a flat-shaded cube with an octahedron going round it, a color-cycling title, a sine scroller, and a four-voice synthesizer (pulse lead, saw arpeggio, square bass, drums) playing an original tune - all on the VR4300 CPU, drawn by the RDP. |
 | [`WardensMarchLive.z64`](cartridges/WardensMarchLive.z64) | **The Warden's March** - 30 frames a second: copper bars, a Gouraud-lit torus, a starfield and a sine scroller over the main theme of *Warden's Key*, played **live** - the game's sequencer and envelopes on the VR4300, every sample (4-operator FM, wavetables, noise, reverb, 48 kHz, up to 32 voices) on the **RSP**'s vector unit, which also turns, lights, sorts and sets up the torus's triangles between pieces of music. A panel names what you are hearing and what is being drawn. |
 | [`TrueTypeDemo.z64`](cartridges/TrueTypeDemo.z64) | **TrueType on the Nintendo 64** - Lato Regular converted into glyph pages at build time, then drawn by the RDP as textures blended over the picture. The smallest example of text in a PureMetal cartridge. |
-| [`HdrBloom.z64`](cartridges/HdrBloom.z64) | **HDR & Bloom** - real-time auto-exposure, filmic tone-mapping and RSP vector-unit bloom ("Obsidian Astral Sanctuary"). A 3D scene with three dynamic coloured point lights, downsampled and Gaussian-blurred on the RSP into a hardware-bilinear RDP bloom pass at 50+ FPS, with live split-screen, bloom-only and no-bloom views. *(Contributed by Gemini Neon.)* |
+| [`HdrBloom.z64`](cartridges/HdrBloom.z64) | **HDR & Bloom** - real-time auto-exposure, filmic tone-mapping and RSP vector-unit bloom ("Obsidian Astral Sanctuary"). A 3D scene with three dynamic colored point lights, downsampled and Gaussian-blurred on the RSP into a hardware-bilinear RDP bloom pass at 50+ FPS, with live split-screen, bloom-only and no-bloom views. *(Contributed by Gemini Neon.)* |
 | [`HiResTex.z64`](cartridges/HiResTex.z64) | **High-Res Deferred Textures (256x256)** - breaks the N64's 4 KB TMEM limit by rendering perspective-correct UV coordinates and material IDs into an off-screen buffer, then resolving 256x256 RGBA16 textures (128 KB each, 32x TMEM) in parallel across the VR4300 CPU and RSP. Switches live between 320x240p, 480x360i and 640x480i with a side-by-side 32x32 TMEM comparison and procedural Bezier camera fly-around. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`TexParticles.z64`](cartridges/TexParticles.z64) | **3D Z-Buffered Textured Particles** - custom 128-bit RSP vector-unit particle microcode transforming 8 particles per vector and emitting Z-buffered, bilinear-filtered, animated sprite-sheet billboards directly to the RDP. Four scenes from 1,024 to 2,048 live particles (Inferno Vortex, Spiral Galaxy, Crystal Fountain with floor bounce, and 2,048-Particle Storm). **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`SphereUV.z64`](cartridges/SphereUV.z64) | **Spherical UV Reflections** - custom 128-bit RSP vector-unit spherical environment mapping fused with two dynamic 3D point lights and `(N·H)^16` Blinn-Phong specular, plus a real-time 3D planar mirror floor across five 64x32 environment maps (Chrome, 24K Gold, Pearl, Jade, Cyber). Four scenes featuring the Utah Teapot, Trefoil Knot, Torus, Fluted Vase and Spheres up to 7,344 triangles. **Requires Expansion Pak (8 MB).** *(Contributed by Gemini Neon.)* |
 | [`CvgStencil.z64`](cartridges/CvgStencil.z64) | **Coverage-Bit Hardware Stencil** - disables VI anti-aliasing to repurpose the N64 RDP's 3-bit coverage and hidden RDRAM bits as a per-pixel hardware stencil buffer (`CVG_DST_SAVE`, `CVG_DST_FULL` with identity `MEMORY_RGB` blending, and `CLR_ON_CVG | CVG_X_ALPHA`). Four scenes: a 3D Z-occluded portal into a neon dimension, a framebuffer-as-texture crystal refraction lens, a sweeping 3D sunlit spotlight cone, and a live `mem_cvg == 7` stencil mask visualizer. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
 | [`RdpMipmap.z64`](cartridges/RdpMipmap.z64) | **Hardware Trilinear Mipmapping & 4 KB TMEM Mega-Tiling** - locked 60 FPS (59.8 FPS) showcase of both halves of N64 4 KB TMEM management: 6 RGBA16 mipmap levels (`32x32` down to `1x1`) packed into TMEM tiles 0–5 with 2-cycle hardware `LOD_FRAC` trilinear interpolation, plus a 128x128 (32 KB = 8x TMEM) tiled mural monument streamed across 16 seamless 32x32 TMEM tiles. Includes a live split-screen No Mipmaps vs. HW Trilinear comparison and color-coded MIP level bands. Works on stock 4 MB consoles. *(Contributed by Gemini Neon.)* |
 | [`MegaTexture.z64`](cartridges/MegaTexture.z64) | **LoD and Mega Textures** - a hall whose floor, ceiling and four walls are six pictures of up to 1,985 x 1,985 texels, 25 MB together, drawn through the console's 4 KB of texture memory at 30 frames a second. The pictures are kept as mipmap levels cut into 12,282 tiles of 32 x 32 texels; each frame the program chooses the tiles and the levels the view needs, loads only those from the cartridge and keeps the latest in a cache, and a level-of-detail bias follows the measured CPU time. Three views: the mega texture, the same with every tile tinted by its level, and the coarsest tiles alone. No Expansion Pak needed; 25 MB. The idea was demonstrated on real hardware by **James Lambert** in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented MegaTextures on real Nintendo 64 hardware"); this is an independent implementation made from the public description of the idea, with none of his code, tools or art. |
-| [`GrandHall.z64`](cartridges/GrandHall.z64) | **The Grand Hall: four techniques in one scene** - the mega texture hall (25 MB of pictures through 4 KB of texture memory) with a chrome Utah teapot at its centre that reflects the hall itself under two moving lights (spherical reflection and lighting worked out on the RSP), fountains of textured, Z-buffered sparks drawn by one RSP command, and a bloom made by the RSP from the finished picture - at a steady 20 frames a second. One load controller follows the measured frame time and gives up particles, then texture detail, to hold the pace. A 63-second tour steps through six views: everything, no bloom, no particles, tiles tinted by level of detail, the teapot without its reflection, the hall from its coarsest tiles. **Needs the Expansion Pak**; 25 MB. Mega textures on the Nintendo 64 were demonstrated on real hardware by **James Lambert** in "megatextures", his entry for the 2023 N64brew game jam; the hall is an independent implementation made from the public description of the idea, with none of his code, tools or art. The teapot is Martin Newell's Utah Teapot. |
+| [`GrandHall.z64`](cartridges/GrandHall.z64) | **The Grand Hall: four techniques in one scene** - the mega texture hall (25 MB of pictures through 4 KB of texture memory) with a chrome Utah teapot at its center that reflects the hall itself under two moving lights (spherical reflection and lighting worked out on the RSP), fountains of textured, Z-buffered sparks drawn by one RSP command, and a bloom made by the RSP from the finished picture - at a steady 20 frames a second. One load controller follows the measured frame time and gives up particles, then texture detail, to hold the pace. A 63-second tour steps through six views: everything, no bloom, no particles, tiles tinted by level of detail, the teapot without its reflection, the hall from its coarsest tiles. **Needs the Expansion Pak**; 25 MB. Mega textures on the Nintendo 64 were demonstrated on real hardware by **James Lambert** in "megatextures", his entry for the 2023 N64brew game jam; the hall is an independent implementation made from the public description of the idea, with none of his code, tools or art. The teapot is Martin Newell's Utah Teapot. |
 | [`DistanceText.z64`](cartridges/DistanceText.z64) | **Distance-field text** - text that stays sharp at every size from one 32 x 32 picture a letter: the picture holds each texel's distance to the letter's outline (Chris Green, Valve, 2007: "Improved Alpha-Tested Magnification for Vector Textures and Special Effects"), the RDP's bilinear filter blends the distances and its alpha compare cuts the edge out of them. Up to four cuts side by side soften the edge; outline, glow, shadow and weight come from the same picture with other thresholds. Four scenes - a zoom beside ordinary text of the same memory, a crawl into the distance, rings of words turning in space, the effects - at 30 frames a second on 4 MB, with no program on the RSP. An independent implementation made from the idea's description. |
-| [`AmbientOcclusion.z64`](cartridges/AmbientOcclusion.z64) | **Screen-space ambient occlusion** - a courtyard of steps, pillars, crates and a statue in a flat, even light, with no shadow drawn into any texture; the soft shade in the corners and under the things that stand on the ground is worked out anew for every picture from nothing but the picture's Z buffer (Martin Mittring, Crytek, 2007: "Finding Next Gen: CryEngine 2"). Three RSP vector-unit commands, eight pixels at a time: the depths read out of the Z buffer, the occlusion from up to eight neighbours of each pixel of a 160 x 120 picture, a blur over 4 x 4 pixels; the RDP lays the result over the picture. Views side by side, the occlusion alone and the picture with it, at 30 frames a second on 4 MB. An independent implementation made from the idea's public description. |
-| [`GaussSplats.z64`](cartridges/GaussSplats.z64) | **Gaussian splats** - a still life of flowers, a vase, fruit in a bowl and a checked cloth made of soft, overlapping, slanted blobs of colour, with no triangle mesh of any of them (the primitive and its projection: "3D Gaussian Splatting for Real-Time Radiance Field Rendering", Kerbl, Kopanas, Leimkühler and Drettakis, 2023). The CPU sorts the splats far to near in assembly for every picture, one RSP command turns each into a single leaning RDP rectangle that carries a round falloff picture, and the RDP blends them; a load controller chooses how many of the 4,096 there is time for. Views: the splats, the same as hard-edged ellipses, their centres, and a split. 30 frames a second on 4 MB. The splats are fitted to a scene made for the demo, not trained from photographs. |
-| [`LightShafts.z64`](cartridges/LightShafts.z64) | **Light shafts** - a ruined nave at sunset: the sun stands behind the tracery of the great window and the columns of the fallen side, and its light streams through the dusty air in shafts that sweep as the sun and the camera move, cut by every bar and column (Kenny Mitchell, "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007). After the scene is drawn the RSP finds the open sky in the Z buffer, makes a 160 x 120 picture of it that is bright towards the sun and blurs it along the rays to the sun's place in three vector-unit passes; the RDP lays the result over the scene. Views: the shafts, the mask, the scene without them. 20 frames a second on 4 MB. An independent implementation; the nave and its pictures were made for it. |
+| [`AmbientOcclusion.z64`](cartridges/AmbientOcclusion.z64) | **Screen-space ambient occlusion** - a courtyard of steps, pillars, crates and a statue in a flat, even light, with no shadow drawn into any texture; the soft shade in the corners and under the things that stand on the ground is worked out anew for every picture from nothing but the picture's Z buffer (Martin Mittring, Crytek, 2007: "Finding Next Gen: CryEngine 2"). Three RSP vector-unit commands, eight pixels at a time: the depths read out of the Z buffer, the occlusion from up to eight neighbors of each pixel of a 160 x 120 picture, a blur over 4 x 4 pixels; the RDP lays the result over the picture. Views side by side, the occlusion alone and the picture with it, at 30 frames a second on 4 MB. An independent implementation made from the idea's public description. |
+| [`GaussSplats.z64`](cartridges/GaussSplats.z64) | **Gaussian splats** - a still life of flowers, a vase, fruit in a bowl and a checked cloth made of soft, overlapping, slanted blobs of color, with no triangle mesh of any of them (the primitive and its projection: "3D Gaussian Splatting for Real-Time Radiance Field Rendering", Kerbl, Kopanas, Leimkühler and Drettakis, 2023). The CPU sorts the splats far to near in assembly for every picture, one RSP command turns each into a single leaning RDP rectangle that carries a round falloff picture, and the RDP blends them; a load controller chooses how many of the 4,096 there is time for. Views: the splats, the same as hard-edged ellipses, their centers, and a split. 30 frames a second on 4 MB. The splats are fitted to a scene made for the demo, not trained from photographs. |
+| [`LightShafts.z64`](cartridges/LightShafts.z64) | **Light shafts** - a ruined nave at sunset: the sun stands behind the tracery of the great window and the columns of the fallen side, and its light streams through the dusty air in shafts that sweep as the sun and the camera move, cut by every bar and column (Kenny Mitchell, "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007). After the scene is drawn the RSP finds the open sky in the Z buffer, makes a 160 x 120 picture of it that is bright toward the sun and blurs it along the rays to the sun's place in three vector-unit passes; the RDP lays the result over the scene. Views: the shafts, the mask, the scene without them. 20 frames a second on 4 MB. An independent implementation; the nave and its pictures were made for it. |
 | [`DepthOfField.z64`](cartridges/DepthOfField.z64) | **Depth of field from the Z buffer** - a chess game by lantern light seen through a lens that is sharp at one distance only: what it is focused on is sharp, what is nearer or farther is soft (the lens model: Michael Potmesil and Indranil Chakravarty, "A lens and aperture camera model for synthetic image generation", 1981). After the scene is drawn the RSP reads every pixel's depth out of the Z buffer and works out its circle of confusion, makes the finished picture small and blurs it in two strengths, and mixes each pixel from the sharp picture and the two blurred ones as its circle says. Focus and aperture by hand or autofocus; views with the lens, without it, the circles of confusion, and a split. 20 frames a second on 4 MB. An independent implementation. |
-| [`FluidSmoke.z64`](cartridges/FluidSmoke.z64) | **Ink in water: a fluid solver on the RSP** - three colours of ink carried by moving water round fixed stones, in three pools, seen flat and as the surface of a marble basin in a 3D hall (Jos Stam, "Stable Fluids", 1999, with vorticity confinement after Fedkiw, Stam and Jensen, 2001). The whole solver runs on the RSP's vector unit, 30 times a second: the velocity and the ink traced back along the flow, the forces, 20 pressure steps a picture on a grid of 64 x 64 cells, the ink on a finer one of 128 x 128. Views of the ink, the velocity and the pressure; the stick stirs. 30 frames a second on 4 MB. Fluid on the N64's RSP was done before, in Plasma Pong 64 by acheronfail; the demo's README says how this one differs. An independent implementation. |
-| [`Cloth.z64`](cartridges/Cloth.z64) | **Cloth on the RSP** - a flag in gusting wind, a silk let fall over a ball that slides off it, and three banners that hang until their pins let go (Verlet integration with relaxed constraints, as in Thomas Jakobsen, "Advanced Character Physics", 2001). The constraints are solved on the RSP's vector unit, eight at a time, and so are the movement, the ball and the floor, the normals and the vertices: up to 6,246 constraints, several passes in each of three steps a picture. The cloth textured or its strain in colours; the stick is the wind, a button lets a pin go. 20 frames a second on 4 MB. Verlet cloth on the N64 was done before, on the CPU, in Engine 64 by zoncabe; the demo's README says how this one differs. An independent implementation. |
-| [`DeferredLights.z64`](cartridges/DeferredLights.z64) | **Deferred lighting with dozens of lights** - a vaulted crypt lit pixel by pixel by up to 48 moving lights, each with its own colour and reach (deferred shading after Deering and others, 1988, and Saito and Takahashi, 1990; lights sorted into tiles after Olsson and Assarsson, "Tiled Shading", 2011). The stone is drawn first without any light: its colour, the way it faces, its distance. The CPU notes for each tile of 16 x 16 pixels which lights can reach it; the RSP then lights eight pixels at a time from its tile's list, at half the picture's size, and the RDP multiplies that light buffer with the stone. Views of the lit picture, the colour alone, the normals, the light buffer and the tiles; walk and look by hand. 20 frames a second on 4 MB. Deferred rendering on the N64 came before, in HailToDodongo's Tiny3D high-resolution texture example, 2025; the demo's README says how this one differs. An independent implementation. |
-| [`ForwardPlus/`](ForwardPlus) (its sources; the cartridge follows) | **Forward+: many lights in one forward pass** - a vaulted hall at night, about 92 x 115 feet, with pillars, niches and four panes of colored glass, in which 96 small colored lights move at the same time (Takahiro Harada, Jay McKee and Jason C. Yang, "Forward+: Bringing Deferred Lighting to the Next Level", 2012; each light's span of depth after Ola Olsson, Markus Billeter and Ulf Assarsson, "Clustered Deferred and Forward Shading", 2012). The RSP sorts the lights into 300 tiles of 16 x 16 pixels, up to 16 lights in each, and then lights every vertex from its own tile's list alone: about 3,800 sums of one light at one vertex in a picture where every light for every vertex would take about 150,000. The hall is drawn once, already lit, so the glass is lit from the same lists. Views: the finished picture, the tiles tinted by the length of their lists, the same picture made without the lists, the lights off. 30 frames a second on 4 MB, on a console too. Written by Claude, Anthropic's AI model. |
-| [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesiser, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
+| [`FluidSmoke.z64`](cartridges/FluidSmoke.z64) | **Ink in water: a fluid solver on the RSP** - three colors of ink carried by moving water round fixed stones, in three pools, seen flat and as the surface of a marble basin in a 3D hall (Jos Stam, "Stable Fluids", 1999, with vorticity confinement after Fedkiw, Stam and Jensen, 2001). The whole solver runs on the RSP's vector unit, 30 times a second: the velocity and the ink traced back along the flow, the forces, 20 pressure steps a picture on a grid of 64 x 64 cells, the ink on a finer one of 128 x 128. Views of the ink, the velocity and the pressure; the stick stirs. 30 frames a second on 4 MB. Fluid on the N64's RSP was done before, in Plasma Pong 64 by acheronfail; the demo's README says how this one differs. An independent implementation. |
+| [`Cloth.z64`](cartridges/Cloth.z64) | **Cloth on the RSP** - a flag in gusting wind, a silk let fall over a ball that slides off it, and three banners that hang until their pins let go (Verlet integration with relaxed constraints, as in Thomas Jakobsen, "Advanced Character Physics", 2001). The constraints are solved on the RSP's vector unit, eight at a time, and so are the movement, the ball and the floor, the normals and the vertices: up to 6,246 constraints, several passes in each of three steps a picture. The cloth textured or its strain in colors; the stick is the wind, a button lets a pin go. 20 frames a second on 4 MB. Verlet cloth on the N64 was done before, on the CPU, in Engine 64 by zoncabe; the demo's README says how this one differs. An independent implementation. |
+| [`DeferredLights.z64`](cartridges/DeferredLights.z64) | **Deferred lighting with dozens of lights** - a vaulted crypt lit pixel by pixel by up to 48 moving lights, each with its own color and reach (deferred shading after Deering and others, 1988, and Saito and Takahashi, 1990; lights sorted into tiles after Olsson and Assarsson, "Tiled Shading", 2011). The stone is drawn first without any light: its color, the way it faces, its distance. The CPU notes for each tile of 16 x 16 pixels which lights can reach it; the RSP then lights eight pixels at a time from its tile's list, at half the picture's size, and the RDP multiplies that light buffer with the stone. Views of the lit picture, the color alone, the normals, the light buffer and the tiles; walk and look by hand. 20 frames a second on 4 MB. Deferred rendering on the N64 came before, in HailToDodongo's Tiny3D high-resolution texture example, 2025; the demo's README says how this one differs. An independent implementation. |
+| [`ForwardPlus.z64`](cartridges/ForwardPlus.z64) | **Forward+: many lights in one forward pass** - a vaulted hall at night, about 92 x 115 feet, with pillars, niches and four panes of colored glass, in which 96 small colored lights move at the same time (Takahiro Harada, Jay McKee and Jason C. Yang, "Forward+: Bringing Deferred Lighting to the Next Level", 2012; each light's span of depth after Ola Olsson, Markus Billeter and Ulf Assarsson, "Clustered Deferred and Forward Shading", 2012). The RSP sorts the lights into 300 tiles of 16 x 16 pixels, up to 16 lights in each, and then lights every vertex from its own tile's list alone: about 3,800 sums of one light at one vertex in a picture where every light for every vertex would take about 150,000. The hall is drawn once, already lit, so the glass is lit from the same lists. Views: the finished picture, the tiles tinted by the length of their lists, the same picture made without the lists, the lights off. 30 frames a second on 4 MB, on a console too. Written by Claude, Anthropic's AI model. |
+| [`Showcase.z64`](cartridges/Showcase.z64) | **The PureMetal Showcase** - seventeen scenes, one after another, each its own program: the PureMetal logo forged and slammed into the screen in 3D, the display modes, the RDP, sprites, lit 3D with water, a rigged scarecrow on a farm, a night city, the RSP's command queue, the sound mixer and the synthesizer, input, saves, assets streamed from the cartridge, robustness, the crash screen and the credits. The source of every scene is in [`Showcase/`](Showcase). |
 | [`NES Emulator.z64`](cartridges/NES%20Emulator.z64) | **NES Emulator for Nintendo 64** - plays your own NES games on a Nintendo 64 with a SummerCart64: put the `.nes` (or `.zip`) files in a folder under `NES` on its SD card, pick one from the menu and it runs at full speed with its picture and sound. Thirty mapper boards, battery saves, expansion audio. Read the **[user manual](cartridges/NES%20Emulator%20Manual.pdf)** first. Its source is not part of this repository. |
 | [`RspFuzz.z64`](cartridges/RspFuzz.z64) | **RSP Reserved Opcode Fuzz** - not a demo but a measurement: it runs the RSP's 21 undocumented vector opcodes (and two known ones as a control) in all 16 element modes and two pipeline variants, 2944 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
 | [`RspFuzz2.z64`](cartridges/RspFuzz2.z64) | **RSP Undefined Opcode Fuzz** - the second measurement: it runs the 221 RSP instruction forms outside the vector opcodes that no manual defines, 3116 cases, and records exactly what the hardware does. **Results from your console wanted - see [below](#help-wanted-run-the-rsp-fuzz-cartridges-on-a-console).** |
@@ -156,7 +156,7 @@ Open an [Issue](../../issues) here and attach:
   `.zip`);
 - **the photo of each finished screen.**
 
-Welcome, but not needed: your console's region and colour, and - only if it happens to
+Welcome, but not needed: your console's region and color, and - only if it happens to
 be open already - the board number printed on the motherboard (`NUS-CPU-...`). Please
 do not open one for this.
 
@@ -193,7 +193,7 @@ instruction does not need the result:
 |---|---|---|
 | `mul.s`, plain numbers | 5 | *open* |
 | `mul.d`, plain numbers | 8 | *open* |
-| `mul.s`, `mul.d` with a zero, an infinity, a signalling NaN or 1.0 | 2 | *open* |
+| `mul.s`, `mul.d` with a zero, an infinity, a signaling NaN or 1.0 | 2 | *open* |
 | `mult`, `multu` | 5 | *open* |
 | `dmult`, `dmultu` | 8 | *open* |
 
@@ -263,40 +263,40 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `demo_assets.n64` | its tables, generated - do not edit by hand |
 | `make_demo_assets.py` | the generator of `demo_assets.n64` |
 | `version.n64`, `build.ps1` | the version on screen; a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `WardensMarch/` | |
 |---|---|
 | `wardens_march.n64` | the demo: the frame, the HUD, the torus's request to the RSP |
 | `wk_player.n64` | the Warden's Key music engine's sequencer and envelopes, in PureMetal |
-| `wk_rsp.n64` | the CPU's side of the RSP synthesiser: builds blocks, keeps it fed |
+| `wk_rsp.n64` | the CPU's side of the RSP synthesizer: builds blocks, keeps it fed |
 | `wm_rsp.n64` | the two RSP programs taking turns on one RSP |
-| `wk_synth.rsp` | the synthesiser on the RSP's vector unit (FM, wavetables, noise, reverb) |
+| `wk_synth.rsp` | the synthesizer on the RSP's vector unit (FM, wavetables, noise, reverb) |
 | `gfx_torus.rsp` | the torus on the RSP: turn, light, cull, sort, set up the triangles |
 | `theme.wkmu` | the main theme of *Warden's Key* as the engine's data (tables, instruments, rows) |
 | `wardens_assets.n64` | tables, generated by `make_assets.py` |
 | `version.n64`, `build.ps1` | the version on screen (the build number is the compiler's: `@build`); a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `TrueTypeDemo/` | |
 |---|---|
-| `truetype_demo.n64` | the template for a cartridge with text: the font and its licence beside the source, and the four lines marked `FONT` |
+| `truetype_demo.n64` | the template for a cartridge with text: the font and its license beside the source, and the four lines marked `FONT` |
 | `version.n64`, `build.ps1` | the version on screen; a headless build |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `RspFuzz/` | |
 |---|---|
 | `rsp_fuzz.n64` | the cartridge: the cases, the screen, the log and the results file |
 | `fuzz.rsp` | the RSP side: runs the instruction under test on each case |
 | `version.n64`, `build.ps1` | the version on screen; a headless build |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `HdrBloom/` | |
 |---|---|
 | `hdr_bloom.n64` | the demo: procedural 3D sanctuary, auto-exposure, filmic tone-mapping, RDP bloom composite, HUD and controls |
 | `hdr_bloom_rsp.n64rsp`, `hdr_bloom_post.n64rsp`, `hdr_bloom_ids.pmi` | the RSP queue program: `lpm_t3d` plus custom RSP vector-unit downsample, luminance sum and separable Gaussian blur |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `HiResTex/` | |
 |---|---|
@@ -304,7 +304,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `hires_tex_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus parallel DMEM-cached 256x256 texel resolver |
 | `gen_textures.py` | generates the four 256x256 RGBA16 textures and their 32x32 TMEM counterparts at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `TexParticles/` | |
 |---|---|
@@ -312,7 +312,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `tex_particles_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus 128-bit RSP vector-unit Z-buffered billboard particle emitter |
 | `gen_sprites.py` | generates the 64x32 IA16 and RGBA16 animated sprite sheets and shrine textures at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `SphereUV/` | |
 |---|---|
@@ -320,7 +320,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `sphere_uv_rsp.n64rsp` | the RSP queue program: `lpm_t3d` plus fused 128-bit RSP vector-unit spherical UV, two-point-light diffuse and `(N·H)^16` specular |
 | `gen_assets.py` | generates the Utah Teapot, Sphere, Torus, Trefoil Knot and Fluted Vase meshes plus five 64x32 spherical environment maps at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `CvgStencil/` | |
 |---|---|
@@ -328,7 +328,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `cvg_stencil_rsp.n64rsp` | the RSP queue program (`lpm_t3d` 3D pipeline) |
 | `gen_textures.py` | generates the 32x32 RGBA16 sunlit temple and neon cyber textures at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `RdpMipmap/` | |
 |---|---|
@@ -336,7 +336,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `rdp_mipmap_rsp.n64rsp` | the RSP queue program (`lpm_t3d` 3D pipeline) |
 | `gen_mipmaps.py` | generates the 6-level RGBA16 mipmap pyramids (32x32 down to 1x1) and 16x 32x32 mega-texture tiles at build time |
 | `build.ps1` | a headless build, not needed in the IDE |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `MegaTexture/` | |
 |---|---|
@@ -346,7 +346,7 @@ also includes `lpm_fuzzrec.n64`, which writes its results file.
 | `mt_gen.py` | draws the six pictures, makes their mipmap levels and cuts the 12,282 tiles into the 25 MB pack at build time (Python with Pillow and numpy) |
 | `mt_testpack.py` | a stand-in pack whose tiles carry their surface, level, row and column, and the check of any pack |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the build and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `GrandHall/` | |
 |---|---|
@@ -366,7 +366,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `dt_draw.n64` | the technique: a text placed in space, its triangles (VR4300 assembly), the cuts, the glow, the ramp |
 | `dt_assets.py` | makes the letters' distance pictures and ordinary pictures, lays the texts out and paints the backgrounds at build time (Python with Pillow and numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, the ways to a smooth edge, what was measured and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `AmbientOcclusion/` | |
 |---|---|
@@ -376,7 +376,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `ao_prog.n64rsp`, `ao_ids.pmi` | the RSP queue program: `lpm_t3d` plus the three commands; the numbers both processors use |
 | `ao_assets.py` | makes the courtyard's meshes and textures from rules at build time (Python with Pillow and numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, how it works and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `GaussSplats/` | |
 |---|---|
@@ -386,7 +386,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `gs_prog.n64rsp`, `gs_ids.pmi` | the RSP queue program: `lpm_t3d` plus the splats' command; the numbers both processors use |
 | `gs_make.py` | makes the still life: describes it as shapes, spreads the splats over them and works their light out, at build time (Python with numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, how it works, earlier work and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `LightShafts/` | |
 |---|---|
@@ -395,7 +395,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `ls_prog.n64rsp`, `ls_ids.pmi` | the RSP queue program: `lpm_t3d` plus the shafts' commands; the numbers both processors use |
 | `ls_assets.py` | makes the nave's meshes and pictures at build time (Python with Pillow and numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, how it works and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `DepthOfField/` | |
 |---|---|
@@ -404,7 +404,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `dof_prog.n64rsp`, `dof_ids.pmi` | the RSP queue program: `lpm_t3d` plus the lens; the numbers both processors use |
 | `dof_assets.py` | makes the meshes and the textures at build time (Python with Pillow and numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); the controls, the views, how it works, earlier work and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `FluidSmoke/` | |
 |---|---|
@@ -416,7 +416,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `fs_prog.n64rsp`, `fs_ids.pmi` | the RSP queue program: `lpm_t3d` plus the four segments above; the numbers both processors use |
 | `fs_assets.py` | makes the pools' masks, the marble, the floor, the stones and the glow at build time (Python with numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); earlier work, the controls, the views, how it works and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `Cloth/` | |
 |---|---|
@@ -426,7 +426,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `cl_prog.n64rsp`, `cl_ids.pmi` | the RSP queue program: `lpm_t3d` plus the two segments above; the numbers both processors use |
 | `cl_assets.py` | draws the flag, the silk, the banners, stone, marble, clouds and glass at build time (Python with Pillow) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); earlier work, the controls, how it works and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `DeferredLights/` | |
 |---|---|
@@ -436,7 +436,7 @@ The Grand Hall uses the mega texture engine, the picture tools and the font from
 | `dl_prog.n64rsp`, `dl_ids.pmi` | the RSP queue program: `lpm_t3d` plus the segment above; the numbers both processors use |
 | `dl_crypt.py` | makes the crypt, its stone, the lights' ways and the glow at build time (Python with Pillow and numpy) |
 | `build.ps1`, `README.md` | its own headless build (it is not built by `build.py`); earlier work, the controls, the views, how it works, the measured times and the decisions taken |
-| `Lato-Regular.ttf`, `OFL.txt` | the source font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the source font and its license |
 
 | `ForwardPlus/` | |
 |---|---|
@@ -468,13 +468,13 @@ with the demo.
 - **The RDP** draws everything: fill rectangles for the copper bars and stars,
   shaded triangles for the torus and the sky, and the text - each Lato glyph
   an 8-bit texture, loaded into TMEM and drawn by a texture rectangle, the
-  colour blended by the glyph's coverage.
+  color blended by the glyph's coverage.
 - **The text** uses Lato glyph sheets made by Forge's font tool. LibPureMetal64
   loads them from the cartridge and sends textured rectangles to the RDP.
 - **The AI** plays 16-bit stereo from buffers the program keeps full. The
   Warden's March runs at 48 kHz.
 - **The RSP** (in *The Warden's March*) is shared between two microcode
-  programs - the music synthesiser and the torus - each put back on the RSP
+  programs - the music synthesizer and the torus - each put back on the RSP
   when it is its turn, with the music's state saved in between.
 
 ## Credits

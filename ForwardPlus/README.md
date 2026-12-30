@@ -87,7 +87,8 @@ view without lights is not the shortest.
     .\build.ps1 [-Out <folder>] [-Forge <PureMetalForge.exe>] [-FontTool <pmfont.py>]
 
 It needs Python with Pillow and numpy, and PureMetal Forge with its `tools` folder. The cartridge is `ForwardPlus.z64` in the output
-folder. It runs on 4 MB. The build works the tour out on the PC and stops when a tile's list would have no free place left, a buffer
+folder. It runs on 4 MB; the built one is in [`../cartridges`](../cartridges). The build works the tour out on the PC and stops
+when a tile's list would have no free place left, a buffer
 would be more than 90 % full, a picture would take more than 26 ms, the eye would come too near to a pane or a pillar, or a text would
 not fit.
 

@@ -16,7 +16,7 @@ How this demo differs from Plasma Pong 64, by that project's public description;
 - the water is moved by Stam's backward trace, every cell looking up to 3.9 cells back along the flow, where Plasma Pong 64 is
   described as using a local "upwind" step;
 - the pressure is solved by several steps a picture, 20, flat and in the basin, up to 40 by hand, where it is described as using one pass by default;
-- the grid is 64 x 64, and the ink has a finer one of its own, 128 x 128 in three colours;
+- the grid is 64 x 64, and the ink has a finer one of its own, 128 x 128 in three colors;
 - there are fixed stones in the water, and the water is also shown as a surface in a 3D scene.
 
 It is a demo to look at and stir, not a game.
@@ -24,7 +24,7 @@ It is a demo to look at and stir, not a game.
 ## What it shows
 
 Springs of ink in three pools of water, on the Nintendo 64. The ink rises, curls round the stones and mixes. Nothing of it was
-made beforehand: thirty times a second the RSP solves the flow of the water on 64 x 64 cells and carries three colours of
+made beforehand: thirty times a second the RSP solves the flow of the water on 64 x 64 cells and carries three colors of
 128 x 128 cells along with it. The water is seen flat over the whole screen, and in a marble basin in a dark hall.
 
 | Control | |
@@ -41,7 +41,7 @@ made beforehand: thirty times a second the RSP solves the flow of the water on 6
 After ten seconds without a hand on it the tour goes on. The tour takes a minute: the three pools, flat and in the basin, and the
 views on the way. In the pool of paper a hand of the tour's own stirs.
 
-The views: the velocity (right is red, left blue-green, down green, up violet, still water grey) and the pressure (high is warm,
+The views: the velocity (right is red, left blue-green, down green, up violet, still water gray) and the pressure (high is warm,
 low is blue), each straight from the solver's own numbers.
 
 The lines on the screen are measured: the pressure steps; pictures a second, the CPU's time a picture, the whole picture's time
@@ -68,7 +68,7 @@ cartridge is in [`../cartridges`](../cartridges).
 | `fs_ids.pmi` | the numbers both processors use |
 | `fs_assets.py` | the pools' masks, the marble, the floor, the stones, the glow |
 | `build.ps1` | the build |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 
 ## Decisions
 
@@ -76,15 +76,15 @@ cartridge is in [`../cartridges`](../cartridges).
 - **The numbers.** The velocity is in 4,096ths of a cell a picture, held within 3.9 cells, because the piece of the grid that the
   RSP fetches has a margin of four. The pressure is in 2,048ths. Everything is 16 bits and saturates, and the sums are rounded
   once, in the 48-bit accumulator.
-- **The ink is a byte a colour.** What lies between two bytes is decided by a dither, so slow ink moves as far, on the average, as
+- **The ink is a byte a color.** What lies between two bytes is decided by a dither, so slow ink moves as far, on the average, as
   it should. A little ink fades with every picture; otherwise the pools would fill up.
 - **The pressure starts from the picture before's**, so that a few steps a picture are enough. Two steps go down the grid
   together, which halves the traffic with the memory. What is left of the divergence after them is not seen, but it is there.
 - **One load controller.** A picture stays for two fields. When one took more than 30.5 ms of the 33.4, two pressure steps a picture go;
   below 28.5 ms they come back. In the tour the
   water has its 20 steps flat and in the basin; by itself the controller never goes under 12. The grid keeps its size.
-- **Light and paper.** In the dark pools the inks add up like lights; on paper they take their colour out of the white, so yellow
-  over blue turns towards green.
+- **Light and paper.** In the dark pools the inks add up like lights; on paper they take their color out of the white, so yellow
+  over blue turns toward green.
 - **The picture's last command goes behind the solver.** The RSP can hand the RDP a list of its own only when the RDP has read
   everything before it. The SYNC_FULL is such a list; in front of the solver it kept the RSP waiting until the picture was nearly
   drawn. For the same reason every picture's commands start in empty buffers: none fills up on the way.

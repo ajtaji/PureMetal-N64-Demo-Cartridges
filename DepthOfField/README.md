@@ -56,7 +56,7 @@ When the RDP has finished the scene, the RSP takes four steps:
 1. **Read.** The Z buffer's words are floating numbers of 16 bits. The RSP takes them apart eight at a time. What they hold is
    linear in one over the distance, and so is a thin lens's circle of confusion: the circle is the difference of two numbers
    times the aperture, and nothing is divided. `dof_post.n64rsp` gives the exact form.
-2. **Small.** The picture is made a quarter of its size each way, 80 x 48. Beside its colours it keeps how much nearer than the
+2. **Small.** The picture is made a quarter of its size each way, 80 x 48. Beside its colors it keeps how much nearer than the
    focus each place is.
 3. **Blur.** The small picture is blurred once lightly and then once or twice more, more widely.
 4. **Mix.** Each pixel is mixed from the sharp picture and the two blurred ones, straight into the picture, with an ordered dither.
@@ -77,7 +77,7 @@ made on the way; nothing is downloaded, and nothing of another demo is used.
 | `dof_prog.n64rsp` | the RSP program: the library's 3D pipeline and the lens |
 | `dof_ids.pmi` | the numbers both processors use |
 | `dof_assets.py` | the meshes and the textures |
-| `Lato-Regular.ttf`, `OFL.txt` | the font Lato and its licence, the SIL Open Font License |
+| `Lato-Regular.ttf`, `OFL.txt` | the font Lato and its license, the SIL Open Font License |
 | `build.ps1` | the build |
 
 ## Decisions
@@ -87,7 +87,7 @@ made on the way; nothing is downloaded, and nothing of another demo is used.
 - **Every picture stays for three fields**, 20 pictures a second.
 - **One load controller** follows the whole picture's time. It gives up the wide blur's second round first, then its first. The
   pieces lose detail only after that, and only when the RSP or the CPU is what takes too long.
-- **The hall has no depth of its own.** It is drawn first, without the Z buffer, and counts as infinitely far. The colour behind
+- **The hall has no depth of its own.** It is drawn first, without the Z buffer, and counts as infinitely far. The color behind
   it is filled only when the wall does not cover the whole picture.
 - **The shadows** are soft spots drawn over the table before anything stands on it.
 - **The pieces have three meshes each**, for near, farther and far away.
@@ -95,6 +95,6 @@ made on the way; nothing is downloaded, and nothing of another demo is used.
 
 ## What is not done
 
-A bright thing in focus leaves some of its colour in the blur of what is behind it. Small bright lights fade when they are out of
+A bright thing in focus leaves some of its color in the blur of what is behind it. Small bright lights fade when they are out of
 focus; a real lens would draw them as clear discs. The tour stands still for a moment at each of its stops. A piece changes its
 mesh at once. The controller's functions have not been tried by a run.

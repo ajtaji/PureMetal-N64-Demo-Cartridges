@@ -4,7 +4,7 @@ The technique is Chris Green's (Valve): "Improved Alpha-Tested Magnification for
 This program is an independent implementation in PureMetal for the Nintendo 64, made from the idea's description. It contains
 none of his code.
 
-The font is Lato (`OFL.txt` is its licence).
+The font is Lato (`OFL.txt` is its license).
 
 ## What it shows
 
@@ -55,7 +55,7 @@ One alpha compare writes a pixel or leaves it: the edge is a staircase. Four way
 
 - **Several cuts: used here.** The text is drawn n times. The thresholds lie side by side over the distance that one pixel of the
   screen covers, and cut k is blended with the share 1 / (n - k + 1), so that a pixel inside k of the n cuts ends with k / n of
-  the colour. It works at every size. The cost is n times the pixels; the triangles are worked out once and replayed. Three cuts
+  the color. It works at every size. The cost is n times the pixels; the triangles are worked out once and replayed. Three cuts
   are the usual number.
 - **The combiner's ramp: only for small text.** The combiner can turn the distance into opacity directly, (texel - 128) x 1 +
   texel. Steeper than that leaves the range the RDP keeps, -128 to 383, and wraps round. This ramp is four texels wide. It is one
@@ -94,7 +94,7 @@ the built one is in [`../cartridges`](../cartridges). It runs on 4 MB.
 | `dt_draw.n64` | the technique: a text placed in space, its triangles (assembly), the cuts, the glow, the ramp |
 | `dt_assets.py` | makes the letters' two sets of pictures, lays the texts out, paints the backgrounds |
 | `build.ps1` | the build |
-| `Lato-Regular.ttf`, `OFL.txt` | the font and its licence |
+| `Lato-Regular.ttf`, `OFL.txt` | the font and its license |
 
 ## Decisions
 
