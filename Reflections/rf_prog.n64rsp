@@ -1,0 +1,32 @@
+; ======================================================================
+;  rf_prog.n64rsp - the RSP program of the reflections: the 3D pipeline and three segments of this demo's own
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads
+;  one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has its own segments; the three passes of
+;  rf_ssr.n64rsp are a segment each.
+;  PARTS OF THE PIPELINE: textured triangles and the clipper. Skinned meshes are left out.
+; ======================================================================
+XIncludeFile "rf_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #RF_SEG_DEPTH) | (1 << #RF_SEG_MARCH) | (1 << #RF_SEG_RESOLVE)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "rf_ssr.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #RF_CMD_DEPTH
+      If RspqSegment(#RF_SEG_DEPTH) : RfDepth() : EndIf
+    Case #RF_CMD_MARCH
+      If RspqSegment(#RF_SEG_MARCH) : RfMarch() : EndIf
+    Case #RF_CMD_RESOLVE
+      If RspqSegment(#RF_SEG_RESOLVE) : RfResolve() : EndIf
+    Case #RF_CMD_STAMP
+      If RspqSegment(#RF_SEG_DEPTH) : RfStamp() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

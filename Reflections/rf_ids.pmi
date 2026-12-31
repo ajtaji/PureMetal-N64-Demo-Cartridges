@@ -1,0 +1,12 @@
+; ======================================================================
+;  rf_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#RF_CMD_DEPTH = 40                ; rf_ssr.n64rsp: the Z buffer into the half-size picture of 1 / distance, the floor marked in it
+#RF_CMD_MARCH = 41                ; the mirrored rays through it
+#RF_CMD_RESOLVE = 42              ; what they hit, its colour and how strong
+#RF_CMD_STAMP = 43                ; the RCP's clock and how far the RDP has been given commands, to the 8 bytes at RspqArg 0
+; The code segments: the 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#RF_SEG_DEPTH = 1
+#RF_SEG_MARCH = 2
+#RF_SEG_RESOLVE = 3

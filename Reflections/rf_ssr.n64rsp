@@ -1,0 +1,959 @@
+; ======================================================================
+;  rf_ssr.n64rsp - screen-space reflections on the RSP: the depth read, the march, what the rays hit
+; ======================================================================
+;  Screen-space reflections: Tiago Sousa, Nickolay Kasyan and Nicolas Schulz, "Secrets of CryENGINE 3 Graphics Technology"
+;  (Crytek), 2011. The march in the picture's own space: Morgan McGuire and Michael Mara, "Efficient GPU Screen-Space Ray
+;  Tracing", 2014. This program is an independent implementation in PureMetal for the Nintendo 64, made from the public
+;  description of the ideas.
+;
+;  THE IDEA. After the scene is drawn its picture and its Z buffer are left. From a point of the wet floor the look is mirrored
+;  and followed through the Z buffer, step by step, until something drawn there stands where the ray is. What the picture shows
+;  at that place is what the floor mirrors there. What the picture does not hold cannot be mirrored: the ray fails.
+;
+;  THE NUMBER U. All depths here are U = ($3FFFF - depth) / 2, held to 32,766: the far plane is 0. With the near plane at n and the
+;  far one at f a point w metres in front of the camera has U = A / w - B, A = 131,072 f n / (f - n), B = 131,072 n / (f - n).
+;  1 / w changes evenly over the picture along any straight line, and so does U: a step of the ray is one addition. The Z word's
+;  form and how U is made of it in straight pieces: at RfDepth.
+;
+;  WHY A ROW AT A TIME. The floor is flat and the camera never rolls. So for all pixels of one row of the picture the floor has
+;  ONE distance, the mirrored rays climb the picture by the same number of rows a step and lose the same U, and they spread
+;  sideways about the picture's middle by the same factor. The CPU works those numbers out once a row; the RSP takes a whole row
+;  of 160 rays along together, eight to a vector, and a step reads one row of the depth. The usual way, a ray at a time, would read
+;  single words from all over the memory, which is what the RSP is worst at.
+;
+;  THE HIT IS FINER THAN THE STEP. The march keeps the U of what was hit, not the step it was hit at. A wall has the same U in
+;  all its rows, so from it the row where the ray meets the wall follows by one multiplication, exact to the pixel, however long
+;  the steps were.
+;
+;  THE NUMBERS OF A ROW, 32 bytes, 120 of them, from the CPU (RowNumbers in reflections.n64). All of the half-size picture:
+;     +0  U of the floor in this row                         +2  how far from it a pixel may be and still be floor
+;     +4  rows a step climbs (whole)                         +6  steps; 0: no floor in this row
+;     +8  U lost a step, 16.16
+;     +12 how far behind the ray's place a thing may lie and still be hit, U        +14 the same before it
+;     +16 the sideways spread a step, x 8,192                +18 rows climbed a U, x 8 x 65,536
+;     +20 the sideways spread a row, x 1,048,576             +22 how strongly the floor mirrors at this row's angle, x 32,768
+;
+;  Physical addresses all. Each command writes the RCP's clock (62.5 MHz, 24 bits) at its start and its end to the 8 bytes
+;  named by its last argument. Each keeps its registers in the scratch, 2,496 up.
+; ======================================================================
+
+
+; RfStamp: the clock and DPC_END - how far the 3D pipeline has filled its buffer - to RspqArg 0. The words go out from the
+; arguments' own place, not from the scratch, which the 3D pipeline may still be using.
+#RSP_SEGMENT_RfStamp = #RF_SEG_DEPTH
+ProcedureNaked RfStamp()
+  ASM
+    lw k1, global_rspqarg+0(zero)
+    mfc0 a0, $12
+    mfc0 a1, $9
+    sw a0, global_rspqarg+0(zero)
+    sw a1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out                             ; it returns to our caller
+    addiu v0, zero, 7                           ; (delay slot)
+  EndASM
+EndProcedure
+
+; RfDepth: RspqArg 0 the Z buffer (320 x 240 x 16), 1 the half-size picture of U (160 x 120 x 16), 2 the rows' numbers, 3 the clocks.
+; Of every second row every second pixel. THE Z WORD: bits 15-13 an exponent e, 12-2 a mantissa m, 1-0 a part of the slope;
+;      depth = (m << s) + b     e      0       1       2       3       4       5       6       7
+;                               s      6       5       4       3       2       1       0       0
+;                               b      0  $20000  $30000  $38000  $3C000  $3E000  $3F000  $3F800
+; With c = the word's upper 14 bits, turned round, U is made of straight pieces, each twice as steep as the one before, and so is
+; the greatest of them:   c / 2,  c - $800,  2 (c - $1000),  4 (c - $1800),  8 (c - $2000)
+; A pixel whose U is the floor's in its row becomes 32,767: a ray passes over it. A pixel nearer than 2 metres stays at 32,766.
+; SCRATCH: 0 two rows of the Z buffer, 640 bytes each; 1280 two rows of U, 320 each; 1920 two rows' first eight bytes of numbers.
+; While one row is worked on the next comes in and the last goes out.
+#RSP_SEGMENT_RfDepth = #RF_SEG_DEPTH
+ProcedureNaked RfDepth()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2496(zero)
+    sw s0, global_rspq_scratch+2500(zero)
+    sw s1, global_rspq_scratch+2504(zero)
+    sw s2, global_rspq_scratch+2508(zero)
+    sw s3, global_rspq_scratch+2512(zero)
+    sw s4, global_rspq_scratch+2516(zero)
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2536(zero)       ; the clock at the start
+    addiu a0, zero, rf_k_depth
+    lqv $v31[0], 0(a0)
+    lqv $v30[0], 16(a0)
+    lw s0, global_rspqarg+0(zero)               ; the row of the Z buffer
+    lw s1, global_rspqarg+4(zero)               ; the row of U
+    lw s2, global_rspqarg+8(zero)               ; its numbers
+    addu s3, zero, zero                         ; 0 - 119
+    addiu k0, zero, global_rspq_scratch
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+    addiu k0, zero, global_rspq_scratch+1920
+    addu k1, s2, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 7
+rfd_row:
+    andi s4, s3, 1
+    slti at, s3, 119
+    beq at, zero, rfd_last                      ; no row after this one
+    xori a0, s4, 1
+    sll k0, a0, 9 : sll at, a0, 7 : addu k0, k0, at
+    addiu k0, k0, global_rspq_scratch
+    addiu k1, s0, 1280
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+rfd_last:
+    sll a0, s4, 9 : sll at, s4, 7 : addu a0, a0, at
+    addiu a0, a0, global_rspq_scratch           ; the row's words
+    sll a1, s4, 8 : sll at, s4, 6 : addu a1, a1, at
+    addiu a1, a1, global_rspq_scratch+1280      ; the result
+    sll a2, s4, 3
+    addiu a2, a2, global_rspq_scratch+1920
+    lsv $v30[0], 0(a2)                          ; the floor's U here
+    lsv $v30[2], 2(a2)                          ; ... and how far off is still floor
+    addu a3, a1, zero
+    addiu a4, zero, 10
+rfd_pick:                                       ; 32 words: every second one
+    lqv $v0[0], 0(a0)
+    lqv $v1[0], 16(a0)
+    lqv $v2[0], 32(a0)
+    lqv $v3[0], 48(a0)
+    addiu a0, a0, 64
+    ssv $v0[0], 0(a3)
+    ssv $v0[4], 2(a3)
+    ssv $v0[8], 4(a3)
+    ssv $v0[12], 6(a3)
+    ssv $v1[0], 8(a3)
+    ssv $v1[4], 10(a3)
+    ssv $v1[8], 12(a3)
+    ssv $v1[12], 14(a3)
+    ssv $v2[0], 16(a3)
+    ssv $v2[4], 18(a3)
+    ssv $v2[8], 20(a3)
+    ssv $v2[12], 22(a3)
+    ssv $v3[0], 24(a3)
+    ssv $v3[4], 26(a3)
+    ssv $v3[8], 28(a3)
+    ssv $v3[12], 30(a3)
+    addiu a4, a4, -1
+    bne a4, zero, rfd_pick
+    addiu a3, a3, 32
+    addiu a4, zero, 5
+rfd_make:                                       ; 32 numbers, four vectors side by side
+    lqv $v0[0], 0(a1)
+    lqv $v1[0], 16(a1)
+    lqv $v2[0], 32(a1)
+    lqv $v3[0], 48(a1)
+    vnor $v0, $v0, $v0                        ; turned round
+    vnor $v1, $v1, $v1
+    vnor $v2, $v2, $v2
+    vnor $v3, $v3, $v3
+    vmudl $v4, $v0, $v31[1]                     ; c / 2
+    vmudl $v5, $v1, $v31[1]
+    vmudl $v6, $v2, $v31[1]
+    vmudl $v7, $v3, $v31[1]
+    vmudl $v0, $v0, $v31[0]                     ; c (the slope falls off)
+    vmudl $v1, $v1, $v31[0]
+    vmudl $v2, $v2, $v31[0]
+    vmudl $v3, $v3, $v31[0]
+    vadd $v8, $v0, $v31[2]                      ; c - $800
+    vadd $v9, $v1, $v31[2]
+    vadd $v10, $v2, $v31[2]
+    vadd $v11, $v3, $v31[2]
+    vadd $v12, $v0, $v31[3]                     ; c - $1000
+    vadd $v13, $v1, $v31[3]
+    vadd $v14, $v2, $v31[3]
+    vadd $v15, $v3, $v31[3]
+    vadd $v16, $v0, $v31[4]                     ; c - $1800
+    vadd $v17, $v1, $v31[4]
+    vadd $v18, $v2, $v31[4]
+    vadd $v19, $v3, $v31[4]
+    vadd $v0, $v0, $v31[5]                      ; c - $2000
+    vadd $v1, $v1, $v31[5]
+    vadd $v2, $v2, $v31[5]
+    vadd $v3, $v3, $v31[5]
+    vadd $v12, $v12, $v12                       ; x 2
+    vadd $v13, $v13, $v13
+    vadd $v14, $v14, $v14
+    vadd $v15, $v15, $v15
+    vmudh $v16, $v16, $v31[6]                   ; x 4
+    vmudh $v17, $v17, $v31[6]
+    vmudh $v18, $v18, $v31[6]
+    vmudh $v19, $v19, $v31[6]
+    vmudh $v0, $v0, $v31[7]                     ; x 8, held at 32,767
+    vmudh $v1, $v1, $v31[7]
+    vmudh $v2, $v2, $v31[7]
+    vmudh $v3, $v3, $v31[7]
+    vge $v4, $v4, $v8
+    vge $v5, $v5, $v9
+    vge $v6, $v6, $v10
+    vge $v7, $v7, $v11
+    vge $v12, $v12, $v16
+    vge $v13, $v13, $v17
+    vge $v14, $v14, $v18
+    vge $v15, $v15, $v19
+    vge $v4, $v4, $v0
+    vge $v5, $v5, $v1
+    vge $v6, $v6, $v2
+    vge $v7, $v7, $v3
+    vge $v4, $v4, $v12
+    vge $v5, $v5, $v13
+    vge $v6, $v6, $v14
+    vge $v7, $v7, $v15
+    vlt $v4, $v4, $v30[2]                       ; at most 32,766
+    vlt $v5, $v5, $v30[2]
+    vlt $v6, $v6, $v30[2]
+    vlt $v7, $v7, $v30[2]
+    vsub $v8, $v4, $v30[0]                      ; how far from the floor
+    vsub $v9, $v5, $v30[0]
+    vsub $v10, $v6, $v30[0]
+    vsub $v11, $v7, $v30[0]
+    vabs $v8, $v8, $v8
+    vabs $v9, $v9, $v9
+    vabs $v10, $v10, $v10
+    vabs $v11, $v11, $v11
+    vge $v12, $v8, $v30[1]                      ; far enough: a thing. Else the floor, 32,767
+    vmrg $v4, $v4, $v30[3]
+    vge $v13, $v9, $v30[1]
+    vmrg $v5, $v5, $v30[3]
+    vge $v14, $v10, $v30[1]
+    vmrg $v6, $v6, $v30[3]
+    vge $v15, $v11, $v30[1]
+    vmrg $v7, $v7, $v30[3]
+    addiu a4, a4, -1
+    sqv $v4[0], 0(a1)
+    sqv $v5[0], 16(a1)
+    sqv $v6[0], 32(a1)
+    sqv $v7[0], 48(a1)
+    bne a4, zero, rfd_make
+    addiu a1, a1, 64
+
+    addiu a3, s3, 1                             ; the next row's numbers, behind its words
+    slti at, a3, 120
+    beq at, zero, rfd_out
+    andi a3, a3, 1
+    sll a3, a3, 3
+    addiu k0, a3, global_rspq_scratch+1920
+    addiu k1, s2, 32
+    jal rspqk_dma_in_async
+    addiu v0, zero, 7
+rfd_out:
+    sll k0, s4, 8 : sll at, s4, 6 : addu k0, k0, at
+    addiu k0, k0, global_rspq_scratch+1280
+    addu k1, s1, zero
+    jal rspqk_dma_out                           ; waited: the next row and its numbers are here too
+    addiu v0, zero, 319
+    addiu s0, s0, 1280
+    addiu s1, s1, 320
+    addiu s2, s2, 32
+    addiu s3, s3, 1
+    slti at, s3, 120
+    bne at, zero, rfd_row
+    nop
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2540(zero)       ; ... and at the end
+    addiu k0, zero, global_rspq_scratch+2536
+    lw k1, global_rspqarg+12(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 7
+    lw s4, global_rspq_scratch+2516(zero)
+    lw s3, global_rspq_scratch+2512(zero)
+    lw s2, global_rspq_scratch+2508(zero)
+    lw s1, global_rspq_scratch+2504(zero)
+    lw s0, global_rspq_scratch+2500(zero)
+    lw ra, global_rspq_scratch+2496(zero)
+    jr ra
+    nop
+.data
+.align 16
+rf_k_depth:
+    .half 0x4000, 0x2000, 0xF800, 0xF000, 0xE800, 0xE000, 4, 8
+    .half 0, 0, 0x7FFE, 0x7FFF, 0, 0, 0, 0
+.text
+  EndASM
+EndProcedure
+
+; RfMarch: RspqArg 0 the picture of U, 1 the hits (160 x 120 x 16), 2 the rows' numbers, 3 the first row to do, 4 the clocks,
+; 5 seven vectors of constants (rows_march in reflections.n64).
+; Row after row to the 119th. THE HITS: the U of what each pixel's ray met, -1: nothing.
+; ONE STEP for a whole row of rays: k steps up from row y the rays are at row y - k x rows, their U is u, and pixel x's ray has gone to
+; x + (x - 80) x spread x k. Eight neighbours are taken from one place, moved by what their middle moved: they are never more than
+; two pixels off. A thing at U is hit when      u - before <= U < u + behind
+; ("behind" reaches back over the last step: what the ray passed through since then). Of several hits the greatest U is the first
+; one on the ray's way, for a ray going away only loses U. The sky is U = 0, and a ray that comes to the far plane meets it.
+; Twenty vectors hold the row's hits all through; a step's rows are loaded in turn into two places, each with a frame of 32,767 (no
+; hit) on both sides for the rays that have left the picture sideways.
+; SCRATCH: 0 and 352 a row of U, 16 bytes of frame before and behind each; 704 the row's numbers; 736 where each eight are read from;
+; 784 two rows of hits, 320 bytes each; 1424 the constants.
+#RSP_SEGMENT_RfMarch = #RF_SEG_MARCH
+ProcedureNaked RfMarch()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2496(zero)
+    sw s0, global_rspq_scratch+2500(zero)
+    sw s1, global_rspq_scratch+2504(zero)
+    sw s2, global_rspq_scratch+2508(zero)
+    sw s3, global_rspq_scratch+2512(zero)
+    sw s4, global_rspq_scratch+2516(zero)
+    sw s5, global_rspq_scratch+2520(zero)
+    sw s6, global_rspq_scratch+2524(zero)
+    sw s7, global_rspq_scratch+2528(zero)
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2536(zero)       ; the clock at the start
+    addiu k0, zero, global_rspq_scratch+1424
+    lw k1, global_rspqarg+20(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 111
+    addiu a0, zero, global_rspq_scratch+1424
+    lqv $v28[0], 0(a0)                          ; 0 the least U, 1 the end, 2 the spread, 3 the place, 4 -8, 5 160, 6 -1, 7 32,767
+    vsub $v1, $v1, $v1
+    addiu t0, zero, global_rspq_scratch
+    vor $v0, $v1, $v28[7]
+    sqv $v0[0], 0(t0)                           ; the frames
+    sqv $v0[0], 336(t0)
+    sqv $v0[0], 352(t0)
+    sqv $v0[0], 688(t0)
+    addiu t0, t0, 736                           ; t0: where each eight are read from
+    addiu t1, a0, 16                            ; t1: the constants of the places
+    lw s0, global_rspqarg+0(zero)
+    lw s3, global_rspqarg+12(zero)              ; the row
+    lw s1, global_rspqarg+4(zero)
+    lw s2, global_rspqarg+8(zero)
+    sll at, s3, 5 : addu s2, s2, at             ; its numbers
+    sll at, s3, 8 : addu s1, s1, at : sll at, s3, 6 : addu s1, s1, at      ; its hits
+rfm_row:
+    addiu k0, zero, global_rspq_scratch+704
+    addu k1, s2, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 31
+    lhu s4, global_rspq_scratch+710(zero)       ; steps
+    beq s4, zero, rfm_next
+    lhu a0, global_rspq_scratch+708(zero)       ; rows a step
+    lhu a1, global_rspq_scratch+704(zero)
+    lw s5, global_rspq_scratch+712(zero)        ; U lost a step
+    lh t2, global_rspq_scratch+718(zero)        ; before
+    lh t3, global_rspq_scratch+716(zero)        ; behind
+    lh t8, global_rspq_scratch+720(zero)        ; spread a step
+    sll s6, a1, 16                              ; u, 16.16
+    addu t9, zero, zero                         ; the spread
+    sll at, a0, 8 : sll a0, a0, 6 : addu a0, a0, at       ; bytes a step
+    sll at, s3, 8 : sll a1, s3, 6 : addu a1, a1, at
+    addu a1, a1, s0
+    subu a1, a1, a0                             ; the first step's row
+    vor $v8, $v1, $v28[6]                      ; nothing hit
+    vor $v9, $v1, $v28[6]
+    vor $v10, $v1, $v28[6]
+    vor $v11, $v1, $v28[6]
+    vor $v12, $v1, $v28[6]
+    vor $v13, $v1, $v28[6]
+    vor $v14, $v1, $v28[6]
+    vor $v15, $v1, $v28[6]
+    vor $v16, $v1, $v28[6]
+    vor $v17, $v1, $v28[6]
+    vor $v18, $v1, $v28[6]
+    vor $v19, $v1, $v28[6]
+    vor $v20, $v1, $v28[6]
+    vor $v21, $v1, $v28[6]
+    vor $v22, $v1, $v28[6]
+    vor $v23, $v1, $v28[6]
+    vor $v24, $v1, $v28[6]
+    vor $v25, $v1, $v28[6]
+    vor $v26, $v1, $v28[6]
+    vor $v27, $v1, $v28[6]
+    addu s7, zero, zero                         ; the place in use: 0 or 352
+    addiu k0, zero, global_rspq_scratch+16
+    addu k1, a1, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+rfm_step:
+    subu s6, s6, s5                             ; the ray's U here
+    addu t9, t9, t8
+    sra a2, s6, 16
+    addu a3, a2, t3                             ; the end
+    slti at, a3, 0x7FFE
+    bne at, zero, rfm_held
+    subu a2, a2, t2                             ; (delay slot) the least
+    addiu a3, zero, 0x7FFE
+rfm_held:
+    mtc2 a2, $v28[0]
+    mtc2 a3, $v28[2]
+    mtc2 t9, $v28[4]
+    addiu at, s7, global_rspq_scratch+16
+    mtc2 at, $v28[6]
+    lqv $v0[0], 0(t1)             ; where the twenty eights' middles are from the picture's, x 4
+    lqv $v1[0], 16(t1)
+    lqv $v2[0], 32(t1)
+    lqv $v3[0], 48(t1)             ; and their first pixels
+    lqv $v4[0], 64(t1)
+    lqv $v5[0], 80(t1)
+    addiu s4, s4, -1
+    vmulf $v0, $v0, $v28[2]
+    vmulf $v1, $v1, $v28[2]
+    vmulf $v2, $v2, $v28[2]
+    beq s4, zero, rfm_alone                     ; the last step: no row to send for
+    subu a1, a1, a0                             ; (delay slot) the next step's row
+    xori at, s7, 352
+    addiu k0, at, global_rspq_scratch+16
+    addu k1, a1, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+rfm_alone:
+    vadd $v0, $v0, $v3
+    vadd $v1, $v1, $v4
+    vadd $v2, $v2, $v5
+    vge $v0, $v0, $v28[4]                       ; not further out than the frame
+    vge $v1, $v1, $v28[4]
+    vge $v2, $v2, $v28[4]
+    vlt $v0, $v0, $v28[5]
+    vlt $v1, $v1, $v28[5]
+    vlt $v2, $v2, $v28[5]
+    vadd $v0, $v0, $v0                          ; bytes
+    vadd $v1, $v1, $v1
+    vadd $v2, $v2, $v2
+    vadd $v0, $v0, $v28[3]
+    vadd $v1, $v1, $v28[3]
+    vadd $v2, $v2, $v28[3]
+    sqv $v0[0], 0(t0)
+    sqv $v1[0], 16(t0)
+    sqv $v2[0], 32(t0)
+    bne s4, zero, rfm_full
+    nop
+    jal rspqk_dma_idle                          ; this step's row is the last one sent for
+    nop
+rfm_full:
+    mfc0 at, $5                                 ; one waits: this step's row is still coming
+    bne at, zero, rfm_full
+    nop
+    lhu a4, 0(t0)
+    lhu a5, 2(t0)
+    lhu a6, 4(t0)
+    lhu a7, 6(t0)
+    lqv $v0[0], 0(a4)
+    lrv $v0[0], 16(a4)
+    lqv $v1[0], 0(a5)
+    lrv $v1[0], 16(a5)
+    lqv $v2[0], 0(a6)
+    lrv $v2[0], 16(a6)
+    lqv $v3[0], 0(a7)
+    lrv $v3[0], 16(a7)
+    ; pixels 0 to 31, and the next ones on their way
+    vge $v4, $v0, $v28[0]
+    lhu a4, 8(t0)
+    vmrg $v4, $v0, $v28[6]
+    lhu a5, 10(t0)
+    vge $v5, $v1, $v28[0]
+    lhu a6, 12(t0)
+    vmrg $v5, $v1, $v28[6]
+    lhu a7, 14(t0)
+    vge $v6, $v2, $v28[0]
+    lqv $v0[0], 0(a4)
+    vmrg $v6, $v2, $v28[6]
+    lrv $v0[0], 16(a4)
+    vge $v7, $v3, $v28[0]
+    lqv $v1[0], 0(a5)
+    vmrg $v7, $v3, $v28[6]
+    lrv $v1[0], 16(a5)
+    vlt $v4, $v4, $v28[1]
+    lqv $v2[0], 0(a6)
+    vmrg $v4, $v4, $v28[6]
+    lrv $v2[0], 16(a6)
+    vlt $v5, $v5, $v28[1]
+    lqv $v3[0], 0(a7)
+    vmrg $v5, $v5, $v28[6]
+    lrv $v3[0], 16(a7)
+    vlt $v6, $v6, $v28[1]
+    vmrg $v6, $v6, $v28[6]
+    vlt $v7, $v7, $v28[1]
+    vmrg $v7, $v7, $v28[6]
+    vge $v8, $v8, $v4
+    vge $v9, $v9, $v5
+    vge $v10, $v10, $v6
+    vge $v11, $v11, $v7
+    ; pixels 32 to 63, and the next ones on their way
+    vge $v4, $v0, $v28[0]
+    lhu a4, 16(t0)
+    vmrg $v4, $v0, $v28[6]
+    lhu a5, 18(t0)
+    vge $v5, $v1, $v28[0]
+    lhu a6, 20(t0)
+    vmrg $v5, $v1, $v28[6]
+    lhu a7, 22(t0)
+    vge $v6, $v2, $v28[0]
+    lqv $v0[0], 0(a4)
+    vmrg $v6, $v2, $v28[6]
+    lrv $v0[0], 16(a4)
+    vge $v7, $v3, $v28[0]
+    lqv $v1[0], 0(a5)
+    vmrg $v7, $v3, $v28[6]
+    lrv $v1[0], 16(a5)
+    vlt $v4, $v4, $v28[1]
+    lqv $v2[0], 0(a6)
+    vmrg $v4, $v4, $v28[6]
+    lrv $v2[0], 16(a6)
+    vlt $v5, $v5, $v28[1]
+    lqv $v3[0], 0(a7)
+    vmrg $v5, $v5, $v28[6]
+    lrv $v3[0], 16(a7)
+    vlt $v6, $v6, $v28[1]
+    vmrg $v6, $v6, $v28[6]
+    vlt $v7, $v7, $v28[1]
+    vmrg $v7, $v7, $v28[6]
+    vge $v12, $v12, $v4
+    vge $v13, $v13, $v5
+    vge $v14, $v14, $v6
+    vge $v15, $v15, $v7
+    ; pixels 64 to 95, and the next ones on their way
+    vge $v4, $v0, $v28[0]
+    lhu a4, 24(t0)
+    vmrg $v4, $v0, $v28[6]
+    lhu a5, 26(t0)
+    vge $v5, $v1, $v28[0]
+    lhu a6, 28(t0)
+    vmrg $v5, $v1, $v28[6]
+    lhu a7, 30(t0)
+    vge $v6, $v2, $v28[0]
+    lqv $v0[0], 0(a4)
+    vmrg $v6, $v2, $v28[6]
+    lrv $v0[0], 16(a4)
+    vge $v7, $v3, $v28[0]
+    lqv $v1[0], 0(a5)
+    vmrg $v7, $v3, $v28[6]
+    lrv $v1[0], 16(a5)
+    vlt $v4, $v4, $v28[1]
+    lqv $v2[0], 0(a6)
+    vmrg $v4, $v4, $v28[6]
+    lrv $v2[0], 16(a6)
+    vlt $v5, $v5, $v28[1]
+    lqv $v3[0], 0(a7)
+    vmrg $v5, $v5, $v28[6]
+    lrv $v3[0], 16(a7)
+    vlt $v6, $v6, $v28[1]
+    vmrg $v6, $v6, $v28[6]
+    vlt $v7, $v7, $v28[1]
+    vmrg $v7, $v7, $v28[6]
+    vge $v16, $v16, $v4
+    vge $v17, $v17, $v5
+    vge $v18, $v18, $v6
+    vge $v19, $v19, $v7
+    ; pixels 96 to 127, and the next ones on their way
+    vge $v4, $v0, $v28[0]
+    lhu a4, 32(t0)
+    vmrg $v4, $v0, $v28[6]
+    lhu a5, 34(t0)
+    vge $v5, $v1, $v28[0]
+    lhu a6, 36(t0)
+    vmrg $v5, $v1, $v28[6]
+    lhu a7, 38(t0)
+    vge $v6, $v2, $v28[0]
+    lqv $v0[0], 0(a4)
+    vmrg $v6, $v2, $v28[6]
+    lrv $v0[0], 16(a4)
+    vge $v7, $v3, $v28[0]
+    lqv $v1[0], 0(a5)
+    vmrg $v7, $v3, $v28[6]
+    lrv $v1[0], 16(a5)
+    vlt $v4, $v4, $v28[1]
+    lqv $v2[0], 0(a6)
+    vmrg $v4, $v4, $v28[6]
+    lrv $v2[0], 16(a6)
+    vlt $v5, $v5, $v28[1]
+    lqv $v3[0], 0(a7)
+    vmrg $v5, $v5, $v28[6]
+    lrv $v3[0], 16(a7)
+    vlt $v6, $v6, $v28[1]
+    vmrg $v6, $v6, $v28[6]
+    vlt $v7, $v7, $v28[1]
+    vmrg $v7, $v7, $v28[6]
+    vge $v20, $v20, $v4
+    vge $v21, $v21, $v5
+    vge $v22, $v22, $v6
+    vge $v23, $v23, $v7
+    ; pixels 128 to 159
+    vge $v4, $v0, $v28[0]
+    vmrg $v4, $v0, $v28[6]
+    vge $v5, $v1, $v28[0]
+    vmrg $v5, $v1, $v28[6]
+    vge $v6, $v2, $v28[0]
+    vmrg $v6, $v2, $v28[6]
+    vge $v7, $v3, $v28[0]
+    vmrg $v7, $v3, $v28[6]
+    vlt $v4, $v4, $v28[1]
+    vmrg $v4, $v4, $v28[6]
+    vlt $v5, $v5, $v28[1]
+    vmrg $v5, $v5, $v28[6]
+    vlt $v6, $v6, $v28[1]
+    vmrg $v6, $v6, $v28[6]
+    vlt $v7, $v7, $v28[1]
+    vmrg $v7, $v7, $v28[6]
+    vge $v24, $v24, $v4
+    vge $v25, $v25, $v5
+    vge $v26, $v26, $v6
+    vge $v27, $v27, $v7
+    bne s4, zero, rfm_step
+    xori s7, s7, 352                            ; (delay slot)
+
+    andi a0, s3, 1
+    sll k0, a0, 8 : sll at, a0, 6 : addu k0, k0, at
+    addiu k0, k0, global_rspq_scratch+784
+    sqv $v8[0], 0(k0)
+    sqv $v9[0], 16(k0)
+    sqv $v10[0], 32(k0)
+    sqv $v11[0], 48(k0)
+    sqv $v12[0], 64(k0)
+    sqv $v13[0], 80(k0)
+    sqv $v14[0], 96(k0)
+    sqv $v15[0], 112(k0)
+    sqv $v16[0], 128(k0)
+    sqv $v17[0], 144(k0)
+    sqv $v18[0], 160(k0)
+    sqv $v19[0], 176(k0)
+    sqv $v20[0], 192(k0)
+    sqv $v21[0], 208(k0)
+    sqv $v22[0], 224(k0)
+    sqv $v23[0], 240(k0)
+    sqv $v24[0], 256(k0)
+    sqv $v25[0], 272(k0)
+    sqv $v26[0], 288(k0)
+    sqv $v27[0], 304(k0)
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 319
+rfm_next:
+    addiu s1, s1, 320
+    addiu s2, s2, 32
+    addiu s3, s3, 1
+    slti at, s3, 120
+    bne at, zero, rfm_row
+    vsub $v1, $v1, $v1                          ; (delay slot) 0
+    jal rspqk_dma_idle
+    nop
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2540(zero)       ; ... and at the end
+    addiu k0, zero, global_rspq_scratch+2536
+    lw k1, global_rspqarg+16(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 7
+    lw s7, global_rspq_scratch+2528(zero)
+    lw s6, global_rspq_scratch+2524(zero)
+    lw s5, global_rspq_scratch+2520(zero)
+    lw s4, global_rspq_scratch+2516(zero)
+    lw s3, global_rspq_scratch+2512(zero)
+    lw s2, global_rspq_scratch+2508(zero)
+    lw s1, global_rspq_scratch+2504(zero)
+    lw s0, global_rspq_scratch+2500(zero)
+    lw ra, global_rspq_scratch+2496(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+; RfResolve: RspqArg 0 the numbers below. Row after row: from each hit the place in the picture, how strong, the colour from there.
+; THE NUMBERS, 64 bytes: words: 0 the picture of U, 4 the hits, 8 the wet picture, 12 the rows' numbers, 16 the half-size colour picture,
+; with a blurred one of the same size behind it, 20 the reflections (160 x 120 x 16), 24 their strength (160 x 120 bytes), 28 the first row,
+; 32 the mode: 0 the reflections, between them the last colour carried on so that the RDP's filter finds no black edge; 1 the same with
+; black between; 2 what became of each ray, 36 where the clocks go; halves: 40 the water's level, 42 the damp stone's part of the
+; strength, x 32,768, 44 the rest of it.
+; Behind them five vectors of constants (rows_resolve in reflections.n64).
+; THE WET PICTURE, 160 x 120, 32 bits: red how high the ground lies, green and blue how the stone's grain leans, 132 is level.
+;   wet      = (level - height) x 8 / 255 + 1 / 2, 0 to 1: 1 is a puddle, 0 the damp stone, a short slope between
+;   rows     = (floor's U - hit's U) x rows a U: how far up the picture the hit is
+;   x, y     = x + (x - 80) x spread x rows,  row - rows, both moved by the grain: more on stone than in a puddle, and more the
+;              further the ray went. So a thing is mirrored sharp where it stands on the ground and frays out away from there
+;   strength = the angle's x (damp + (1 - damp) x wet) x fades: over the last ten rows under the picture's top and ten pixels from its
+;              sides, where the rays leave the picture; and 0 where nothing was hit
+; A puddle's colour comes from the picture, a stone's from the blurred one behind it.
+; THE COLOURS lie all over the memory: a transfer of 8 bytes each, 4 pixels, and none when the pixel before had the same 8. The SP takes
+; one running and one waiting, so the next pixel's address is worked out while they run.
+; SCRATCH: 0 the numbers; 64 the row's; 96 its U, 416 its hits, 736 its wet picture, then, over those three, 160 places of 8 bytes for the
+; colours; 1376 each pixel's address (a number of pixels, 0: none), 1696 the row's colours, 2016 its strengths, 2176 32 bytes, 2208 the constants.
+#RSP_SEGMENT_RfResolve = #RF_SEG_RESOLVE
+ProcedureNaked RfResolve()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2496(zero)
+    sw s0, global_rspq_scratch+2500(zero)
+    sw s1, global_rspq_scratch+2504(zero)
+    sw s2, global_rspq_scratch+2508(zero)
+    sw s3, global_rspq_scratch+2512(zero)
+    sw s4, global_rspq_scratch+2516(zero)
+    sw s5, global_rspq_scratch+2520(zero)
+    sw s6, global_rspq_scratch+2524(zero)
+    sw s7, global_rspq_scratch+2528(zero)
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2536(zero)       ; the clock at the start
+    addiu k0, zero, global_rspq_scratch
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 63
+    lw s3, global_rspq_scratch+28(zero)         ; the row
+    lw s0, global_rspq_scratch+0(zero)
+    lw s1, global_rspq_scratch+4(zero)
+    lw s2, global_rspq_scratch+8(zero)
+    lw s4, global_rspq_scratch+12(zero)
+    lw s5, global_rspq_scratch+20(zero)
+    lw s6, global_rspq_scratch+24(zero)
+    lw s7, global_rspq_scratch+16(zero)
+    sll a0, s3, 5
+    addu s4, s4, a0                             ; row x 32
+    sll a1, a0, 2
+    addu s6, s6, a0
+    addu s6, s6, a1                             ; row x 160
+    addu a0, a0, a1
+    sll a0, a0, 1
+    addu s0, s0, a0                             ; row x 320
+    addu s1, s1, a0
+    addu s5, s5, a0
+    sll a0, a0, 1
+    addu s2, s2, a0                             ; row x 640
+    addiu k0, zero, global_rspq_scratch+2208
+    lw k1, global_rspqarg+0(zero)
+    addiu k1, k1, 64
+    jal rspqk_dma_in
+    addiu v0, zero, 79
+    addiu a0, zero, global_rspq_scratch+2208
+    lqv $v31[0], 0(a0)
+    lqv $v30[0], 16(a0)
+    lqv $v25[0], 32(a0)
+    vsub $v28, $v28, $v28                       ; 0
+    addiu a1, zero, global_rspq_scratch+40
+    lsv $v29[10], 0(a1)                         ; the level
+    lsv $v29[12], 2(a1)                         ; damp
+    lsv $v29[14], 4(a1)                         ; the rest
+    vor $v21, $v28, $v30[6]                     ; 32,767
+    vor $v19, $v28, $v30[0]                     ; 159
+    vor $v18, $v28, $v25[0]                     ; a hit's colour in mode 2
+    vor $v22, $v28, $v29[5]
+rfr_row:
+    addiu k0, zero, global_rspq_scratch+64
+    addu k1, s4, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 31
+    addiu k0, zero, global_rspq_scratch+96
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+    addiu k0, zero, global_rspq_scratch+416
+    addu k1, s1, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+    addiu k0, zero, global_rspq_scratch+736
+    addu k1, s2, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 639
+    lhu a0, global_rspq_scratch+70(zero)
+    addiu a1, zero, global_rspq_scratch+1696    ; colours
+    addiu a2, zero, global_rspq_scratch+2016    ; strengths
+    bne a0, zero, rfr_floor
+    addiu a3, zero, 20
+rfr_blank:                                      ; no floor in this row: nothing
+    sqv $v28[0], 0(a1)
+    sdv $v28[0], 0(a2)
+    addiu a3, a3, -1
+    addiu a1, a1, 16
+    bne a3, zero, rfr_blank
+    addiu a2, a2, 8
+    j rfr_out
+    nop
+rfr_floor:
+    addiu a0, zero, global_rspq_scratch+64
+    lsv $v29[0], 0(a0)                          ; the floor's U
+    lsv $v29[2], 18(a0)                         ; rows a U
+    lsv $v29[4], 20(a0)                         ; spread a row
+    lsv $v29[6], 22(a0)                         ; the angle's strength
+    mtc2 s3, $v29[8]
+    addiu a4, zero, global_rspq_scratch+2256
+    lqv $v27[0], 0(a4)                          ; x: 0 to 7
+    lqv $v26[0], 16(a4)                         ; (x - 80) x 4
+    vor $v24, $v28, $v29[0]
+    vor $v20, $v28, $v29[4]
+    addiu a4, zero, global_rspq_scratch+96
+    addiu a5, zero, global_rspq_scratch+736
+    addiu a6, zero, global_rspq_scratch+1376
+    addiu a7, zero, global_rspq_scratch+2176
+rfr_eight:
+    lqv $v0[0], 0(a4)                           ; U
+    lqv $v1[0], 320(a4)                         ; the hit's
+    lqv $v2[0], 0(a5)                           ; the wet picture: red green, blue alpha, four pixels
+    lqv $v3[0], 16(a5)                          ; and four more
+    vsub $v4, $v24, $v1                         ; the floor's U less the hit's
+    ssv $v2[0], 0(a7)                           ; side by side: eight red greens, eight blue alphas
+    ssv $v2[4], 2(a7)
+    ssv $v2[8], 4(a7)
+    vge $v4, $v4, $v28
+    ssv $v2[12], 6(a7)
+    ssv $v3[0], 8(a7)
+    ssv $v3[4], 10(a7)
+    ssv $v3[8], 12(a7)
+    vmudl $v4, $v4, $v29[1]                     ; rows x 8
+    ssv $v3[12], 14(a7)
+    ssv $v2[2], 16(a7)
+    ssv $v2[6], 18(a7)
+    ssv $v2[10], 20(a7)
+    vmudh $v5, $v4, $v31[0]
+    ssv $v2[14], 22(a7)
+    vlt $v6, $v4, $v25[4]                       ; for the grain at most 40 rows
+    ssv $v3[2], 24(a7)
+    vmulf $v11, $v4, $v31[3]                    ; rows
+    ssv $v3[6], 26(a7)
+    ssv $v3[10], 28(a7)
+    vmulf $v5, $v5, $v29[2]                     ; the spread, x 8,192
+    ssv $v3[14], 30(a7)
+    lqv $v2[0], 0(a7)
+    lqv $v3[0], 16(a7)
+    vsub $v11, $v20, $v11                       ; the hit's row
+    vmulf $v5, $v26, $v5                        ; sideways
+    vmudl $v7, $v2, $v30[4]                     ; red: the height
+    vand $v9, $v2, $v30[3]                      ; green
+    vmudl $v10, $v3, $v30[4]                    ; blue
+    vadd $v5, $v5, $v27                         ; the hit's x
+    vsub $v7, $v22, $v7
+    vsub $v9, $v9, $v30[5]
+    vsub $v10, $v10, $v30[5]
+    vmudh $v7, $v7, $v31[4]
+    vmudh $v9, $v9, $v31[1]
+    vmudh $v10, $v10, $v31[2]
+    vadd $v7, $v7, $v31[5]
+    vge $v7, $v7, $v28                          ; wet
+    vmulf $v8, $v7, $v31[6]
+    vmulf $v14, $v7, $v29[7]
+    vsub $v8, $v21, $v8                         ; rough
+    vadd $v14, $v14, $v29[6]
+    vmulf $v6, $v6, $v8
+    vmulf $v14, $v14, $v29[3]                   ; the strength without the fades
+    vmulf $v9, $v9, $v6
+    vmulf $v10, $v10, $v6
+    vadd $v5, $v5, $v9                          ; moved by the grain
+    vadd $v11, $v11, $v10
+    vsub $v13, $v19, $v5                        ; 159 - x
+    vmudh $v12, $v11, $v31[7]                   ; the fade under the top
+    vmudh $v15, $v11, $v30[1]                   ; row x 160
+    vlt $v13, $v13, $v5
+    vge $v12, $v12, $v28
+    vadd $v15, $v15, $v5
+    vmudh $v13, $v13, $v31[7]                   ; the fade at the sides
+    vge $v13, $v13, $v28
+    vmulf $v12, $v12, $v13
+    vge $v17, $v1, $v25[3]                      ; beyond the last house: the sky
+    vmrg $v17, $v18, $v25[1]
+    vge $v13, $v1, $v28                         ; nothing hit
+    vmrg $v12, $v12, $v28
+    vge $v13, $v0, $v30[6]                      ; floor?
+    vmrg $v12, $v12, $v28
+    vge $v16, $v7, $v31[5]                      ; a puddle: the picture; stone: the blurred one
+    vmrg $v16, $v28, $v30[2]
+    vmulf $v14, $v14, $v12
+    vlt $v13, $v28, $v12
+    vmrg $v15, $v15, $v28                       ; the hit's place in the picture, 0: none
+    vmrg $v16, $v16, $v28
+    vmrg $v17, $v17, $v25[2]                    ; mode 2: a ray that failed
+    suv $v14[0], 0(a2)                          ; (delay of four over)
+    vaddc $v15, $v15, $v16
+    vge $v13, $v0, $v30[6]
+    vmrg $v17, $v17, $v28                       ; mode 2: not floor
+    vadd $v27, $v27, $v30[7]
+    sqv $v15[0], 0(a6)
+    vadd $v26, $v26, $v31[0]
+    sqv $v17[0], 0(a1)
+    addiu a3, a3, -1
+    addiu a4, a4, 16
+    addiu a5, a5, 32
+    addiu a6, a6, 16
+    addiu a1, a1, 16
+    bne a3, zero, rfr_eight
+    addiu a2, a2, 8
+
+    lw a0, global_rspq_scratch+32(zero)         ; the mode
+    addiu at, zero, 2
+    beq a0, at, rfr_out                         ; what became of the rays: those colours are there already
+    addiu a4, zero, global_rspq_scratch+1376    ; the pixels' addresses
+    addiu a5, zero, global_rspq_scratch+88      ; the place for their 8 bytes, less 8
+    addu a6, zero, zero                         ; the 8 bytes sent for last
+    addiu a7, a4, 320
+    addiu v1, zero, 7
+    addiu t8, zero, -8
+rfr_send:
+    lhu t0, 0(a4)
+    beq t0, zero, rfr_sent
+    addiu a4, a4, 2
+    sll t1, t0, 1
+    addu t1, t1, s7
+    and t2, t1, t8                              ; its 8 bytes
+    beq t2, a6, rfr_same
+    andi t3, t1, 6
+    addiu a5, a5, 8
+rfr_full:
+    mfc0 at, $5
+    bne at, zero, rfr_full
+    addu a6, t2, zero
+    mtc0 a5, $0
+    mtc0 t2, $1
+    mtc0 v1, $2
+rfr_same:
+    or t3, t3, a5
+    sh t3, -2(a4)
+rfr_sent:
+    bne a4, a7, rfr_send
+    nop
+    addiu a4, zero, global_rspq_scratch+1376
+    addiu a5, zero, global_rspq_scratch+1696
+    addu t9, zero, zero                         ; the colour carried on
+    jal rspqk_dma_idle
+    nop
+rfr_take:
+    lhu t0, 0(a4)
+    addiu a4, a4, 2
+    beq t0, zero, rfr_none
+    addiu a5, a5, 2
+    lhu t9, 0(t0)
+    bne a4, a7, rfr_take
+    sh t9, -2(a5)
+    j rfr_out
+    nop
+rfr_none:
+    beq a0, zero, rfr_carry
+    nop
+    addu t9, zero, zero
+rfr_carry:
+    bne a4, a7, rfr_take
+    sh t9, -2(a5)
+rfr_out:
+    addiu k0, zero, global_rspq_scratch+1696
+    addu k1, s5, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 319
+    addiu k0, zero, global_rspq_scratch+2016
+    addu k1, s6, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+    addiu s0, s0, 320
+    addiu s1, s1, 320
+    addiu s2, s2, 640
+    addiu s3, s3, 1
+    addiu s4, s4, 32
+    addiu s5, s5, 320
+    slti at, s3, 120
+    bne at, zero, rfr_row
+    addiu s6, s6, 160
+    jal rspqk_dma_idle
+    nop
+    mfc0 at, $12
+    sw at, global_rspq_scratch+2540(zero)       ; ... and at the end
+    addiu k0, zero, global_rspq_scratch+2536
+    lw k1, global_rspq_scratch+36(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 7
+    lw s7, global_rspq_scratch+2528(zero)
+    lw s6, global_rspq_scratch+2524(zero)
+    lw s5, global_rspq_scratch+2520(zero)
+    lw s4, global_rspq_scratch+2516(zero)
+    lw s3, global_rspq_scratch+2512(zero)
+    lw s2, global_rspq_scratch+2508(zero)
+    lw s1, global_rspq_scratch+2504(zero)
+    lw s0, global_rspq_scratch+2500(zero)
+    lw ra, global_rspq_scratch+2496(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
