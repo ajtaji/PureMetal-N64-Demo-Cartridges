@@ -1,0 +1,10 @@
+; ======================================================================
+;  sm_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#SM_CMD_RESOLVE = 48              ; SmResolve
+#SM_CMD_BLUR = 49                 ; SmBlur
+#SM_CMD_STAMP = 50                ; SmStamp
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2 and 3 are free.
+#SM_SEG_RESOLVE = 1
+#SM_SEG_BLUR = 2

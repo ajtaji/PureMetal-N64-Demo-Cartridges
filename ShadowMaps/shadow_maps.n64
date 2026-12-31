@@ -1,0 +1,729 @@
+; ======================================================================
+;  shadow_maps.n64 - PureMetal tech demo: depth-compared shadow maps (Nintendo 64)
+; ======================================================================
+;  WHAT IT IS. The court of a cloister at night. A lantern swings on its chain and everything it shines on throws a shadow that swings
+;  with it: the columns, the statue, the well, the turning wheel, each on the ground, on the others and on itself. It runs in 4 MB.
+;
+;  CREDITS. Shadow maps: Lance Williams, "Casting Curved Shadows on Curved Surfaces", 1978. The softened comparison: William Reeves,
+;  David Salesin and Robert Cook, "Rendering Antialiased Shadows with Depth Maps", 1987. Realtime shadows on the N64: n64graphicsdemo
+;  by James Lambert, 2021 (README.md, Earlier work). The font: Lato (OFL.txt). No code of any of them is used.
+;
+;  HOW IT WORKS, a picture:
+;    1. the RDP draws the court, 320 x 216, lit as if nothing stood in the lantern's way
+;    2. the RDP draws what casts a shadow once more from the lantern's own place, 160 x 160: only the depths of it are used, the MAP.
+;       The ground and the outer walls are not in it: nothing lies behind them
+;    3. beside both the CPU writes this picture's lines and makes the next picture ready
+;    4. the RSP takes every second pixel of every second line: from its depth its place in the court, from that its place in the map,
+;       and there it looks whether something else is nearer to the lantern (sm_rsp.n64rsp)
+;    5. the RSP softens the answers, but not across the edge of a thing
+;    6. the RDP lays night blue over the picture where the light does not arrive, smoothed to the full size (sm_engine.n64); then the
+;       lantern and its ropes, the two glows, the lines
+;  WHY THE COURT COMES BEFORE THE MAP. The RDP is slower with the court than the RSP. So the RSP makes the map's triangles while the RDP
+;  still fills the court; the other way round the RSP would have nothing to do at the end.
+;  THE LOAD. One controller follows the whole picture's time, CPU, RSP and RDP together (Load). When one took more than 46 ms, the map
+;  is drawn for every second picture only, until 41 pictures have been under 41 ms.
+;
+;  THE CONTROLLER. The stick: walk and turn. C up / C down: look up and down. C left / C right: step aside. L / R: the bias, 0.00 to
+;  0.40 units. A or Z: the next view. Start: the tour again. With no hand on it for ten seconds the tour goes on by itself.
+;  THE VIEWS: 0 the left half without shadows, the right half with them; 1 with shadows; 2 without; 3 the map; 4 the shade alone.
+;  THE START. A title card of two pages, six and a half seconds each; any button goes on.
+;  THE TOUR, 52 seconds: out of the south walk into the court, round the wheel in halves, past the statue with the map, then with too much
+;  bias and with too little; the shade alone, along the west walk, back over the court without shadows and with them.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program and its variables, below $80140000                                       the compiler's
+;    $80140000  the court's meshes, below $801A0000                  built by the CPU, read by the RSP
+;    $A01A0000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $801C0000  the stack's 256 KB, down from $80200000              the CPU's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0276000  the shade, 160 x 108 bytes                           written by the RSP, read by the RDP
+;    $A027B000  the comparison's numbers, 2 x 512 bytes              written by the CPU, read by the RSP
+;    $A027B400  the RSP's time stamps and counts, 2 x 64 bytes       written by the RSP, read by the CPU
+;    $A027C000  the frame blocks, 2 x 3 KB: the lantern's view, the court's, the lamps'; $A027D800 the object blocks   CPU to RSP
+;    $A027E000  five textures of 64 x 64 bytes; $A0283000 the glow   written by the PI and the CPU, read by the RDP
+;    $A0284000  the RSP program as it came from the cartridge, below $A02C0000
+;    $A02C0000  160 x 160 x 16: the colours that come with the map's depths. Nobody looks at them    written by the RDP
+;    $A0300000  the Z buffer, 320 x 240 x 16                         written by the RDP, read by the RSP
+;    $A0326000  the 3D pipeline's two buffers of RDP commands, 448 KB               written by the RSP, read by the RDP
+;    $A0396000  the map, 160 x 160 x 16                              written by the RDP, read by the RSP
+;    $A03A2800  the answers before they are softened, 112 lines of 320 bytes        the RSP's
+;    $A03B0000  THE RESULT WORDS, 384 bytes                          written by the CPU
+;    $A03C0000  the library's own memory, to $A0400000: the program puts nothing there
+;  Above 4 MB nothing is read or written.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written once, after the last picture of the tour's first round. Times in
+;  microseconds:
+;    +00 "SHDW" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran (63: all)          +08 LpmRdpErrors       +0C LpmRdpDropped     +10 LpmT3dError
+;    +14 mesh errors (this program's count x 256 + LpmMeshError)      +18 LpmFontError      +1C draws, textures, blocks refused
+;    +20 pictures with a value in the answers that the comparison cannot give               +24 pictures whose parts were not counted
+;    +28 "SHAD" when the comparison has run    +2C the views seen, a bit each
+;    +30 the round's pictures                  +34 late: made in more than three fields (+38), or shown for more (+3C)
+;    +40 pictures over 46 ms, +13C over 42     +44 pictures that filled their buffer of RDP commands     +48 the most bytes of them
+;    +4C fields the round took                 +50 the whole picture's time (until both the CPU and the RDP are done), average, +54 most
+;    +58 the CPU's time, average, +5C most     +60 the drawing's (from the first command to the RDP's last pixel), average, +64 most
+;    +68 the picture's parts, average and most: the court on the RSP, +70 the map on the RSP, +78 the comparison, +80 the softening,
+;        +88 from there to the RDP's last pixel, +90 between the Z buffers' end and the comparison, +98 the RDP alone after the map
+;    +A0 the longest picture: its number, from 1, its view, its leg of the tour, its step of the controller, whether its map was new,
+;        +B4 its seven parts, +D0 the CPU
+;    +D4 tiles that read the map texel by texel, average, +D8 most    +DC tiles without any light, average
+;    +E0 the court's triangles, average, +E4 most                     +E8 the map's, average, +EC most
+;    +F0 the map's size        +F4 pictures off the controller's design point       +F8 the meshes' bytes     +FC the RSP program's
+;    +100 five groups of three words, a view each: pictures, whole time average, most
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "sm_ids.pmi"
+XIncludeFile "sm_engine.n64"
+
+ASM
+  .rspfile "sm_prog.n64rsp"               ; cartridge file 0
+  .cartfile "sm_small.pmft"               ; 1: Lato 11
+  .cartfile "sm_title.pmft"               ; 2: Lato 14
+  .cartfile "sm_scene.bin"                ; 3: the court's meshes
+  .cartfile "sm_textures.bin"             ; 4: their textures
+EndASM
+
+#MESHES = $80140000 : #MESHES_END = $801A0000                          ; between the program and its stack
+#WORK = $A01A0000 : #WORK_ROOM = $10000
+#PICTURES = $A0200000 : #PICTURES_END = $A0270800
+#SHADE = $A0276000
+#NUMBERS = $A027B000                      ; a picture: $200
+#STAMPS = $A027B400                       ; a picture: $40
+#FRAMES = $A027C000                       ; a picture: $C00: the lantern's view, nothing, the court's, the lamps'
+#OBJECTS = $A027D800                      ; a picture: $180: the still things, the wheel, the lantern
+#TEXTURES = $A027E000 : #TEXTURES_ROOM = $5000
+#GLOWS = $A0283000
+#PROG = $A0284000 : #PROG_END = $A02C0000
+#UNSEEN = $A02C0000                       ; 160 x 160 x 16: the colours the RDP writes beside the map's depths; nobody looks at them
+#ZBUFFER = $A0300000
+#LISTS = $A0326000 : #LISTS_ROOM = $70000
+#MAP = $A0396000                          ; 160 x 160 x 16
+#DARK = $A03A2800                         ; 112 lines of 320 bytes
+#OUT = $A03B0000 : #OUT_WORDS = 96
+#CLOCK = $A4100010                        ; the RCP's own clock, 62.5 MHz, 24 bits (DPC_CLOCK): the RSP reads the same one
+
+#P = 0 : #V = 1 : #M = 2 : #LV = 3 : #LP = 5         ; matrix slots: projection, view, a model; the lantern's view and projection
+#SQ = 64.0                                ; a unit of the court in the meshes' own
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second, steady
+#ALONE = 200                              ; pictures without a hand on the controller before the tour goes on
+#MOST_MESHES = 120
+#ALL_STEPS = 63
+#TIME_HIGH = 46000                        ; THE LOAD, microseconds of a whole picture; three fields are 50,050
+#TIME_LOW = 41000
+#EASY = 40
+#PARTS = 7
+
+Global rq.i, small.i, title.i, steps.i, meshErrs.i, drawErrs.i, darkErrs.i, phaseErrs.i, meshed.i, progBytes.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]
+Global Dim frontMem.q[1536]
+Global Dim fence.i[2]
+Global Dim frustum.l[48], Dim lightFrustum.l[48]
+Global meshes.i, Dim mesh.i[#MOST_MESHES], Dim meshTex.i[#MOST_MESHES], Dim meshTris.i[#MOST_MESHES], Dim meshKind.i[#MOST_MESHES]
+Global Dim meshX.i[#MOST_MESHES], Dim meshZ.i[#MOST_MESHES], Dim meshNear.i[#MOST_MESHES]          ; its middle; from where on it is far, squared: 256ths
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d   ; the eye, units; degrees: yaw 0 looks north, 90 east; pitch up
+Global now.i                              ; pictures since the start: the court's clock
+Global view.i, bias.i = 10, grade.i = 1, easy.i, stale.i
+Global lampX.d, lampY.d, lampZ.d, orbX.d, orbY.d, orbZ.d               ; the lantern's flame, the small lamp
+Global tourAt.i, byHand.i, idle.i, held.i
+Global made.i, picture.i, sent.i, drawn.i, drawnBase.i, Dim drawnClock.i[8], startClock.i
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i, threeFields.i, t_buffer.i
+Global cpuUs.i, drawUs.i, wholeUs.i, isLate.i, Dim part.i[#PARTS]
+Global tris.i, mapTris.i, far_.i, skipped.i
+Global Dim p_step.i[2], Dim p_fresh.i[2], Dim p_view.i[2], Dim p_round.i[2], Dim p_leg.i[2], Dim p_bias.i[2], Dim p_sky.i[2]     ; what Prepare chose for a picture
+Global Dim glow.i[12]                     ; for each picture and lamp: x, y, depth
+Global late.i, slow.i, overstay.i, t_pictures.i, t_fields.i, t_end.i, t_done.i, t_seen.i
+Global t_whole.i, t_wholeMost.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, Dim t_part.i[#PARTS], Dim t_partMost.i[#PARTS]
+Global Dim longest.i[16], t_over46.i, t_over42.i, t_off.i, t_wrote.i, t_over.i, t_far.i, t_farMost.i, t_skipped.i, t_tris.i, t_trisMost.i, t_mapTris.i, t_mapTrisMost.i
+Global Dim v_n.i[5], Dim v_whole.i[5], Dim v_most.i[5], v_word.i, n_leg.i
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached the end of something: two a picture (DrawPicture).
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+  drawnClock[drawn & 7] = PeekL(#CLOCK) & $FFFFFF
+  drawn = drawn + 1
+EndProcedure
+
+Procedure.i Us(ticks_.i)
+  ProcedureReturn (ticks_ & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; From one of the RCP's clocks to a later one, in microseconds.
+Procedure.i Clocks(a.i, b.i)
+  ProcedureReturn ((b - a) & $FFFFFF) * 2 / 125
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+Procedure.i Signed(b.i)
+  If b & $80 : ProcedureReturn (b & $FF) - 256 : EndIf
+  ProcedureReturn b & $FF
+EndProcedure
+
+; The court's meshes from its file (sm_assets.py says what is in it), one after another from #MESHES on. 1, or 0.
+; THEIR UNIT IS 256THS, no finer: the RSP's vertex code takes this unit into its matrix, whose numbers end at 65,536ths. In 2,048ths a
+; direction keeps 9 bits and the drawn depths tilt by up to 0.6 units, which a comparison sees; in 256ths by 0.08.
+Procedure.i LoadCourt()
+  Protected a.i, k.i, i.i, v.i, t.i, at.i = #MESHES, x0.i, x1.i, z0.i, z1.i, x.i, z.i
+  If LoadFile(3, #LISTS, #LISTS_ROOM) = 0 : ProcedureReturn 0 : EndIf
+  meshes = PeekL(#LISTS) : a = #LISTS + 16
+  If meshes < 1 Or meshes > #MOST_MESHES : ProcedureReturn 0 : EndIf
+  For k = 0 To meshes - 1
+    meshTex[k] = PeekL(a) : v = PeekL(a + 4) : t = PeekL(a + 8) : meshKind[k] = PeekL(a + 12) : meshTris[k] = t : a = a + 16
+    If LpmMeshBegin(at, #MESHES_END - at, 2) = 0 : ProcedureReturn 0 : EndIf
+    x0 = 99999 : x1 = -99999 : z0 = 99999 : z1 = -99999
+    For i = 1 To v
+      x = PeekW(a) : z = PeekW(a + 4)
+      If x > 32767 : x = x - 65536 : EndIf : If z > 32767 : z = z - 65536 : EndIf
+      If x < x0 : x0 = x : EndIf : If x > x1 : x1 = x : EndIf : If z < z0 : z0 = z : EndIf : If z > z1 : z1 = z : EndIf
+      If LpmMeshVertex(PeekW(a), PeekW(a + 2), PeekW(a + 4), Signed(PeekB(a + 13)) * 258, Signed(PeekB(a + 14)) * 258, Signed(PeekB(a + 15)) * 258, ((PeekB(a + 10) & 255) << 16) | ((PeekB(a + 11) & 255) << 8) | (PeekB(a + 12) & 255), PeekW(a + 6), PeekW(a + 8)) < 0 : ProcedureReturn 0 : EndIf
+      a = a + 16
+    Next
+    For i = 1 To t
+      If PeekW(a + 6) : LpmMeshBreak() : EndIf
+      If LpmMeshTriangle(PeekW(a), PeekW(a + 2), PeekW(a + 4)) = 0 : ProcedureReturn 0 : EndIf
+      a = a + 8
+    Next
+    meshX[k] = (x0 + x1) / 2 : meshZ[k] = (z0 + z1) / 2 : meshNear[k] = (meshKind[k] >> 12) * 128 : meshNear[k] = meshNear[k] * meshNear[k]
+    mesh[k] = LpmMeshEnd()
+    If mesh[k] = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  meshed = at - #MESHES
+  ProcedureReturn 1
+EndProcedure
+
+; The lamps' glow: 32 x 32, a byte a texel.
+Procedure MakeGlow()
+  Protected x.i, y.i, r.i
+  For y = 0 To 31
+    For x = 0 To 31
+      r = 256 - (x * 2 - 31) * (x * 2 - 31) - (y * 2 - 31) * (y * 2 - 31) + 700
+      If r < 0 : r = 0 : EndIf
+      PokeB(#GLOWS + y * 32 + x, r * r * 180 / (956 * 956))
+    Next
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LOAD CONTROLLER
+; ----------------------------------------------------------------------
+
+; Once a picture, from the whole time of the last picture that has ended. Step 1 is what the demo is made for: a new map for every picture.
+; Too long: step 0, every other picture takes the map of the one before it, with the lantern's place of that time - its shadows are a
+; twentieth of a second old. Short for a while again, its map drawn: back to step 1.
+Procedure Load()
+  If wholeUs > #TIME_HIGH
+    grade = 0 : easy = 0
+  ElseIf grade = 0 And p_fresh[made & 1]             ; (the picture that has just ended was made with this set)
+    If wholeUs < #TIME_LOW : easy = easy + 1 : Else : easy = 0 : EndIf
+    If easy > #EASY : grade = 1 : EndIf
+  EndIf
+  If grade : stale = 0 : Else : stale = 1 - stale : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE COURT'S CLOCK
+; ----------------------------------------------------------------------
+
+; Slot #M = moved to a place in the court.
+Procedure Place(x.d, y.d, z.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x * #SQ, y * #SQ, z * #SQ)
+EndProcedure
+
+; Where the lamps, the wheel and the lantern are in picture now; the light's view and the object blocks of set k.
+Procedure Moves(k.i)
+  Protected t.d = now * 0.05, a.d, b.d, dx.d, dy.d, dz.d, ca.d, o.i = #OBJECTS + k * $180
+  a = 0.21 * LpmT3dSin(t * 1.94) + 0.03 * LpmT3dSin(t * 0.31) : b = 0.13 * LpmT3dSin(t * 1.71 + 1.0)
+  LpmT3dSinCos(b) : dz = -lpm_t3d_sin : ca = lpm_t3d_cos
+  LpmT3dSinCos(a) : dx = lpm_t3d_sin * ca : dy = -lpm_t3d_cos * ca
+  lampX = dx * 2.62 : lampY = 6.4 + dy * 2.62 : lampZ = dz * 2.62
+  If stale = 0                                       ; otherwise the light stays where it was when its map was drawn
+    sm_x = lampX : sm_y = lampY : sm_z = lampZ
+    LpmT3dLookAt(#LV, sm_x * #SQ, sm_y * #SQ, sm_z * #SQ, (sm_x + dx) * #SQ, (sm_y + dy) * #SQ, (sm_z + dz) * #SQ, 0.0, 0.0, -1.0)
+  EndIf
+  Place(0.0, 6.4, 0.0)
+  LpmT3dRotate(#M, a * 57.2957795, 0.0, 0.0, 1.0)
+  LpmT3dRotate(#M, b * 57.2957795, 1.0, 0.0, 0.0)
+  LpmT3dObject(o + $100, #M)
+  LpmT3dSinCos(t * 0.33 + 0.6)
+  orbX = 3.85 * lpm_t3d_cos : orbZ = 3.85 * lpm_t3d_sin : orbY = 1.7 + 0.15 * LpmT3dSin(t * 0.9)
+  Place(2.3, 1.3, 0.9)
+  LpmT3dRotate(#M, t * 28.0, 1.0, 0.0, 0.0)
+  LpmT3dObject(o + $80, #M)
+  LpmT3dIdentity(#M) : LpmT3dObject(o, #M)
+EndProcedure
+
+Procedure.i ObjectOf(kind.i, k.i)
+  If kind & 4 : ProcedureReturn #OBJECTS + k * $180 + $80 : EndIf
+  If kind & 8 : ProcedureReturn #OBJECTS + k * $180 + $100 : EndIf
+  ProcedureReturn #OBJECTS + k * $180
+EndProcedure
+
+; Where the glow of a lamp at (x, y, z) stands in set k's picture; its depth -1: nowhere.
+Procedure GlowAt(at.i, x.d, y.d, z.d)
+  glow[at + 2] = -1
+  If LpmT3dProject(#P, #V, x * #SQ, y * #SQ, z * #SQ)
+    glow[at] = LpmT3dTrunc(lpm_t3d_px) : glow[at + 1] = LpmT3dTrunc(lpm_t3d_py) : glow[at + 2] = LpmT3dTrunc(lpm_t3d_pz)
+  EndIf
+EndProcedure
+
+; The camera from ex .. pitch: its matrix, its frustum, the RSP's numbers of set k, the glows' places.
+Procedure Look(k.i)
+  Protected cp.d, dx.d, dy.d, dz.d
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V, ex * #SQ, ey * #SQ, ez * #SQ, (ex + dx) * #SQ, (ey + dy) * #SQ, (ez + dz) * #SQ, 0.0, 1.0, 0.0)
+  sm_ex = ex : sm_ey = ey : sm_ez = ez : sm_bias = bias * 0.01
+  LpmT3dViewport(0, 0, 320, #SM_LINES)
+  SmNumbers(#NUMBERS + k * $200, #V)
+  p_sky[k] = SkyLine()
+  GlowAt(k * 6, lampX, lampY, lampZ)
+  GlowAt(k * 6 + 3, orbX, orbY, orbZ)
+EndProcedure
+
+XIncludeFile "sm_tour.n64"
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  p_round[k] = 0
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the tour's first round
+      TourAgain() : Tour()
+    EndIf
+    p_round[k] = Bool(t_end = 0)
+  EndIf
+  now = now + 1
+  Load()
+  Moves(k)
+  Look(k)
+  p_step[k] = grade : p_fresh[k] = 1 - stale : p_view[k] = view : p_leg[k] = n_leg : p_bias[k] = bias
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; The frame blocks of picture k, from the matrices Prepare left. The RDP's buffers first: the blocks name them. They are a little
+; smaller every other picture, so that a picture always begins at the start of one.
+Procedure Begin(k.i)
+  Protected f.i = #FRAMES + k * $C00
+  t_buffer = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (1 + k) * 2048)
+  If t_buffer = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, #SM_SIZE, #SM_SIZE)
+  LpmT3dFrame(f, #LP, #LV)
+  LpmT3dFrustum(@lightFrustum[0], #LP, #LV)
+  LpmT3dViewport(0, 0, 320, #SM_LINES)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f + 2304, #P, #V)                      ; the lamps themselves: their own colour
+  LpmT3dLights(2)
+  LpmT3dAmbient(0.27, 0.30, 0.41)
+  LpmT3dLightPoint(0, lampX * #SQ, lampY * #SQ, lampZ * #SQ, 1.05, 0.82, 0.52, 0.0, 0.0, 0.0, 1.0, 1.0 / (40.0 * #SQ * #SQ))
+  LpmT3dLightPoint(1, orbX * #SQ, orbY * #SQ, orbZ * #SQ, 0.13, 0.30, 0.52, 0.0, 0.0, 0.0, 1.0, 1.0 / (12.0 * #SQ * #SQ))
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f + 1536, #P, #V)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The round's sums: the picture that has just ended, set k.
+Procedure Count(k.i)
+  Protected i.i, v.i = p_view[k]
+  t_pictures = t_pictures + 1 : t_seen = t_seen | (1 << v)
+  t_whole = t_whole + wholeUs : t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  For i = 0 To #PARTS - 1 : t_part[i] = t_part[i] + part[i] : If part[i] > t_partMost[i] : t_partMost[i] = part[i] : EndIf : Next
+  t_far = t_far + far_ : If far_ > t_farMost : t_farMost = far_ : EndIf : t_skipped = t_skipped + skipped
+  t_tris = t_tris + tris : If tris > t_trisMost : t_trisMost = tris : EndIf
+  t_mapTris = t_mapTris + mapTris : If mapTris > t_mapTrisMost : t_mapTrisMost = mapTris : EndIf
+  t_off = t_off + Bool(p_step[k] = 0)
+  v_n[v] = v_n[v] + 1 : v_whole[v] = v_whole[v] + wholeUs : If wholeUs > v_most[v] : v_most[v] = wholeUs : EndIf
+  t_over46 = t_over46 + Bool(wholeUs > 46000) : t_over42 = t_over42 + Bool(wholeUs > 42000)
+  If wholeUs > t_wholeMost                           ; the longest so far: which one, and its parts
+    t_wholeMost = wholeUs
+    longest[0] = t_pictures : longest[1] = v : longest[2] = p_leg[k] : longest[3] = p_step[k] : longest[4] = p_fresh[k]
+    For i = 0 To #PARTS - 1 : longest[5 + i] = part[i] : Next
+    longest[12] = cpuUs
+  EndIf
+EndProcedure
+
+Procedure Result()
+  Protected k.i = t_pictures, i.i, n.i
+  If k = 0 : k = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, darkErrs) : PokeL(#OUT + $24, phaseErrs) : PokeL(#OUT + $28, v_word) : PokeL(#OUT + $2C, t_seen)
+  PokeL(#OUT + $30, t_pictures) : PokeL(#OUT + $34, late) : PokeL(#OUT + $38, slow) : PokeL(#OUT + $3C, overstay)
+  PokeL(#OUT + $40, t_over46) : PokeL(#OUT + $44, t_over) : PokeL(#OUT + $48, t_wrote) : PokeL(#OUT + $4C, LpmDisplayFrames() - t_fields)
+  PokeL(#OUT + $50, t_whole / k) : PokeL(#OUT + $54, t_wholeMost) : PokeL(#OUT + $58, t_cpu / k) : PokeL(#OUT + $5C, t_cpuMost)
+  PokeL(#OUT + $60, t_draw / k) : PokeL(#OUT + $64, t_drawMost)
+  For i = 0 To #PARTS - 1 : PokeL(#OUT + $68 + i * 8, t_part[i] / k) : PokeL(#OUT + $6C + i * 8, t_partMost[i]) : Next
+  For i = 0 To 12 : PokeL(#OUT + $A0 + i * 4, longest[i]) : Next
+  PokeL(#OUT + $13C, t_over42) : PokeL(#OUT + $D4, t_far / k) : PokeL(#OUT + $D8, t_farMost) : PokeL(#OUT + $DC, t_skipped / k)
+  PokeL(#OUT + $E0, t_tris / k) : PokeL(#OUT + $E4, t_trisMost) : PokeL(#OUT + $E8, t_mapTris / k) : PokeL(#OUT + $EC, t_mapTrisMost)
+  PokeL(#OUT + $F0, #SM_SIZE) : PokeL(#OUT + $F4, t_off) : PokeL(#OUT + $F8, meshed) : PokeL(#OUT + $FC, progBytes)
+  For i = 0 To 4
+    n = v_n[i] + Bool(v_n[i] = 0)
+    PokeL(#OUT + $100 + i * 12, v_n[i]) : PokeL(#OUT + $104 + i * 12, v_whole[i] / n) : PokeL(#OUT + $108 + i * 12, v_most[i])
+  Next
+  If steps = #ALL_STEPS : PokeL(#OUT, $53484457) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("SHADOWMAPS DONE")
+EndProcedure
+
+; The picture before has ended: its times. The parts, on the RCP's clock:
+;   0 the court     from the start until the RSP has done its triangles (the RDP draws on)
+;   1 the map       from there until the RSP has done the light's view
+;   6 the rest      from there until the RDP has drawn the last of both: the Z buffers are finished
+;   2 the comparison       3 the blur       4 the end: from the blur's end to the RDP's last pixel
+;   5 what lay between the Z buffers' end and the comparison
+Procedure Ended()
+  Protected i.i, n.i, w.i, k.i = (picture - 1) & 1, s.i = #STAMPS + ((picture - 1) & 1) * $40
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  n = (PeekL(s + 60) & $FFFFFF) - (#LISTS & $FFFFFF)
+  If n > t_wrote : t_wrote = n : EndIf
+  If n > t_buffer - 2048 : t_over = t_over + 1 : EndIf       ; (it went on in the other buffer)
+  If drawn - drawnBase = 2
+    n = drawnClock[drawnBase & 7]
+    part[0] = Clocks(startClock, PeekL(s + 48)) : part[1] = Clocks(PeekL(s + 48), PeekL(s + 56)) : part[2] = Clocks(PeekL(s), PeekL(s + 4))
+    part[3] = Clocks(PeekL(s + 32), PeekL(s + 36)) : part[4] = Clocks(PeekL(s + 36), drawnClock[(drawnBase + 1) & 7]) : part[5] = Clocks(n, PeekL(s))
+    part[6] = Clocks(PeekL(s + 56), n)
+    far_ = PeekL(s + 8) >> 16 : skipped = PeekL(s + 8) & $FFFF
+  Else
+    phaseErrs = phaseErrs + 1
+  EndIf
+  v_word = PeekL(s + 12)
+  ; A pixel's dark is 63 at most: anything more was not written by the technique.
+  w = 0
+  For i = 0 To 304 Step 16
+    If (PeekL(#DARK + 19200 + i) | PeekL(#DARK + 19204 + i)) & $C0C0C0C0 : w = 1 : EndIf
+  Next
+  darkErrs = darkErrs + w
+  If p_round[k]
+    ; Late: made in more than its three fields, or shown for more: the picture buffers can hide a slow one
+    n = Bool(t_pictures > 0 And LpmDisplayDeltaFields() > #PACE)
+    slow = slow + Bool(wholeUs > threeFields) : overstay = overstay + n
+    late = late + Bool(n Or wholeUs > threeFields)
+    Count(k)
+  EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+; The court from the lantern: depths alone. The RDP writes colours with them, into #UNSEEN.
+Procedure DrawMap(k.i)
+  Protected m.i, f.i = #FRAMES + k * $C00
+  LpmRdpZBuffer(sm_map) : LpmRdpZClear()
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  For m = 0 To meshes - 1
+    If meshKind[m] & 2
+      If LpmT3dVisible(@lightFrustum[0], ObjectOf(meshKind[m], k), mesh[m])
+        mapTris = mapTris + meshTris[m]
+        If LpmT3dDrawObject(rq, f, ObjectOf(meshKind[m], k), mesh[m]) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+    EndIf
+  Next
+EndProcedure
+
+; Whether mesh m is one for a camera at eyeX, eyeZ (256ths of a unit): sm_assets.py says what the bits of its kind mean.
+Procedure.i Wanted(m.i, eyeX.i, eyeZ.i)
+  Protected n.i = meshKind[m], d.i, x.i, z.i
+  If n & 48
+    x = meshX[m] - eyeX : z = meshZ[m] - eyeZ
+    d = Bool(x * x + z * z < meshNear[m])
+    If n & 16 : ProcedureReturn d : EndIf
+    ProcedureReturn 1 - d
+  EndIf
+  If n & 192
+    Select (n >> 8) & 3
+      Case 0 : d = eyeZ
+      Case 1 : d = eyeX
+      Case 2 : d = -eyeZ
+      Case 3 : d = -eyeX
+    EndSelect
+    If n & 64 : ProcedureReturn Bool(d < 1280 + 44) : EndIf
+    ProcedureReturn Bool(d > 1280 - 44)
+  EndIf
+  ProcedureReturn 1
+EndProcedure
+
+; Down to which line of the picture the sky can be seen. The camera is always lower than the eaves, so a line of sight that comes out over
+; them passes the eaves' square on its way, at their height or above it; the lowest point of the square in the picture is one of its corners.
+Procedure.i SkyLine()
+  Protected i.i, x.d, z.d, y.i, low.i = 0, seen.i = 0
+  LpmT3dViewport(0, 0, 320, #SM_LINES)
+  For i = 0 To 3
+    x = 4.62 : If i & 1 : x = -4.62 : EndIf
+    z = 4.62 : If i & 2 : z = -4.62 : EndIf
+    If LpmT3dProject(#P, #V, x * #SQ, 3.58 * #SQ, z * #SQ)
+      y = LpmT3dTrunc(lpm_t3d_py) + 3 : seen = 1 : If y > low : low = y : EndIf
+    EndIf
+  Next
+  If seen = 0 Or low > #SM_LINES : low = #SM_LINES : EndIf
+  ProcedureReturn low
+EndProcedure
+
+; The court from the camera: a sky of eight bands, then the meshes in view, one load for each texture (the file has them in that order,
+; walls and ground last: what stands before them is there already and saves their pixels).
+Procedure DrawCourt(k.i)
+  Protected i.i, h.i, y1.i, on.i = -1, eyeX.i = LpmT3dTrunc(ex * 256.0), eyeZ.i = LpmT3dTrunc(ez * 256.0)
+  For i = 0 To 7
+    LpmRdpModeFill(LpmRgb16(8 + i * 4, 12 + i * 5, 36 + i * 9))
+    y1 = i * 14 + 14 : If i = 7 Or y1 > p_sky[k] : y1 = p_sky[k] : EndIf
+    If y1 > i * 14 : LpmRdpFillRect(0, i * 14, 320, y1) : EndIf
+  Next
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()           ; (all 240 lines: the comparison reads a few below the picture)
+  LpmRdpScissor(0, 0, 320, #SM_LINES)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  For i = 0 To meshes - 1
+    If (meshKind[i] & 1033) = 1 And Wanted(i, eyeX, eyeZ)
+      If LpmT3dVisible(@frustum[0], ObjectOf(meshKind[i], k), mesh[i])
+        tris = tris + meshTris[i]
+        If meshTex[i] <> on
+          on = meshTex[i]
+          h = LpmRdpLoadTexture(#TEXTURES + on * 4096, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP_S | #LPM_TEX_WRAP_T)
+          LpmT3dRdpFlush(rq)                         ; the load must be with the RDP before the RSP's triangles
+          If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+        EndIf
+        If LpmT3dDrawObject(rq, #FRAMES + k * $C00 + 1536, ObjectOf(meshKind[i], k), mesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+    EndIf
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+
+; The lantern itself, over the shade: it shines. And its ropes: thinner than the shade's pixels.
+Procedure DrawLantern(k.i)
+  Protected i.i
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To meshes - 1
+    If meshKind[i] & 1032
+      If LpmT3dVisible(@frustum[0], ObjectOf(meshKind[i], k), mesh[i])
+        If LpmT3dDrawObject(rq, #FRAMES + k * $C00 + 2304, ObjectOf(meshKind[i], k), mesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+    EndIf
+  Next
+EndProcedure
+
+; The two lamps' glows, behind whatever stands before them.
+Procedure Glows(k.i)
+  Protected i.i, at.i, h.i, x.i, y.i, w.d
+  If LpmRdpLoadTexture(#GLOWS, 32, 32, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpDepth(#LPM_Z_TEST)
+  For i = 0 To 1
+    at = k * 6 + i * 3
+    If glow[at + 2] >= 0
+      w = (32768.0 - glow[at + 2]) / 32768.0 / #SM_NEAR                 ; 1 / the distance, nearly
+      h = LpmT3dTrunc(w * (130.0 - i * 50.0)) : If h > 90 : h = 90 : EndIf
+      x = glow[at] : y = glow[at + 1]
+      If h > 1 And x + h > 0 And x - h < 320 And y + h > 0 And y - h < #SM_LINES
+        LpmRdpPrimDepth(glow[at + 2])
+        If i : LpmRdpPrimColour(150, 214, 255, 255) : Else : LpmRdpPrimColour(255, 226, 150, 255) : EndIf
+        LpmRdpTextureRectSub(x - h, y - h, x + h, y + h, 0, 0, 16384 / h, 16384 / h)
+      EndIf
+    EndIf
+  Next
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure.s Hundredth(v.i)
+  If v % 100 < 10 : ProcedureReturn Str(v / 100) + ".0" + Str(v % 100) : EndIf
+  ProcedureReturn Str(v / 100) + "." + Str(v % 100)
+EndProcedure
+
+; The lines, in a black bar under the picture: the figures are those of the last picture that has ended.
+Procedure HeadUp(k.i)
+  Protected a.s, v.i = p_view[k]
+  If v = 0 : LpmRdpModeFlat(255, 208, 64, 255) : LpmRdpFillRect(159, 0, 161, #SM_LINES) : EndIf
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpFillRect(0, #SM_LINES, 320, 240)
+  If v < 2 And (p_bias[k] < 4 Or p_bias[k] > 24) : LpmRdpFillRect(16, 183 + v * 14, 152, 198 + v * 14) : EndIf     ; under the words
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  Select v
+    Case 0 : LpmTextPrint(small, 132, 198, "^1off") : LpmTextPrint(small, 170, 198, "^1on") : a = "^1Off and on^0"
+    Case 1 : a = "^1Shadow maps^0"
+    Case 2 : a = "^1No shadows^0"
+    Case 3 : a = "^1The light's depths^0"
+      LpmTextPrint(small, 20, 12, "^1What the") : LpmTextPrint(small, 20, 25, "^1lantern sees:") : LpmTextPrint(small, 20, 38, "^1the things that")
+      LpmTextPrint(small, 20, 51, "^1cast shadows.") : LpmTextPrint(small, 20, 70, "Ground and") : LpmTextPrint(small, 20, 83, "walls only") : LpmTextPrint(small, 20, 96, "catch them.")
+    Case 4 : a = "^1The shade alone^0"
+  EndSelect
+  If v < 2
+    ; what a wrong bias does, said where it shows
+    If p_bias[k] < 4 : a = "^1Too little bias^0" : LpmTextPrint(small, 20, 184 + v * 14, "^1Lit stone shades itself")
+    ElseIf p_bias[k] > 24 : a = "^1Too much bias^0" : LpmTextPrint(small, 20, 184 + v * 14, "^1Shadows come loose") : EndIf
+  EndIf
+  a = a + "  map " + Str(#SM_SIZE) + "  bias " + Hundredth(p_bias[k]) + "  " + Tenth((LpmDisplayFps100() + 5) / 10) + " fps  late " + Str(late)
+  LpmTextPrint(small, 20, 215, a)
+  a = "court, map " + Tenth((part[0] + part[1] + part[6]) / 100) + "  compare " + Tenth(part[2] / 100) + "  blur " + Tenth(part[3] / 100) + "  all " + Tenth(wholeUs / 100) + " ms"
+  LpmTextPrint(small, 20, 226, a)
+EndProcedure
+
+; The glows and the lines, recorded into memory while the RSP and the RDP are busy with what comes before them; 0 when they did not fit.
+Procedure.i Front(k.i)
+  If LpmRdpBlockBegin(@frontMem[0], 1536 * 8) = 0 : ProcedureReturn 0 : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  If p_view[k] < 3 : Glows(k) : EndIf
+  HeadUp(k)
+  ProcedureReturn LpmRdpBlockEnd()
+EndProcedure
+
+; Waits until the RDP has reached the end t (LpmRdpDetachTarget), outside the CPU's own time.
+Procedure WaitDrawn(t.i)
+  Protected a.i = LpmCpuCount()
+  LpmRdpTargetDone(t)
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+EndProcedure
+
+; One picture:
+;   1. the court, then the light's depths, one end for both. In this order the RSP makes the map's triangles while the RDP still fills
+;      the court, and has none to wait for afterwards
+;   2. meanwhile the CPU records this picture's lines and makes the next picture ready
+;   3. the Z buffers are finished: the RSP compares and blurs
+;   4. the shade over the picture, the lantern, the glows, the lines
+; The RDP reports two ends: the map's, the picture's.
+; The lines are recorded after the map's target is off: what is recorded is cut to the size of the target attached at that time.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, b.i, f.i, a.i, s.i = #STAMPS + (picture & 1) * $40
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  startAt = LpmCpuCount() : waited = 0 : tris = 0 : mapTris = 0
+  startClock = PeekL(#CLOCK) & $FFFFFF : drawnBase = drawn
+  Begin(k)
+  LpmRdpAttach(fb)
+  DrawCourt(k)
+  LpmRspqCmd(rq, #SM_CMD_STAMP, (s + 48) & $7FFFFF, 0, 0)
+  LpmRdpAttachTarget(#UNSEEN, #SM_SIZE, #SM_SIZE, 16, #SM_SIZE)
+  If p_fresh[k] : DrawMap(k) : EndIf
+  LpmRspqCmd(rq, #SM_CMD_STAMP, (s + 56) & $7FFFFF, 0, 0)
+  b = LpmRdpDetachTarget()
+  LpmRdpZBuffer(#ZBUFFER)                            ; the lantern and the glows stand in the court
+  f = Front(k)
+  If f = 0 : drawErrs = drawErrs + 1 : EndIf
+  Prepare()
+  WaitDrawn(b)
+  sent = sent + 1
+  SmWork(rq, #ZBUFFER, #NUMBERS + k * $200, s)
+  a = LpmRspqFence()
+  b = LpmCpuCount()
+  LpmRspqWait(a)
+  waited = waited + ((LpmCpuCount() - b) & $FFFFFFFF)
+  Select p_view[k]
+    Case 0 : SmPaint(160)
+    Case 1 : SmPaint(0)
+    Case 3
+      LpmRdpDepth(#LPM_Z_OFF) : LpmRdpModeFill(LpmRgb16(10, 12, 26)) : LpmRdpFillRect(0, 0, 320, #SM_LINES)
+      SmShowMap(112, 8, 200, 255, 226, 160)
+    Case 4 : SmAlone()
+  EndSelect
+  If p_view[k] < 3 : DrawLantern(k) : EndIf
+  If f : If LpmRdpBlockRun(f) = 0 : drawErrs = drawErrs + 1 : EndIf : EndIf
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+XIncludeFile "sm_card.n64"
+
+Procedure Main()
+  Protected k.i, n.i
+  LpmHwRequire()
+  For k = 0 To #OUT_WORDS - 1 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, $A0600000, $A07FF000)       ; the second pool is never used
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  threeFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(1, Bool(small <> 0 And title <> 0))
+  progBytes = LpmCartFileLen(0)
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(2, Bool(rq <> 0 And progBytes < #PROG_END - #PROG))
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  SmOpen(#MAP, #DARK, #SHADE, #LV)
+  LpmT3dPerspective(#LP, 2.0 * 57.2957795 * LpmT3dAtan2(sm_tan, 1.0), 1.0, #SM_NEAR * #SQ, #SM_FAR * #SQ)
+  LpmT3dPerspective(#P, 2.0 * 57.2957795 * LpmT3dAtan2(#SM_LINES * 0.5, #SM_F), 320.0 / #SM_LINES, #SM_NEAR * #SQ, #SM_FAR * #SQ)
+  n = LoadCourt() : If n = 0 : meshErrs = meshErrs + 1 : EndIf
+  Ran(3, n)
+  Ran(4, LoadFile(4, #TEXTURES, #TEXTURES_ROOM))
+  MakeGlow()
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  Ran(5, LayCard())
+  If steps <> #ALL_STEPS
+    Result()                                         ; and the reason on the debug log
+    LpmDebugPrint("SHADOWMAPS: steps " + Str(steps) + ", mesh " + Str(LpmMeshError()) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  LpmRdpKick()                                       ; the first picture's lists begin in an empty region
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+Main()

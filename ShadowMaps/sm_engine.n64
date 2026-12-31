@@ -1,0 +1,149 @@
+; ======================================================================
+;  sm_engine.n64 - the shadow maps: a light's view, the numbers for the RSP, the shade over the picture
+; ======================================================================
+;  Shadow maps: Lance Williams, 1978. The softened comparison: William Reeves, David Salesin and Robert Cook, 1987.
+;
+;  SmNumbers(at, v)          the 256 bytes the RSP wants for the light as the camera in matrix slot v sees it (sm_rsp.n64rsp lists them)
+;  SmWork(rq, ..)            the RSP's commands: the comparison, the blur
+;  SmPaint(x)                the shade over the picture from column x (even) on, by the RDP
+;  SmAlone()                 the shade itself instead of the picture     SmShowMap(x, y, w, r, g, b)   the light's map as a picture
+;
+;  WHY THE SHADE LIES OVER THE PICTURE. The court is drawn once, as if the light reached all of it. The RDP then draws one rectangle of
+;  night blue over it whose alpha is how much of the light does NOT arrive: it stretches the 160 x 108 bytes smoothly to 320 x 216 as it
+;  goes. Where all the light arrives the picture stays as it was.
+; ======================================================================
+#SM_SIZE = 160                            ; the map: texels wide and high
+#SM_NEAR = 0.2                            ; one near and one far plane for the camera and the lights: the RSP's arithmetic rests on it
+#SM_FAR = 40.0
+#SM_K = 26345.648                         ; 131072 x far x near / (far - near)
+#SM_C0 = 658                              ; 131072 x near / (far - near)
+#SM_F = 207.846097                        ; 120 / tan 30: pixels a unit at depth 1
+#SM_LINES = 216                           ; the picture's lines; below them is room for the head-up lines
+#SM_FULL = 8064                           ; all of the light, 63 x 128
+#SM_DARKEST = 206                         ; of 255: how much of the night lies over a place without light
+#SM_STEP = 4                              ; the blur: Z words' upper bytes this far apart are two surfaces, some 10 % in distance
+
+Global sm_dark.i, sm_shade.i
+Global sm_map.i                           ; the light's Z buffer
+Global sm_x.d, sm_y.d, sm_z.d             ; where the light was when the map was drawn
+Global sm_slot.i                          ; the matrix slot of its view then
+Global sm_tan.d = 2.4                     ; the tangent of half the view's angle
+Global sm_edge.d = 0.97, sm_inner.d = 0.70                             ; the round edge: no light outside, all inside, of the view's half
+Global sm_reach.d = 4.0                   ; from this distance on the light falls off
+Global sm_bias.d = 0.10                   ; units along the light's way
+Global sm_soft.d = 1.0                    ; how far the pattern looks to each side, texels
+Global sm_ex.d, sm_ey.d, sm_ez.d          ; the camera
+
+; x rounded, its lower 32 bits
+Procedure.i SmFix(x.d)
+  If x < 0.0 : ProcedureReturn LpmT3dTrunc(x - 0.5) & $FFFFFFFF : EndIf
+  ProcedureReturn LpmT3dTrunc(x + 0.5) & $FFFFFFFF
+EndProcedure
+
+Procedure SmNumbers(at.i, v.i)
+  Protected j.i, i.i, s.i = sm_slot, b.i, n.i, h.d = #SM_SIZE, g.d, dx.d, dy.d, dz.d, a0.d, a1.d, a2.d, sc.d, r1.d, r0.d, q.d
+  Protected ax.i, by.i, e.i
+  Protected dr.d, du.d, df.d
+  h = h * 0.5 : g = h / sm_tan
+  dx = sm_ex - sm_x : dy = sm_ey - sm_y : dz = sm_ez - sm_z
+  For j = 0 To 2
+    ; the row of the light's view: X = texels right x w, Y = texels down x w, W = the distance
+    a0 = -LpmT3dM(s, 2, 0) : a1 = -LpmT3dM(s, 2, 1) : a2 = -LpmT3dM(s, 2, 2) : sc = 4194304.0
+    If j < 2
+      q = g : If j : q = -g : EndIf
+      a0 = a0 * h + LpmT3dM(s, j, 0) * q : a1 = a1 * h + LpmT3dM(s, j, 1) * q : a2 = a2 * h + LpmT3dM(s, j, 2) * q : sc = 65536.0
+    EndIf
+    dr = a0 * LpmT3dM(v, 0, 0) + a1 * LpmT3dM(v, 0, 1) + a2 * LpmT3dM(v, 0, 2)
+    du = a0 * LpmT3dM(v, 1, 0) + a1 * LpmT3dM(v, 1, 1) + a2 * LpmT3dM(v, 1, 2)
+    df = -(a0 * LpmT3dM(v, 2, 0) + a1 * LpmT3dM(v, 2, 1) + a2 * LpmT3dM(v, 2, 2))
+    ax = LpmT3dTrunc(sc * dr * 2.0 / #SM_F) : by = -LpmT3dTrunc(sc * du * 2.0 / #SM_F)
+    b = SmFix(sc * (df - dr * (160.0 / #SM_F) + du * (108.0 / #SM_F)))
+    e = SmFix(sc * (a0 * dx + a1 * dy + a2 * dz) * (65536.0 / #SM_K))
+    For i = 0 To 7
+      n = b + ax * i
+      PokeW(at + j * 32 + i * 2, (n >> 16) & $FFFF) : PokeW(at + j * 32 + 16 + i * 2, n & $FFFF)
+    Next
+    PokeL(at + 96 + j * 4, e) : PokeL(at + 112 + j * 4, by & $FFFFFFFF)
+    PokeL(at + 128 + j * 4, (ax * 8 - by * 8) & $FFFFFFFF) : PokeL(at + 144 + j * 4, (by * 8 - ax * 160) & $FFFFFFFF)
+  Next
+  PokeW(at + 108, 1) : PokeW(at + 110, 512) : PokeL(at + 124, 0) : PokeL(at + 140, 0) : PokeL(at + 156, 0)
+  r1 = LpmT3dTrunc(sm_edge * h * sm_edge * h) : r0 = sm_inner * h * sm_inner * h
+  PokeW(at + 160, #SM_SIZE >> 1) : PokeW(at + 162, LpmT3dTrunc(r1))
+  n = SmFix(-65536.0 * #SM_FULL / (r1 - r0)) : PokeW(at + 164, n & $FFFF) : PokeW(at + 166, (n >> 16) & $FFFF)
+  n = SmFix(65536.0 * 32767.0 * sm_reach / #SM_K) : PokeW(at + 168, n & $FFFF) : PokeW(at + 170, (n >> 16) & $FFFF)
+  PokeW(at + 172, SmFix(sm_bias * 65536.0 * 65536.0 / #SM_K) & $FFFF) : PokeW(at + 174, 6 - #SM_C0)
+  PokeW(at + 176, #SM_C0) : PokeW(at + 178, 16) : PokeW(at + 180, #SM_FULL) : PokeW(at + 182, #SM_SIZE * 2)
+  PokeW(at + 184, 2) : PokeW(at + 186, 32767) : PokeW(at + 188, $8000) : PokeW(at + 190, 0)
+  For i = 0 To 15
+    n = PeekL(?sm_bayer + i * 4) : b = at + 192 + (i >> 2) * 16 + (i & 3) * 2
+    PokeW(b, SmFix((((n & 3) * 0.5 - 0.75) * sm_soft + 0.5) * 4096.0) & $FFFF)
+    PokeW(b + 8, SmFix((((n >> 2) * 0.5 - 0.75) * sm_soft + 0.5) * 4096.0) & $FFFF)
+  Next
+EndProcedure
+
+Procedure SmOpen(map.i, dark.i, shade.i, slot.i)
+  sm_map = map : sm_dark = dark : sm_shade = shade : sm_slot = slot
+EndProcedure
+
+; The camera's Z buffer z and the map must be finished. Puts the comparison and the blur into the RSP's queue. stamps: 16 bytes for the
+; comparison's sums, at + 32 the blur's 8.
+Procedure SmWork(rq.i, z.i, numbers.i, stamps.i)
+  LpmRspqCmd7(rq, #SM_CMD_RESOLVE, numbers & $7FFFFF, z & $7FFFFF, sm_map & $7FFFFF, sm_dark & $7FFFFF, stamps & $7FFFFF, 0, 0)
+  ; sixteen darks of 63 x 128 together: the shade x 128 is the sum of four x this / 65,536
+  LpmRspqCmd7(rq, #SM_CMD_BLUR, sm_dark & $7FFFFF, sm_shade & $7FFFFF, (#SM_STEP << 23) | (#SM_DARKEST * 128 * 65536 / (4 * 4 * #SM_FULL)), (stamps + 32) & $7FFFFF, 0, 0, 0)
+EndProcedure
+
+; The shade is a texture of 160 x 108 with a byte a texel; the RDP's texture memory holds 25 lines of it, so it comes in strips of 24
+; lines and the one after, the last of 12. Texel x belongs to the picture's pixel 2 x, where its depth was taken: an edge stays where it is. (The blur's
+; middle lies half a texel before it; a soft edge one pixel to the side is not to be seen.)
+Procedure SmStrips(x.i)
+  Protected k.i, h.i
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  For k = 0 To 4
+    h = 25 : If k = 4 : h = 12 : EndIf
+    LpmRdpLoadTextureSub(sm_shade, 160, 0, k * 24, 160, h, #LPM_TEX_I8)
+    LpmRdpTextureRectSub(x, k * 48, 320, k * 48 + 48 - (k / 4) * 24, x * 16, k * 768, 512, 512)
+  Next
+EndProcedure
+
+Procedure SmPaint(x.i)
+  LpmRdpTextureForget(sm_shade)                      ; the texture memory may still hold the last picture's under this address
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(1)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpPrimColour(5, 8, 24, 255)
+  SmStrips(x)
+EndProcedure
+
+Procedure SmAlone()
+  LpmRdpTextureForget(sm_shade)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(0)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpPrimColour(255, 255, 255, 255)
+  SmStrips(0)
+EndProcedure
+
+; The light's Z buffer as a picture w pixels wide and high at (x, y): the upper byte of its words, which grows with the distance, turned
+; round: near is bright.
+Procedure SmShowMap(x.i, y.i, w.i, r.i, g.i, b.i)
+  Protected t.i, n.i, h.i, y0.i, y1.i, s.i = #SM_SIZE, step_.i = #SM_SIZE * 1024 / w
+  LpmRdpTmemReset()
+  LpmRdpModeOneCycle(0)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpPrimColour(r, g, b, 255)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  While t < s
+    n = 8 : If t + n > s : n = s - t : EndIf
+    h = LpmRdpLoadTextureSub(sm_map, s, 0, t, s, n, #LPM_TEX_IA16)
+    y0 = (t * w + s - 1) / s : y1 = ((t + n) * w + s - 1) / s          ; the lines whose texel lies in this strip
+    LpmRdpTextureRectSub(x, y + y0, x + w, y + y1, 0, (y0 * step_) >> 5, step_, step_)
+    t = t + n
+  Wend
+EndProcedure
+
+DataSection
+sm_bayer:                                 ; the 4 x 4 pattern
+  Data.l 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+EndDataSection

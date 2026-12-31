@@ -1,0 +1,44 @@
+; ======================================================================
+;  sm_card.n64 - the title card, two pages: the technique and the credits; what is on the screen
+; ======================================================================
+#CARD = 130                               ; pictures a page stays: 6.5 seconds
+#TEXT = 42                                ; the text's first line
+#FOOT = 214
+
+; Both pages laid out. 1, or 0 when one did not fit.
+Procedure.i LayCard()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10) + Chr(10)
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "What casts a shadow is drawn from the lamp's own place. A pixel with something nearer to the lamp is in shadow." + nl + "^1Shadow maps^0: Lance Williams, " + q + "Casting Curved Shadows on Curved Surfaces" + q + ", 1978." + Chr(10) + "^1The soft edges^0: William Reeves, David Salesin and Robert Cook, 1987." + nl + "Realtime shadows on the N64: n64graphicsdemo by James Lambert, 2021.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The court^0: a lantern swings, and its shadows are worked out anew for every picture. The small lamp casts none." + nl + "^1The work^0: the RDP draws the court and the lantern's view; the RSP compares the depths, eight pixels at a time." + nl + "^1A, Z^0: the views.   ^1Stick, C^0: walk and look.   ^1Start^0: the tour." + Chr(10) + "^1L, R^0: the bias. Too little: the stone shades itself in specks. Too much: the shadows come loose." + Chr(10) + "The font: Lato.")
+  If n = 0 Or k = 0 : ProcedureReturn 0 : EndIf
+  ProcedureReturn Bool(#TEXT + LpmTextHeight(@cardA[0]) <= #FOOT And #TEXT + LpmTextHeight(@cardB[0]) <= #FOOT)
+EndProcedure
+
+; A button turns the page.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(10, 12, 26)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "Depth-compared shadow maps")
+        LpmTextDraw(@cardA[0], 16, #TEXT)
+      Else
+        LpmTextPrint(title, 160, 13, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, #TEXT)
+      EndIf
+      LpmTextPrint(small, 160, #FOOT, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure

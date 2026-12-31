@@ -1,0 +1,895 @@
+; ======================================================================
+;  sm_rsp.n64rsp - the shadow maps on the RSP: the depths compared, the answer softened
+; ======================================================================
+;  Shadow maps: Lance Williams, "Casting Curved Shadows on Curved Surfaces", 1978. The softened comparison: William Reeves, David
+;  Salesin and Robert Cook, "Rendering Antialiased Shadows with Depth Maps", 1987. An independent implementation in PureMetal for the
+;  Nintendo 64, made from the ideas as published.
+;
+;  THE IDEA. The scene's depths are drawn from the light's place first: the MAP. Then, for a pixel of the camera's picture, its place
+;  is found from the camera's own Z buffer and carried into the light's view. If the map holds something nearer to the light in that
+;  direction, the pixel does not see the light: it is in shadow.
+;
+;  THE Z WORD. The RDP keeps a depth of 18 bits, 0 near and $3FFFF far, in 16 bits: an exponent e (bits 15 - 13), eleven bits m, and
+;  two of the pixel's slope. depth = (m << s) + b with s = 6 5 4 3 2 1 0 0 and b = 0 $20000 $30000 $38000 $3C000 $3E000 $3F000 $3F800
+;  for e = 0 .. 7. U is made of it here: ($3FFFF - depth) / 2, held to 32,767. With c = the word's upper 14 bits turned round it is the
+;  greatest of   c / 2,  c - $800,  2 (c - $1000),  4 (c - $1800),  8 (c - $2000)   (each piece twice as steep as the one before).
+;  With the near plane n and the far one f, and w the distance along the view:
+;      U + C0 = K / w      K = 131072 f n / (f - n)      C0 = 131072 n / (f - n)
+;  so U is linear in 1 / w. The camera and the light have the same n and f, so K and C0 are the same for both. Nearer than 4 n U stays
+;  at its most: the program keeps the camera and the light farther from everything than that.
+;
+;  THE ARITHMETIC. A pixel (x, y) at depth w is at  eye + w (forward + right a x + up b y). Its place in the light's view, DIVIDED BY w,
+;  is therefore linear in x, y and 1 / w, and so in x, y and U + C0: three sums a pixel, and no division for the camera's depth. X and Y
+;  are already in the map's texels, W is the distance from the light. Then one reciprocal R of W, and
+;      s = X R     t = Y R     the pixel's own U + C0 as the light would see it = (U + C0) R
+;  which is compared with the map's U + C0 at (s, t).
+;  In numbers: X, Y are 32 bits with 16 of fraction, texels x (W's true value). W is held as its true value x 64, 32 bits with 16 of
+;  fraction, and shifted 7 to the right before the reciprocal: R = 65,536 / true W.
+;
+;  THE ORDER OF THE LINES. The RSP starts one scalar and one vector instruction together when they do not need each other, and a vector
+;  result is there four clocks later. The loops' lines stand in the order in which the two units have the least to wait, not in the
+;  order of the thought: what belongs together is told by the registers. Two lines of pixels go through most loops side by side.
+;
+;  Physical addresses all. Each command keeps its registers in the scratch, 2,496 up.
+; ======================================================================
+
+; SmResolve: the light over the whole picture, 160 x 112 (every second pixel of every second line;
+; the picture has 108 such lines, the tiles go four further).
+;   RspqArg 0 the numbers below   1 the camera's Z buffer (320 x 240 x 16)   2 the light's Z buffer
+;           3 the dark: 112 lines of 320 bytes; eight pixels' darks, then the upper bytes of their Z words, for the blur
+;           4 where the 16 bytes of the sums go
+; THE NUMBERS, 256 bytes, 16-bit words:
+;     0  X, upper halves, for the first eight pixels of the picture's first line       16  X, lower halves
+;    32, 48  Y       64, 80  W
+;    96  what one unit of U + C0 adds, x 65,536: X upper, lower, Y upper, lower, W upper, lower; then 1, 512
+;   112  a line down: X upper, lower, Y .., W .., 0, 0       128  a tile on: eight pixels right, eight lines up
+;   144  a line of tiles on: 160 pixels left, eight lines down
+;   160  the map's middle; the lamp's edge, squared; -the edge's steepness, fraction and whole; the fall-off, fraction and whole;
+;        the bias x 65,536 / K; its fixed part - C0
+;   176  C0, 16, 8064 (= 63 x 128: all of the light), the map's bytes a line, 2, 32767, $8000, 0
+;   192  the 4 x 4 pattern: for each line four offsets in s and four in t, 4,096ths of a texel
+; THE DARK is 0 where all the light arrives and 63 where none does.
+; THE SOFTENING. Each of the 16 pixels of a 4 x 4 tile looks a little beside its place in the map, each in another direction, and SmBlur
+; takes the mean of any 4 x 4: 16 comparisons a pixel for the price of one. The ANSWERS are averaged, not the depths (Reeves and others).
+; THE TILES. 8 x 8 pixels at a time. Their 64 places in the map lie close together where the picture shows one surface: the smallest
+; rectangle of the map that holds them comes in with one DMA. Where it would be over 1,536 bytes (a near thing before a far one) each
+; pixel fetches its own 8 bytes, two neighbours sharing them if they can. A tile the light does not reach is left at once.
+; A pixel of the sky (U = 0) counts as lit.
+; SCRATCH: 0 the piece of the map, 1,536 bytes; 1536 and 1792 two tiles of the Z buffer, 8 lines of 32 bytes: when worked on, the
+; pixels' U + C0, then their own depth with the bias and the light they would have, at last the result, 8 lines of 16 bytes;
+; 2048 8 x (s, t); 2304 the pattern; 2368 the Z words' upper bytes, 64; 2544 a line of tiles on
+#RSP_SEGMENT_SmResolve = #SM_SEG_RESOLVE
+ProcedureNaked SmResolve()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2496(zero)
+    sw s0, global_rspq_scratch+2500(zero)
+    sw s1, global_rspq_scratch+2504(zero)
+    sw s2, global_rspq_scratch+2508(zero)
+    sw s3, global_rspq_scratch+2512(zero)
+    sw s4, global_rspq_scratch+2516(zero)
+    sw s5, global_rspq_scratch+2520(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2532(zero)   ; the clock
+    sw zero, global_rspq_scratch+2536(zero) ; tiles whose pixels fetched for themselves << 16, tiles left at once
+    addiu k0, zero, global_rspq_scratch
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 255
+    addiu t0, zero, global_rspq_scratch
+    vxor $v0, $v0, $v0
+    lqv $v24[0], 0(t0)
+    lqv $v23[0], 16(t0)
+    lqv $v22[0], 32(t0)
+    lqv $v21[0], 48(t0)
+    lqv $v20[0], 64(t0)
+    lqv $v19[0], 80(t0)
+    lqv $v30[0], 96(t0)
+    lqv $v29[0], 112(t0)
+    lqv $v28[0], 128(t0)
+    lqv $v1[0], 144(t0)
+    lqv $v26[0], 160(t0)
+    lqv $v25[0], 176(t0)
+    lqv $v2[0], 192(t0)
+    lqv $v3[0], 208(t0)
+    lqv $v4[0], 224(t0)
+    lqv $v5[0], 240(t0)
+    addiu t1, zero, global_rspq_scratch+2304
+    sqv $v2[0], 0(t1)
+    sqv $v3[0], 16(t1)
+    sqv $v4[0], 32(t1)
+    sqv $v5[0], 48(t1)
+    sqv $v1[0], 240(t1)                     ; 2544
+    addiu t2, zero, smr_k
+    lqv $v31[0], 0(t2)
+    lw s0, global_rspqarg+4(zero)
+    lw s2, global_rspqarg+8(zero)
+    lw s1, global_rspqarg+12(zero)
+    addu s5, zero, zero                     ; which of the two tiles of the Z buffer
+    addiu k0, zero, global_rspq_scratch+1536
+    addu k1, s0, zero
+    lui v0, 0x4E00                          ; 8 lines of 32 bytes, 1,248 left out: every second line
+    jal rspqk_dma_in
+    ori v0, v0, 0x701F
+    addiu s4, zero, 14
+smr_tiles:
+    addiu s3, zero, 20
+smr_tile:
+    addiu s0, s0, 32                        ; the next tile's depths come in meanwhile
+    addiu t0, zero, 1
+    bne s3, t0, smr_inline
+    xori k0, s5, 256
+    addiu s0, s0, 9600                      ; the next line of tiles: 16 lines on, 640 bytes back
+smr_inline:
+    addiu k0, k0, global_rspq_scratch+1536
+    addu k1, s0, zero
+    lui v0, 0x4E00
+    jal rspqk_dma_in_async
+    ori v0, v0, 0x701F
+
+    addiu a0, s5, global_rspq_scratch+1536  ; the tile's depths
+    addiu a2, zero, global_rspq_scratch+2368
+    addiu a3, a0, 256
+smr_depths:                                 ; ---- the Z words of twice eight pixels turned into U + C0
+    lsv $v1[0], 0(a0)
+    lsv $v1[2], 4(a0)
+    lsv $v1[4], 8(a0)
+    lsv $v1[6], 12(a0)
+    lsv $v1[8], 16(a0)
+    lsv $v1[10], 20(a0)
+    lsv $v1[12], 24(a0)
+    lsv $v1[14], 28(a0)
+    lsv $v8[0], 32(a0)
+    lsv $v8[2], 36(a0)
+    lsv $v8[4], 40(a0)
+    vmudl $v7, $v1, $v25[6]                ; its upper byte, for the blur
+    lsv $v8[6], 44(a0)
+    vnor $v1, $v1, $v1                      ; turned round
+    lsv $v8[8], 48(a0)
+    lsv $v8[10], 52(a0)
+    lsv $v8[12], 56(a0)
+    lsv $v8[14], 60(a0)
+    vmudl $v2, $v1, $v31[1]                ; c / 2
+    vmudl $v1, $v1, $v31[0]                ; c (the slope falls off)
+    suv $v7[0], 0(a2)
+    vmudl $v14, $v8, $v25[6]                ; its upper byte, for the blur
+    vnor $v8, $v8, $v8                      ; turned round
+    vadd $v3, $v1, $v31[2]                 ; c - $800
+    vadd $v4, $v1, $v31[3]                 ; c - $1000
+    vadd $v5, $v1, $v31[4]                 ; c - $1800
+    suv $v14[0], 8(a2)
+    vmudl $v9, $v8, $v31[1]                ; c / 2
+    addiu a2, a2, 16
+    vmudl $v8, $v8, $v31[0]                ; c (the slope falls off)
+    vadd $v6, $v1, $v31[5]                 ; c - $2000
+    vadd $v4, $v4, $v4                   ; x 2
+    vmudh $v5, $v5, $v31[6]                ; x 4
+    vadd $v10, $v8, $v31[2]                 ; c - $800
+    vadd $v11, $v8, $v31[3]                 ; c - $1000
+    vadd $v12, $v8, $v31[4]                 ; c - $1800
+    vadd $v13, $v8, $v31[5]                 ; c - $2000
+    vmudh $v6, $v6, $v31[7]                ; x 8
+    vge $v2, $v2, $v3
+    vadd $v11, $v11, $v11                   ; x 2
+    vmudh $v12, $v12, $v31[6]                ; x 4
+    vmudh $v13, $v13, $v31[7]                ; x 8
+    vge $v9, $v9, $v10
+    vge $v4, $v4, $v5
+    vge $v2, $v2, $v6
+    vge $v11, $v11, $v12
+    vge $v9, $v9, $v13
+    vge $v1, $v2, $v4                    ; U
+    vge $v8, $v9, $v11                    ; U
+    vadd $v1, $v1, $v25[0]                  ; U + C0
+    vadd $v8, $v8, $v25[0]                  ; U + C0
+    sqv $v1[0], 0(a0)
+    sqv $v8[0], 32(a0)
+    addiu a0, a0, 64
+    bne a0, a3, smr_depths
+    nop
+
+    vadd $v18, $v0, $v25[5]                 ; the least s and t of the lit pixels, and the most
+    vadd $v16, $v0, $v25[5]
+    vnor $v17, $v0, $v0
+    vnor $v15, $v0, $v0
+    vxor $v27, $v27, $v27                   ; the most light
+    addiu a0, s5, global_rspq_scratch+1536
+    addiu a1, zero, global_rspq_scratch+2048
+    addu t8, zero, zero
+    addiu t9, zero, global_rspq_scratch+2304 ; the pattern's line
+    addiu a3, a0, 256
+smr_line:                                   ; ---- where eight pixels lie in the map, and the light they would have
+    lqv $v1[0], 0(a0)                       ; U + C0
+    addiu t8, t8, 16                        ; four lines, then again
+    andi t8, t8, 63
+    vmudl $v7, $v1, $v30[5]               ; W / w: v7 v8
+    vmadn $v7, $v1, $v30[4]
+    vmadn $v7, $v19, $v30[6]
+    vmadh $v7, $v20, $v30[6]
+    vmadn $v8, $v0, $v0
+    vmudl $v3, $v1, $v30[1]               ; X / w: v3 v4
+    vmadn $v3, $v1, $v30[0]
+    vmadn $v3, $v23, $v30[6]
+    vmadh $v3, $v24, $v30[6]
+    vmadn $v4, $v0, $v0
+    vmudl $v9, $v8, $v30[7]                 ; W / w, 7 to the right: v9 v10
+    vmadm $v9, $v7, $v30[7]
+    vmadn $v10, $v0, $v0
+    vmudl $v5, $v1, $v30[3]               ; Y / w: v5 v6
+    vmadn $v5, $v1, $v30[2]
+    vmadn $v5, $v21, $v30[6]
+    vmadh $v5, $v22, $v30[6]
+    vmadn $v6, $v0, $v0
+    vrcph $v11, $v0, $v9[0]                 ; R: v11 the upper halves, v12 the lower
+    vrcpl $v12, $v0, $v10[0]
+    vrcph $v11, $v0, $v9[1]
+    vrcpl $v12, $v1, $v10[1]
+    vrcph $v11, $v1, $v9[2]
+    vrcpl $v12, $v2, $v10[2]
+    vrcph $v11, $v2, $v9[3]
+    vrcpl $v12, $v3, $v10[3]
+    vrcph $v11, $v3, $v9[4]
+    vrcpl $v12, $v4, $v10[4]
+    vrcph $v11, $v4, $v9[5]
+    vrcpl $v12, $v5, $v10[5]
+    vrcph $v11, $v5, $v9[6]
+    vrcpl $v12, $v6, $v10[6]
+    vrcph $v11, $v6, $v9[7]
+    vrcpl $v12, $v7, $v10[7]
+    vrcph $v11, $v7, $v9[7]
+    ldv $v10[0], 8(t9)
+    vaddc $v23, $v23, $v29[1]
+    ldv $v9[0], 0(t9)                       ; the pattern
+    vadd $v24, $v24, $v29[0]
+    ldv $v9[8], 0(t9)
+    vmudl $v13, $v4, $v12                   ; s = X R + the offset: v13
+    ldv $v10[8], 8(t9)
+    vmadm $v13, $v3, $v12
+    addiu t9, t8, global_rspq_scratch+2304
+    vmadn $v13, $v4, $v11
+    vmadm $v13, $v9, $v25[1]
+    vmadh $v13, $v3, $v11
+    vmudl $v14, $v6, $v12                   ; t: v14
+    vmadm $v14, $v5, $v12
+    vmadn $v14, $v6, $v11
+    vmadm $v14, $v10, $v25[1]
+    sqv $v13[0], 0(a1)
+    vmadh $v14, $v5, $v11
+    vsub $v3, $v13, $v26[0]                 ; the lamp's round edge: the distance from the map's middle, squared
+    vmudn $v2, $v12, $v1                    ; the pixel's depth as the light sees it: v2 = (U + C0) R
+    vmadh $v2, $v11, $v1
+    vsub $v4, $v14, $v26[0]
+    sqv $v14[0], 16(a1)
+    vaddc $v21, $v21, $v29[3]
+    addiu a1, a1, 32
+    vadd $v22, $v22, $v29[2]
+    vmudh $v5, $v3, $v3
+    vmadh $v5, $v4, $v4
+    vmudm $v4, $v2, $v26[4]                 ; it falls off with the distance
+    vmadh $v4, $v2, $v26[5]
+    vaddc $v19, $v19, $v29[5]
+    vadd $v20, $v20, $v29[4]
+    vsub $v5, $v5, $v26[1]
+    vmudm $v6, $v5, $v26[2]                 ; the light there: v6, 0 - 8064
+    vmadh $v6, $v5, $v26[3]
+    vlt $v6, $v6, $v25[2]
+    vge $v6, $v6, $v0
+    vge $v3, $v7, $v0                       ; behind the light there is none
+    vmudl $v3, $v2, $v2                     ; the bias: a length along the light's way is (U + C0)^2 / K x it
+    vmrg $v6, $v6, $v0
+    vmudm $v3, $v3, $v26[6]
+    vmulf $v6, $v6, $v4
+    vadd $v2, $v2, $v3
+    vlt $v3, $v0, $v6                       ; the lit ones' rectangle
+    vmrg $v3, $v13, $v18
+    vadd $v2, $v2, $v26[7]
+    vmrg $v4, $v13, $v17
+    vmrg $v5, $v14, $v16
+    vmrg $v7, $v14, $v15
+    vlt $v18, $v18, $v3
+    vne $v3, $v1, $v25[0]                   ; the sky: lit, and nothing in front of it
+    vmrg $v6, $v6, $v25[2]
+    vmrg $v2, $v2, $v25[5]
+    vge $v17, $v17, $v4
+    vlt $v16, $v16, $v5
+    vge $v15, $v15, $v7
+    sqv $v6[0], 16(a0)
+    vge $v27, $v27, $v6
+    sqv $v2[0], 0(a0)
+    addiu a0, a0, 32
+    bne a0, a3, smr_line
+    nop
+
+    vge $v27, $v27, $v27[1q]
+    vlt $v18, $v18, $v18[1q]
+    vge $v17, $v17, $v17[1q]
+    vlt $v16, $v16, $v16[1q]
+    vge $v15, $v15, $v15[1q]
+    vge $v27, $v27, $v27[2h]
+    vlt $v18, $v18, $v18[2h]
+    vge $v17, $v17, $v17[2h]
+    vlt $v16, $v16, $v16[2h]
+    vge $v15, $v15, $v15[2h]
+    vaddc $v23, $v23, $v28[1]
+    vadd $v24, $v24, $v28[0]
+    vaddc $v21, $v21, $v28[3]
+    vadd $v22, $v22, $v28[2]
+    vaddc $v19, $v19, $v28[5]
+    vadd $v20, $v20, $v28[4]
+    vge $v27, $v27, $v27[4]
+    vlt $v18, $v18, $v18[4]
+    vge $v17, $v17, $v17[4]
+    vlt $v16, $v16, $v16[4]
+    vge $v15, $v15, $v15[4]
+    mfc2 t0, $v27[0]
+    beq t0, zero, smr_none                  ; no light on any of the 64
+    mfc2 a4, $v18[0]                        ; (delay slot)
+    mfc2 a5, $v17[0]
+    mfc2 a6, $v16[0]
+    slt at, a5, a4
+    beq at, zero, smr_piece
+    mfc2 a7, $v15[0]                        ; (delay slot)
+    vxor $v18, $v18, $v18                   ; lit sky alone: any texel does
+    vxor $v17, $v17, $v17
+    vxor $v16, $v16, $v16
+    vxor $v15, $v15, $v15
+    addu a4, zero, zero
+    addu a5, zero, zero
+    addu a6, zero, zero
+    addu a7, zero, zero
+smr_piece:                                  ; ---- the rectangle s a4 - a5, t a6 - a7 of the map
+    sll t0, a4, 1
+    addiu at, zero, -8
+    and t0, t0, at                          ; its first byte in a line
+    sll t1, a5, 1
+    ori t1, t1, 7
+    subu t1, t1, t0                         ; bytes a line - 1
+    srl t2, t1, 3
+    lbu t2, smr_rows(t2)                    ; so many lines fit
+    subu t3, a7, a6                         ; lines - 1
+    addiu a1, zero, global_rspq_scratch+2048
+    addiu a3, a1, 256
+    slt at, t3, t2
+    beq at, zero, smr_far
+    addiu t8, t1, 1                         ; (delay slot)
+    vmudn $v3, $v16, $v25[3]                ; its first line in the map, bytes
+    mtc2 t8, $v9[0]
+    addiu t9, zero, global_rspq_scratch
+    subu t9, t0, t9
+    mtc2 t9, $v9[2]
+    mfc2 at, $v25[6]                        ; the map's bytes a line
+    mfc2 k1, $v3[0]
+    addiu k0, zero, global_rspq_scratch
+    subu at, at, t8
+    andi k1, k1, 0xFFFF
+    addu k1, k1, s2
+    addu k1, k1, t0
+    sll v0, at, 20
+    sll at, t3, 12
+    or v0, v0, at
+    jal rspqk_dma_in_async
+    or v0, v0, t1
+smr_near:                                   ; where each pixel's word will be in the piece
+    lqv $v2[0], 16(a1)
+    lqv $v5[0], 48(a1)
+    lqv $v1[0], 0(a1)
+    lqv $v4[0], 32(a1)
+    vge $v2, $v2, $v16[0]
+    vge $v5, $v5, $v16[0]
+    vge $v1, $v1, $v18[0]                   ; (a pixel without light has its place anywhere: held to the rectangle)
+    vge $v4, $v4, $v18[0]                   ; (a pixel without light has its place anywhere: held to the rectangle)
+    vlt $v2, $v2, $v15[0]
+    vlt $v5, $v5, $v15[0]
+    vlt $v1, $v1, $v17[0]
+    vlt $v4, $v4, $v17[0]
+    vsub $v2, $v2, $v16[0]
+    vsub $v5, $v5, $v16[0]
+    vmudh $v3, $v2, $v9[0]
+    vmadh $v3, $v1, $v25[4]
+    vmudh $v6, $v5, $v9[0]
+    vmadh $v6, $v4, $v25[4]
+    vsub $v3, $v3, $v9[1]
+    vsub $v6, $v6, $v9[1]
+    sqv $v3[0], 0(a1)
+    sqv $v6[0], 32(a1)
+    addiu a1, a1, 64
+    bne a1, a3, smr_near
+    nop
+    beq zero, zero, smr_compare
+    nop
+smr_far:                                    ; ---- each pixel for itself: 8 bytes of the map
+    lqv $v2[0], 16(a1)
+    lqv $v1[0], 0(a1)
+    lqv $v5[0], 48(a1)
+    lqv $v4[0], 32(a1)
+    vge $v2, $v2, $v16[0]
+    vge $v1, $v1, $v18[0]                   ; (a pixel without light has its place anywhere: held to the rectangle)
+    vge $v5, $v5, $v16[0]
+    vge $v4, $v4, $v18[0]                   ; (a pixel without light has its place anywhere: held to the rectangle)
+    vlt $v2, $v2, $v15[0]
+    vlt $v1, $v1, $v17[0]
+    vlt $v5, $v5, $v15[0]
+    vlt $v4, $v4, $v17[0]
+    vmudn $v3, $v2, $v25[3]
+    vmadn $v3, $v1, $v25[4]
+    vmudn $v6, $v5, $v25[3]
+    vmadn $v6, $v4, $v25[4]
+    sqv $v3[0], 0(a1)
+    sqv $v6[0], 32(a1)
+    addiu a1, a1, 64
+    bne a1, a3, smr_far
+    nop
+    lw t0, global_rspq_scratch+2536(zero)
+    lui at, 1
+    addu t0, t0, at
+    sw t0, global_rspq_scratch+2536(zero)
+    addiu a1, zero, global_rspq_scratch+2048
+    addiu k0, zero, global_rspq_scratch-8
+    addiu t2, zero, -1                      ; the 8 bytes fetched last
+    addiu v0, zero, 7
+    addiu t9, zero, -8
+smr_eight:
+    addiu t8, a1, 16
+smr_one:
+    lhu t0, 0(a1)
+    addiu a1, a1, 2
+    mfc0 gp, $5                             ; may another DMA be asked for?
+    and t1, t0, t9
+    beq t1, t2, smr_same
+    andi t0, t0, 6                          ; (delay slot)
+    addu t2, t1, zero
+smr_wait:
+    bne gp, zero, smr_wait
+    mfc0 gp, $5                             ; (delay slot)
+    addiu k0, k0, 8
+    addu k1, t1, s2
+    mtc0 k0, $0
+    mtc0 k1, $1
+    mtc0 v0, $2
+smr_same:
+    addu t0, t0, k0
+    bne a1, t8, smr_one
+    sh t0, -2(a1)                           ; (delay slot)
+    addiu a1, a1, 16
+    bne a1, a3, smr_eight
+    nop
+smr_compare:                                ; ---- the map's depths against the pixels'
+    jal rspqk_dma_idle                      ; (and the next tile's depths are here)
+    nop
+    addiu a0, s5, global_rspq_scratch+1536
+    addiu a1, zero, global_rspq_scratch+2048
+    addiu a2, zero, global_rspq_scratch+2368
+    addu a3, a0, zero                       ; the result, over what has been read
+    vadd $v27, $v0, $v25[2]
+smr_eight2:
+    lhu t8, 8(a1)
+    lhu a7, 38(a1)
+    lhu at, 40(a1)
+    lhu gp, 42(a1)
+    lhu a6, 36(a1)
+    lhu t2, 4(a1)
+    lhu k1, 46(a1)
+    lhu t9, 10(a1)
+    lhu t1, 2(a1)
+    lhu a5, 14(a1)
+    lhu t0, 0(a1)
+    lhu a4, 12(a1)
+    lhu t3, 6(a1)
+    lsv $v1[0], 0(t0)
+    lhu k0, 44(a1)
+    lsv $v1[2], 0(t1)
+    lsv $v1[4], 0(t2)
+    lsv $v1[6], 0(t3)
+    lsv $v1[8], 0(t8)
+    lsv $v1[10], 0(t9)
+    lsv $v1[12], 0(a4)
+    lsv $v1[14], 0(a5)
+    lhu v0, 32(a1)
+    lhu v1, 34(a1)
+    lqv $v16[0], 16(a0)
+    vnor $v1, $v1, $v1                      ; turned round
+    lsv $v8[0], 0(v0)
+    lsv $v8[2], 0(v1)
+    lsv $v8[4], 0(a6)
+    lsv $v8[6], 0(a7)
+    vmudl $v2, $v1, $v31[1]                ; c / 2
+    lsv $v8[8], 0(at)
+    vmudl $v1, $v1, $v31[0]                ; c (the slope falls off)
+    lsv $v8[10], 0(gp)
+    lsv $v8[12], 0(k0)
+    lsv $v8[14], 0(k1)
+    lqv $v17[0], 32(a0)
+    vadd $v3, $v1, $v31[2]                 ; c - $800
+    lqv $v15[0], 0(a0)
+    vadd $v4, $v1, $v31[3]                 ; c - $1000
+    lqv $v18[0], 48(a0)
+    vnor $v8, $v8, $v8                      ; turned round
+    addiu a0, a0, 64
+    vadd $v6, $v1, $v31[5]                 ; c - $2000
+    addiu a1, a1, 64
+    vadd $v5, $v1, $v31[4]                 ; c - $1800
+    addiu t0, zero, global_rspq_scratch+2304
+    vadd $v4, $v4, $v4                   ; x 2
+    vmudl $v9, $v8, $v31[1]                ; c / 2
+    vmudl $v8, $v8, $v31[0]                ; c (the slope falls off)
+    vmudh $v6, $v6, $v31[7]                ; x 8
+    vmudh $v5, $v5, $v31[6]                ; x 4
+    vge $v2, $v2, $v3
+    vadd $v11, $v8, $v31[3]                 ; c - $1000
+    vadd $v10, $v8, $v31[2]                 ; c - $800
+    vadd $v12, $v8, $v31[4]                 ; c - $1800
+    vge $v4, $v4, $v5
+    vadd $v13, $v8, $v31[5]                 ; c - $2000
+    vge $v9, $v9, $v10
+    vmudh $v12, $v12, $v31[6]                ; x 4
+    vadd $v11, $v11, $v11                   ; x 2
+    vmudh $v13, $v13, $v31[7]                ; x 8
+    vge $v2, $v2, $v6
+    ldv $v6[0], 0(a2)                   ; the depth's byte goes along
+    vge $v11, $v11, $v12
+    vge $v9, $v9, $v13
+    vge $v1, $v2, $v4                    ; U
+    ldv $v13[0], 8(a2)                   ; the depth's byte goes along
+    addiu a2, a2, 16
+    vge $v8, $v9, $v11                    ; U
+    sdv $v6[0], 8(a3)
+    vlt $v7, $v15, $v1                    ; the map's thing nearer to the light than the pixel: shadow
+    sdv $v13[0], 24(a3)
+    vmrg $v16, $v0, $v16
+    vlt $v14, $v17, $v8                    ; the map's thing nearer to the light than the pixel: shadow
+    vmrg $v18, $v0, $v18
+    vsub $v7, $v27, $v16
+    vsub $v14, $v27, $v18
+    suv $v7[0], 0(a3)
+    suv $v14[0], 16(a3)
+    bne a1, t0, smr_eight2
+    addiu a3, a3, 32
+smr_out:
+    addiu k0, s5, global_rspq_scratch+1536
+    addu k1, s1, zero
+    lui v0, 0x1300                          ; 8 lines of 16 bytes, 304 left out
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x700F
+    xori s5, s5, 256
+    addiu s3, s3, -1
+    bne s3, zero, smr_tile
+    addiu s1, s1, 16                        ; (delay slot)
+    addiu t0, zero, global_rspq_scratch+2544
+    lqv $v1[0], 0(t0)
+    vaddc $v23, $v23, $v1[1]
+    vadd $v24, $v24, $v1[0]
+    vaddc $v21, $v21, $v1[3]
+    vadd $v22, $v22, $v1[2]
+    vaddc $v19, $v19, $v1[5]
+    vadd $v20, $v20, $v1[4]
+    addiu s4, s4, -1
+    bne s4, zero, smr_tiles
+    addiu s1, s1, 2240                      ; (delay slot) seven lines on
+
+    jal rspqk_dma_idle
+    nop
+    lw t0, global_rspq_scratch+2532(zero)
+    lw t1, global_rspq_scratch+2536(zero)
+    mfc0 t2, $12
+    lui t3, 0x5348                          ; "SHAD"
+    ori t3, t3, 0x4144
+    addiu k0, zero, global_rspq_scratch
+    sw t0, 0(k0)
+    sw t2, 4(k0)
+    sw t1, 8(k0)
+    sw t3, 12(k0)
+    lw k1, global_rspqarg+16(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 15
+    lw s5, global_rspq_scratch+2520(zero)
+    lw s4, global_rspq_scratch+2516(zero)
+    lw s3, global_rspq_scratch+2512(zero)
+    lw s2, global_rspq_scratch+2508(zero)
+    lw s1, global_rspq_scratch+2504(zero)
+    lw s0, global_rspq_scratch+2500(zero)
+    lw ra, global_rspq_scratch+2496(zero)
+    jr ra
+    nop
+smr_none:                                   ; ---- the light does not reach this tile: all dark
+    lw t0, global_rspq_scratch+2536(zero)
+    vadd $v1, $v0, $v25[2]
+    addiu t0, t0, 1
+    sw t0, global_rspq_scratch+2536(zero)
+    addiu a0, s5, global_rspq_scratch+1536
+    addiu a2, zero, global_rspq_scratch+2368
+    addiu a3, a0, 128
+smr_dark:
+    ldv $v2[0], 0(a2)
+    suv $v1[0], 0(a0)
+    addiu a0, a0, 16
+    addiu a2, a2, 8
+    bne a0, a3, smr_dark
+    sdv $v2[0], -8(a0)
+    jal rspqk_dma_idle                      ; the next tile's depths are here
+    nop
+    beq zero, zero, smr_out
+    nop
+.data
+.align 16
+smr_k:
+    .half 0x4000, 0x2000, 0xF800, 0xF000, 0xE800, 0xE000, 4, 8
+smr_rows:                                   ; 1,536 bytes in lines of 8, 16, 24 .. 320 bytes: how many
+    .byte 192, 96, 64, 48, 38, 32, 27, 24, 21, 19
+    .byte 17, 16, 14, 13, 12, 12, 11, 10, 10, 9
+    .byte 9, 8, 8, 8, 7, 7, 7, 6, 6, 6
+    .byte 6, 6, 5, 5, 5, 5, 5, 5, 4, 4
+.align 16
+.text
+  EndASM
+EndProcedure
+
+; SmBlur: RspqArg 0 the dark (SmResolve says how it lies), 1 the shade (160 x 108 bytes, an intensity texture), 2 upper half: two depths
+; belong together when their Z words' upper bytes are less than this / 128 apart, lower half: the strength, what 65,536 x the shade's
+; most / 64,512 x 128 is (the program works it out), 3 where the two clocks go.
+; Every pixel becomes the mean of the 4 x 4 from two before it to one after it, across and down: a whole tile of the pattern wherever it
+; stands, so the pattern goes out. A NEIGHBOUR AT ANOTHER DEPTH IS LEFT OUT and the pixel itself, or its own column, counted in its place:
+; the light of the wall behind does not run over the edge of the column before it. First down, then across; the picture's edge is carried on.
+; SCRATCH: 0 four lines of the dark, y - 2 to y + 1, 320 bytes each; 1280 the sums down a line, 16 bits each, with 16 bytes on both sides;
+; 1632 the line's depths in the same way; 1984 two lines of the result, 160 bytes each.
+#RSP_SEGMENT_SmBlur = #SM_SEG_BLUR
+ProcedureNaked SmBlur()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2548(zero)   ; the clock
+    addiu t0, zero, global_rspqarg+8
+    lsv $v31[0], 2(t0)                      ; the strength
+    lsv $v31[2], 0(t0)                      ; the depths' step
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    addiu s3, zero, global_rspq_scratch
+    addiu s4, zero, global_rspq_scratch+320
+    addiu s5, zero, global_rspq_scratch+640
+    addiu s6, zero, global_rspq_scratch+960
+    addu k0, s3, zero                       ; line 0 three times, line 1
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+    jal rspqk_dma_in_async
+    addu k0, s4, zero
+    jal rspqk_dma_in_async
+    addu k0, s5, zero
+    addu k0, s6, zero
+    jal rspqk_dma_in_async
+    addiu k1, s0, 320
+    addu s2, zero, zero                     ; y
+smb_line:
+    jal rspqk_dma_idle                      ; line y + 1 is here, the last result gone
+    nop
+    addu t0, s3, zero
+    addu t1, s4, zero
+    addu t2, s5, zero
+    addu t3, s6, zero
+    addiu a5, zero, global_rspq_scratch+1296
+    addiu a4, zero, 10
+smb_down:                                   ; 16 pixels
+    luv $v4[0], 8(t0)
+    luv $v18[0], 24(t2)
+    luv $v6[0], 8(t2)
+    luv $v19[0], 24(t3)
+    luv $v16[0], 24(t0)
+    luv $v17[0], 24(t1)
+    vsub $v4, $v4, $v6
+    luv $v7[0], 8(t3)
+    vsub $v19, $v19, $v18
+    luv $v5[0], 8(t1)
+    vsub $v16, $v16, $v18
+    luv $v14[0], 16(t2)
+    vsub $v17, $v17, $v18
+    luv $v0[0], 0(t0)
+    vsub $v7, $v7, $v6
+    luv $v2[0], 0(t2)
+    vsub $v5, $v5, $v6
+    luv $v12[0], 16(t0)
+    vabs $v4, $v4, $v4
+    luv $v13[0], 16(t1)
+    vabs $v17, $v17, $v17
+    luv $v3[0], 0(t3)
+    vabs $v19, $v19, $v19
+    luv $v15[0], 16(t3)
+    vabs $v5, $v5, $v5
+    luv $v1[0], 0(t1)
+    vabs $v7, $v7, $v7
+    addiu t0, t0, 32
+    vabs $v16, $v16, $v16
+    addiu t1, t1, 32
+    vlt $v4, $v4, $v31[1]
+    sqv $v18[0], 368(a5)
+    vmrg $v0, $v0, $v2             ; too far off in depth: the pixel's own instead
+    sqv $v6[0], 352(a5)
+    vlt $v19, $v19, $v31[1]
+    addiu t3, t3, 32
+    vmrg $v15, $v15, $v14             ; too far off in depth: the pixel's own instead
+    addiu t2, t2, 32
+    vlt $v16, $v16, $v31[1]
+    addiu a4, a4, -1
+    vmrg $v12, $v12, $v14             ; too far off in depth: the pixel's own instead
+    vlt $v5, $v5, $v31[1]
+    vmrg $v1, $v1, $v2             ; too far off in depth: the pixel's own instead
+    vlt $v17, $v17, $v31[1]
+    vmrg $v13, $v13, $v14             ; too far off in depth: the pixel's own instead
+    vlt $v7, $v7, $v31[1]
+    vmrg $v3, $v3, $v2             ; too far off in depth: the pixel's own instead
+    vadd $v21, $v14, $v15
+    vadd $v20, $v12, $v13
+    vadd $v8, $v0, $v1
+    vadd $v9, $v2, $v3
+    vadd $v20, $v20, $v21
+    vadd $v8, $v8, $v9
+    sqv $v20[0], 16(a5)
+    sqv $v8[0], 0(a5)
+    bne a4, zero, smb_down
+    addiu a5, a5, 32
+
+    slti at, s2, 106                        ; line y + 2 over line y - 2, the last one again at the end
+    addiu t0, zero, 107
+    beq at, zero, smb_edge
+    addu k0, s3, zero
+    addiu t0, s2, 2
+smb_edge:
+    sll k1, t0, 8
+    sll at, t0, 6
+    addu k1, k1, at
+    addu k1, k1, s0
+    jal rspqk_dma_in_async
+    addiu v0, zero, 319
+
+    lhu t0, global_rspq_scratch+1296(zero)  ; the edges carried on
+    lhu t1, global_rspq_scratch+1614(zero)
+    lhu t2, global_rspq_scratch+1648(zero)
+    lhu t3, global_rspq_scratch+1966(zero)
+    sh t0, global_rspq_scratch+1292(zero)
+    sh t0, global_rspq_scratch+1294(zero)
+    sh t1, global_rspq_scratch+1616(zero)
+    sh t2, global_rspq_scratch+1644(zero)
+    sh t2, global_rspq_scratch+1646(zero)
+    sh t3, global_rspq_scratch+1968(zero)
+
+    andi a6, s2, 1
+    sll at, a6, 7
+    sll a6, a6, 5
+    addu a6, a6, at
+    addiu a6, a6, global_rspq_scratch+1984  ; the result
+    addu a7, a6, zero
+    addiu t0, zero, global_rspq_scratch+1292 ; pixels x - 2
+    addiu t1, zero, global_rspq_scratch+1294 ; x - 1
+    addiu t2, zero, global_rspq_scratch+1296 ; x
+    addiu t3, zero, global_rspq_scratch+1298 ; x + 1
+    addiu a4, zero, 10
+smb_across:                                 ; 16 pixels
+    lqv $v18[0], 368(t2)
+    lqv $v4[0], 352(t0)
+    lqv $v5[0], 352(t1)
+    lrv $v5[0], 368(t1)
+    lqv $v16[0], 368(t0)
+    lrv $v16[0], 384(t0)
+    lqv $v6[0], 352(t2)
+    lrv $v4[0], 368(t0)
+    lqv $v19[0], 368(t3)
+    vsub $v16, $v16, $v18
+    lqv $v17[0], 368(t1)
+    vsub $v5, $v5, $v6
+    lqv $v7[0], 352(t3)
+    vsub $v4, $v4, $v6
+    lrv $v7[0], 368(t3)
+    lrv $v19[0], 384(t3)
+    vabs $v16, $v16, $v16
+    lrv $v17[0], 384(t1)
+    vabs $v5, $v5, $v5
+    lqv $v12[0], 16(t0)
+    vabs $v4, $v4, $v4
+    lqv $v1[0], 0(t1)
+    vsub $v19, $v19, $v18
+    lrv $v1[0], 16(t1)
+    vsub $v17, $v17, $v18
+    lqv $v2[0], 0(t2)
+    vsub $v7, $v7, $v6
+    lqv $v14[0], 16(t2)
+    vlt $v5, $v5, $v31[1]
+    lqv $v13[0], 16(t1)
+    vabs $v19, $v19, $v19
+    lrv $v12[0], 32(t0)
+    vabs $v17, $v17, $v17
+    lqv $v0[0], 0(t0)
+    vabs $v7, $v7, $v7
+    lrv $v0[0], 16(t0)
+    vmrg $v1, $v1, $v2
+    lrv $v13[0], 32(t1)
+    vlt $v16, $v16, $v31[1]
+    lqv $v15[0], 16(t3)
+    vmrg $v12, $v12, $v14
+    lrv $v15[0], 32(t3)
+    vlt $v4, $v4, $v31[1]
+    lqv $v3[0], 0(t3)
+    vmrg $v0, $v0, $v2
+    lrv $v3[0], 16(t3)
+    vlt $v17, $v17, $v31[1]
+    addiu a4, a4, -1
+    vmrg $v13, $v13, $v14
+    addiu t1, t1, 32
+    vlt $v19, $v19, $v31[1]
+    addiu t0, t0, 32
+    vmrg $v15, $v15, $v14
+    addiu t2, t2, 32
+    vlt $v7, $v7, $v31[1]
+    addiu t3, t3, 32
+    vmrg $v3, $v3, $v2
+    vmudm $v20, $v12, $v31[0]
+    vmadm $v20, $v13, $v31[0]
+    vmadm $v20, $v14, $v31[0]
+    vmadm $v20, $v15, $v31[0]
+    vmudm $v8, $v0, $v31[0]
+    vmadm $v8, $v1, $v31[0]
+    vmadm $v8, $v2, $v31[0]
+    vmadm $v8, $v3, $v31[0]
+    suv $v20[0], 8(a7)
+    suv $v8[0], 0(a7)
+    bne a4, zero, smb_across
+    addiu a7, a7, 16
+
+    addu k0, a6, zero
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+    addu t0, s3, zero                       ; the lines move on
+    addu s3, s4, zero
+    addu s4, s5, zero
+    addu s5, s6, zero
+    addu s6, t0, zero
+    addiu s1, s1, 160
+    addiu s2, s2, 1
+    slti at, s2, 108
+    bne at, zero, smb_line
+    nop
+    jal rspqk_dma_idle
+    nop
+    lw t0, global_rspq_scratch+2548(zero)
+    mfc0 t1, $12
+    addiu k0, zero, global_rspq_scratch
+    sw t0, 0(k0)
+    sw t1, 4(k0)
+    lw k1, global_rspqarg+12(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 7
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+; SmStamp: RspqArg 0 where: the RCP's clock (24 bits) and the end of what the RDP has been given, 8 bytes.
+#RSP_SEGMENT_SmStamp = #SM_SEG_BLUR
+ProcedureNaked SmStamp()
+  ASM
+    lw k1, global_rspqarg+0(zero)
+    mfc0 t0, $12
+    mfc0 t1, $9
+    addiu k0, zero, global_rspqarg+0
+    sw t0, 0(k0)
+    sw t1, 4(k0)
+    j rspqk_dma_out                         ; it returns to our caller
+    addiu v0, zero, 7
+  EndASM
+EndProcedure

@@ -38,3 +38,4 @@ MotionBlur/*.z64
 NormalMaps/*.z64
 Ocean/*.z64
 Reflections/*.z64
+ShadowMaps/*.z64

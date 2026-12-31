@@ -1,0 +1,96 @@
+; ======================================================================
+;  sm_tour.n64 - the camera: the tour, the controller
+; ======================================================================
+#LEG = 75                                 ; pictures from one stop of the tour to the next
+#STOPS = 14
+
+; The tour's place at picture tourAt: a smooth curve through the stops (Catmull and Rom's), the last one leading to the first. The views
+; change at pictures of the tour. 1 when the tour is over.
+Procedure.i Tour()
+  Protected n.i = tourAt / #LEG, k.i, a.i, b.i, c.i, d.i, f.d, f2.d, f3.d, wa.d, wb.d, wc.d, wd.d, x.d, y.d, z.d
+  Protected Dim at.d[6]
+  If n >= #STOPS : ProcedureReturn 1 : EndIf
+  n_leg = n
+  a = ?marks
+  While tourAt >= PeekL(a) : view = PeekL(a + 4) : bias = PeekL(a + 8) : a = a + 12 : Wend
+  a = ?stops + ((n + #STOPS - 1) % #STOPS) * 24 : b = ?stops + n * 24
+  c = ?stops + ((n + 1) % #STOPS) * 24 : d = ?stops + ((n + 2) % #STOPS) * 24
+  f = tourAt % #LEG : f = f / #LEG : f2 = f * f : f3 = f2 * f
+  wa = (2.0 * f2 - f - f3) * 0.005 : wb = (2.0 - 5.0 * f2 + 3.0 * f3) * 0.005                       ; (the stops are in hundredths)
+  wc = (f + 4.0 * f2 - 3.0 * f3) * 0.005 : wd = (f3 - f2) * 0.005
+  For k = 0 To 5
+    at[k] = PeekL(a + k * 4) * wa + PeekL(b + k * 4) * wb + PeekL(c + k * 4) * wc + PeekL(d + k * 4) * wd
+  Next
+  ex = at[0] : ey = at[1] : ez = at[2]
+  x = at[3] - ex : y = at[4] - ey : z = at[5] - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+  tourAt = tourAt + 1
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, f.d, r.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : bias = 10 : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : bias = 10 : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  If byHand = 0 : bias = 10 : EndIf                  ; (the tour shows wrong ones too)
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 4 : view = 0 : EndIf : EndIf
+  If b & #LPM_PAD_R : If bias < 40 : bias = bias + 1 : EndIf : EndIf
+  If b & #LPM_PAD_L : If bias > 0 : bias = bias - 1 : EndIf : EndIf
+  yaw = yaw + x * 0.045
+  If b & #LPM_PAD_C_UP : pitch = pitch + 2.2 : If pitch > 75.0 : pitch = 75.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : pitch = pitch - 2.2 : If pitch < -75.0 : pitch = -75.0 : EndIf : EndIf
+  f = y * 0.0018 : r = 0.0
+  If b & #LPM_PAD_C_RIGHT : r = 0.11 : EndIf
+  If b & #LPM_PAD_C_LEFT : r = -0.11 : EndIf
+  LpmT3dSinCos(LpmT3dRad(yaw))
+  ex = ex + lpm_t3d_sin * f + lpm_t3d_cos * r
+  ez = ez - lpm_t3d_cos * f + lpm_t3d_sin * r
+  ey = ey + LpmT3dSin(LpmT3dRad(pitch)) * f          ; walking the way one looks
+  If ex < -7.0 : ex = -7.0 : EndIf : If ex > 7.0 : ex = 7.0 : EndIf
+  If ey < 0.7 : ey = 0.7 : EndIf : If ey > 3.3 : ey = 3.3 : EndIf
+  If ez < -7.0 : ez = -7.0 : EndIf : If ez > 7.0 : ez = 7.0 : EndIf
+EndProcedure
+
+DataSection
+; The tour's stops: the eye, x y z, and the point it looks at, in hundredths of a unit.
+stops:
+  Data.l 0, 180, 660, 0, 140, 0                      ; from the south walk, through its way out
+  Data.l 20, 190, 400, -50, 120, -200
+  Data.l 120, 260, 360, 220, 90, 60                  ; the wheel
+  Data.l 390, 250, 290, 180, 50, 30
+  Data.l 400, 220, -120, 100, 70, 100                ; behind it
+  Data.l 140, 240, -360, -120, 90, 60
+  Data.l -60, 200, -390, -210, 160, -170             ; the statue
+  Data.l -390, 230, -340, -110, 90, 40
+  Data.l -400, 190, 0, 0, 100, 0
+  Data.l -630, 170, 0, 0, 130, 20                    ; into the west walk
+  Data.l -630, 180, -300, -200, 120, 100             ; along it, looking out between the columns
+  Data.l -630, 170, 0, -100, 130, 100
+  Data.l -340, 260, 20, 50, 60, 60                   ; the court from above
+  Data.l -50, 270, 390, 40, 40, -40
+; The views: from this picture of the tour on, this view with this bias (hundredths of a unit). Beside the statue it shows both wrong ones.
+marks:
+  Data.l 0, 1, 10, 170, 0, 10, 320, 1, 10, 430, 3, 10, 530, 1, 10, 555, 1, 40, 600, 1, 0, 645, 4, 10
+  Data.l 720, 1, 10, 800, 0, 10, 900, 2, 10, 960, 1, 10, $7FFFFFFF, 0, 0
+EndDataSection
