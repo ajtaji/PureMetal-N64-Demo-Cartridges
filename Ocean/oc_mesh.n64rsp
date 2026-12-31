@@ -1,0 +1,374 @@
+; ======================================================================
+;  oc_mesh.n64rsp - the surface: every vertex raised by the sea's height, and coloured by the sky it mirrors
+; ======================================================================
+;  WHAT. #OC_CMD_MESH, argument 0 the numbers (below), 1 their bytes. The surface is a grid round the camera: a middle and rings,
+;  each with coarser cells, cut into quarters. A quarter is a mesh of 13 rows of 13 vertices, 16 places a row. The numbers
+;  list the quarters that can be seen; for each vertex of each the RSP takes the height and the two slopes from the sea and writes the
+;  whole vertex. The vertices lie on places of the sea, so nothing is interpolated. Along a quarter's outer edge every second vertex takes the
+;  mean of its two neighbours: that is where the coarser ring's edge runs, and so there is no crack.
+;  The waves are made lower towards the far rings, whose cells are too wide for them.
+;  THE COLOUR is the sky's where the mirrored ray goes. u is the ray from the eye, length 1; the slopes X, Z tilt the water:
+;    elevation = clamp(2 (u across x X + u along x Z) - u up)
+;    sky = horizon + (middle - horizon) x clamp(3 elevation) + (top - middle) x 4/3 x clamp(elevation - 0.3125), times the sun's side of the sky
+;    then towards the sun's colour by the path: clamp(10 (u . sun - 0.90))^2; then darker where the ray is steep: the water mirrors less there
+;  alpha is how much of the finer of a ring's two textures shows (Water in ocean.n64): clamp(2,048 / distance x a + b), its numbers by the ring.
+;  THE NUMBERS, 128 bytes, then 16 a quarter:
+;    +0 the first long sea's rows (the second lies 16 KB behind)   +4 how many quarters   +8, +10 the grid's middle in cells of the sea, 0 to 63
+;    +16 the eye from the grid's middle in 16ths of a unit, across and up and along; the wind; 20 16ths a cell; 64; 128; how fast the waves go down
+;    +32 where they start to; the sun's direction across, along; 16384 3 10240 24576; the weakest mirror
+;    +48 the sky away from the sun 0.45, 0.55; the path 0.90, 10, its strength; 255; two places for alpha's numbers
+;    +64 the horizon's colour, middle - horizon, a place for alpha's greatest, 32767     +80 (top - middle) x 4/3, the sun's colour     +96 0 to 12, then 12s
+;    a quarter: +0 its vertices   +4, +6 its first cell across and along, from the grid's middle   +8 cells of the sea a cell
+;               +10 the mesh's units a cell, +12 the height's factor   +14 the outer edge's row, +15 its column, 255 for none
+;  THE SCRATCH: 0 the numbers; 448 and 704 the row of the two seas; 960 the row's heights and slopes, 32 bytes each; 1056 the columns' places in a
+;  row of a sea; 1088 the edge's heights above and below; 1104 the row's vertices, 384 bytes; 2512 registers kept.
+; ======================================================================
+#RSP_SEGMENT_OcMesh = #OC_SEG_MESH
+ProcedureNaked OcMesh()
+  ASM
+    ctc2  zero, $0                           ; no carries: adds and compares take the values alone
+    ctc2  zero, $2
+    sw    s0, global_rspq_scratch+2512(zero)
+    sw    s1, global_rspq_scratch+2516(zero)
+    sw    s2, global_rspq_scratch+2520(zero)
+    sw    s3, global_rspq_scratch+2524(zero)
+    sw    s4, global_rspq_scratch+2528(zero)
+    sw    s5, global_rspq_scratch+2532(zero)
+    sw    s6, global_rspq_scratch+2536(zero)
+    sw    s7, global_rspq_scratch+2540(zero)
+    sw    ra, global_rspq_scratch+2544(zero)
+    lw    k1, global_rspqarg+0(zero)
+    lw    v0, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspq_scratch+0
+    jal   rspqk_dma_in
+    addiu v0, v0, -1                         ; (slot)
+    vxor  $v0, $v0, $v0                      ; $v0: 0
+    lqv   $v31[0], global_rspq_scratch+16(zero)
+    lqv   $v30[0], global_rspq_scratch+32(zero)
+    lqv   $v29[0], global_rspq_scratch+48(zero)
+    lqv   $v28[0], global_rspq_scratch+64(zero)
+    lqv   $v27[0], global_rspq_scratch+80(zero)
+    vadd  $v25, $v0, $v30[0]                 ; three of them in every element
+    vadd  $v24, $v0, $v30[3]
+    lw    s7, global_rspq_scratch+4(zero)    ; s7: quarters left
+    addiu s0, zero, global_rspq_scratch+128  ; s0: this quarter
+ocm_quarter:
+    lh    t0, 4(s0)                          ; the columns' places in a row of the sea
+    lh    t1, 8(s0)
+    lh    t2, global_rspq_scratch+8(zero)
+    addiu t3, zero, 13
+    addiu a0, zero, global_rspq_scratch+1056
+    addu  t2, t2, t0
+    addu  s6, t2, zero                       ; (s6: the first column, for the texture)
+ocm_place:
+    andi  t8, t2, 63
+    srl   t9, t8, 3
+    andi  t8, t8, 7
+    sll   t9, t9, 5
+    sll   t8, t8, 1
+    addu  t8, t8, t9
+    sh    t8, 0(a0)
+    addu  t2, t2, t1
+    addiu t3, t3, -1
+    bne   t3, zero, ocm_place
+    addiu a0, a0, 2                          ; (slot)
+    lh    t3, 10(s0)
+    lh    t2, 12(s0)
+    mtc2  t1, $v19[0]                        ; the quarter's cell, first column, units a cell, height's factor
+    mtc2  t0, $v19[2]
+    mtc2  t3, $v19[4]
+    mtc2  t2, $v19[6]
+    andi  s6, s6, 63
+    addiu s6, s6, -32
+    addiu t8, zero, 96
+    addiu a5, zero, 7                        ; a5: 4 texels a cell of the sea ...
+    bne   t1, t8, ocm_scale
+    addiu t8, zero, 128                      ; (slot)
+    addiu a5, zero, 4                        ; ... half a texel in the farthest ring: it takes the long sea's texture alone
+    addiu t8, zero, 16
+ocm_scale:
+    subu  t0, s6, t0
+    sllv  t0, t0, a5
+    mtc2  t0, $v19[8]                        ; S of the grid's middle, and S a cell
+    mtc2  t8, $v19[10]
+    ; alpha's numbers: how fast it goes with 2,048 / the distance, from where (in halves of the scale), the greatest
+    addiu t2, zero, 395                      ; the two inner rings: the small sea, to 49 units
+    addiu t3, zero, -1
+    slti  t0, t1, 8
+    bne   t0, zero, ocm_alpha
+    addiu t9, zero, 19661                    ; (slot)
+    addiu t2, zero, 4681                     ; the next: the long sea's texture all to 84 units, its average from 117
+    addiu t3, zero, -5
+    slti  t0, t1, 16
+    bne   t0, zero, ocm_alpha
+    addiu t9, zero, 32767                    ; (slot)
+    addiu t2, zero, 9362                     ; the far ones: the average all to 167 units, its mean colour from 234
+ocm_alpha:
+    mtc2  t3, $v29[12]
+    mtc2  t2, $v29[14]
+    mtc2  t9, $v28[12]
+    lh    s1, 6(s0)                          ; s1: the row's cell, from the grid's middle
+    lh    s6, global_rspq_scratch+10(zero)
+    addu  s6, s6, s1
+    andi  s6, s6, 63
+    addiu s6, s6, -32
+    subu  s6, s6, s1                         ; s6: the same for the rows
+    lw    s2, 0(s0)                          ; s2: the vertices in RDRAM
+    addu  s3, zero, zero                     ; s3: the row
+ocm_row:
+    ; the row's constants
+    addu  t0, s1, s6
+    sllv  t0, t0, a5
+    sll   t1, s1, 7
+    lh    t2, 10(s0)
+    mtc2  s1, $v18[0]
+    mtc2  t2, $v18[2]
+    mtc2  t0, $v18[4]
+    mtc2  t1, $v18[6]
+    vadd  $v1, $v0, $v18[0]
+    vadd  $v20, $v0, $v18[2]                 ; T
+    vmudh $v21, $v1, $v18[1]                 ; Z
+    vmudh $v23, $v1, $v31[4]
+    vmudh $v22, $v1, $v31[6]                 ; 128ths, for the distance from the middle
+    vsub  $v23, $v23, $v31[2]                ; from the eye
+    ; the row of the two seas
+    lh    t0, global_rspq_scratch+10(zero)
+    lw    s4, global_rspq_scratch+0(zero)
+    addu  t0, t0, s1
+    andi  t0, t0, 63
+    sll   s5, t0, 8
+    addiu k0, zero, global_rspq_scratch+448
+    addu  k1, s4, s5
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    addiu k0, zero, global_rspq_scratch+704
+    addiu k1, k1, 16384
+    jal   rspqk_dma_in                       ; waited: the row before has left, too
+    addiu v0, zero, 255                      ; (slot)
+    addiu a0, zero, global_rspq_scratch+960
+    addiu a1, zero, global_rspq_scratch+1056
+    addiu a2, a0, 26
+ocm_take:
+    lhu   t0, 0(a1)
+    addiu a1, a1, 2
+    lhu   t1, global_rspq_scratch+448(t0)
+    lhu   t2, global_rspq_scratch+464(t0)
+    lhu   t3, global_rspq_scratch+704(t0)
+    addiu a0, a0, 2
+    sh    t1, -2(a0)
+    sh    t2, 30(a0)
+    bne   a0, a2, ocm_take
+    sh    t3, 62(a0)                         ; (slot)
+    ; the outer edge: every second vertex on the line between its neighbours
+    lbu   t0, 14(s0)
+    bne   t0, s3, ocm_noedge
+    addiu a0, zero, global_rspq_scratch+960  ; (slot)
+    addiu a2, a0, 24
+ocm_edge:
+    lh    t0, 0(a0)
+    lh    t1, 4(a0)
+    addiu a0, a0, 4
+    addu  t0, t0, t1
+    sra   t0, t0, 1
+    bne   a0, a2, ocm_edge
+    sh    t0, -2(a0)                         ; (slot)
+ocm_noedge:
+    andi  t0, s3, 1
+    beq   t0, zero, ocm_shade
+    lbu   t1, 15(s0)                         ; (slot)
+    addiu t2, zero, 255
+    beq   t1, t2, ocm_shade
+    sll   t1, t1, 1                          ; (slot)
+    addiu a3, t1, global_rspq_scratch+960    ; the edge's vertex in this row ...
+    lhu   t3, global_rspq_scratch+1056(t1)   ; ... and its place in a row of the sea
+    lh    t0, 8(s0)
+    sll   t0, t0, 8
+    subu  t1, s5, t0                         ; the rows above and below, 64 of them in a ring
+    andi  t1, t1, 0x3F00
+    addu  t2, s5, t0
+    andi  t2, t2, 0x3F00
+    addu  t1, t1, t3
+    addu  t2, t2, t3
+    addu  t1, t1, s4
+    addu  k1, t2, s4
+    andi  t3, t3, 6
+    addiu k0, zero, global_rspq_scratch+1088
+    srl   k1, k1, 3
+    sll   k1, k1, 3
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 7                        ; (slot)
+    addiu k0, zero, global_rspq_scratch+1096
+    srl   k1, t1, 3
+    jal   rspqk_dma_in
+    sll   k1, k1, 3                          ; (slot)
+    lh    t0, global_rspq_scratch+1088(t3)
+    lh    t1, global_rspq_scratch+1096(t3)
+    addu  t0, t0, t1
+    sra   t0, t0, 1
+    sh    t0, 0(a3)
+ocm_shade:
+    addiu a0, zero, global_rspq_scratch+960
+    addiu a1, zero, global_rspq_scratch+96
+    addiu a2, zero, global_rspq_scratch+1104
+    addiu t0, a2, 384
+    ; eight vertices; the order is the two units' pairs
+ocm_eight:
+    lqv   $v1[0], 0(a1)
+    lqv   $v3[0], 0(a0)
+    lqv   $v4[0], 32(a0)
+    lqv   $v5[0], 64(a0)
+    vmudh $v1, $v1, $v19[0]                  ; the cell, from the middle of the grid
+    vmulf $v3, $v3, $v31[3]
+    sqv   $v21[0], 32(a2)
+    vmulf $v4, $v4, $v31[3]
+    sqv   $v0[0], 48(a2)
+    vmulf $v5, $v5, $v31[3]
+    vadd  $v1, $v1, $v19[1]
+    sqv   $v0[0], 64(a2)
+    sqv   $v0[0], 80(a2)
+    sqv   $v20[0], 176(a2)
+    addiu a1, a1, 16
+    vmudh $v2, $v1, $v31[6]
+    vmudh $v6, $v1, $v19[2]
+    vmudh $v7, $v1, $v31[4]                  ; from the eye: 16ths of a unit
+    vmulf $v8, $v2, $v2
+    sqv   $v6[0], 0(a2)
+    vmacf $v8, $v22, $v22
+    vmudh $v2, $v1, $v19[5]
+    vmulf $v8, $v8, $v31[7]
+    vadd  $v2, $v2, $v19[4]
+    vsub  $v7, $v7, $v31[0]
+    vsub  $v8, $v25, $v8                     ; how much of the waves is left out here
+    sqv   $v2[0], 160(a2)
+    vadd  $v8, $v8, $v8
+    vge   $v8, $v8, $v0
+    vmulf $v3, $v3, $v8
+    vmulf $v4, $v4, $v8
+    vmulf $v5, $v5, $v8
+    vmulf $v9, $v3, $v19[3]                  ; the height, as the mesh wants it
+    vmulf $v10, $v3, $v31[5]
+    sqv   $v9[0], 16(a2)
+    vsub  $v10, $v10, $v31[1]
+    vmudh $v11, $v7, $v7                     ; the distance squared, 32 bits
+    vmadh $v11, $v10, $v10
+    vmadh $v11, $v23, $v23
+    vsar  $v11, $v11, 8
+    vsar  $v12, $v12, 9
+    vrsqh $v13, $v0, $v11[0]                 ; 2^31 / the distance, element by element
+    vrsql $v14, $v0, $v12[0]
+    vrsqh $v13, $v0, $v11[1]
+    vrsql $v14, $v1, $v12[1]
+    vrsqh $v13, $v1, $v11[2]
+    vrsql $v14, $v2, $v12[2]
+    vrsqh $v13, $v2, $v11[3]
+    vrsql $v14, $v3, $v12[3]
+    vrsqh $v13, $v3, $v11[4]
+    vrsql $v14, $v4, $v12[4]
+    vrsqh $v13, $v4, $v11[5]
+    vrsql $v14, $v5, $v12[5]
+    vrsqh $v13, $v5, $v11[6]
+    vrsql $v14, $v6, $v12[6]
+    vrsqh $v13, $v6, $v11[7]
+    vrsql $v14, $v7, $v12[7]
+    vrsqh $v13, $v7, $v11[0]
+    vmudm $v15, $v7, $v14                    ; the eye's ray, length 1: $v15 across, $v16 up, $v17 along
+    vmadh $v15, $v7, $v13
+    vmudm $v16, $v10, $v14
+    vmadh $v16, $v10, $v13
+    vmudm $v17, $v23, $v14
+    vmadh $v17, $v23, $v13
+    vmulf $v4, $v15, $v4                     ; the mirrored ray's elevation
+    vmacf $v4, $v17, $v5
+    vadd  $v4, $v4, $v4
+    vsub  $v4, $v4, $v16
+    vge   $v4, $v4, $v0
+    vmulf $v5, $v15, $v30[1]                 ; how near it is to the sun's side
+    vmacf $v5, $v17, $v30[2]
+    vmudh $v6, $v4, $v30[4]                  ; the sky: from the horizon to the middle ...
+    vsub  $v7, $v4, $v30[5]                  ; ... and from the middle to the top
+    vmulf $v8, $v16, $v30[6]                 ; the mirror is weaker the steeper the ray
+    vge   $v7, $v7, $v0
+    vadd  $v8, $v8, $v24
+    vadd  $v8, $v8, $v8
+    vmulf $v9, $v5, $v24
+    vge   $v8, $v8, $v30[7]
+    vadd  $v9, $v9, $v24
+    vmulf $v9, $v9, $v9
+    vmulf $v9, $v9, $v29[0]
+    vadd  $v9, $v9, $v29[1]
+    vsub  $v5, $v5, $v29[2]                  ; the sun's path
+    vge   $v5, $v5, $v0
+    vmudh $v5, $v5, $v29[3]
+    vmulf $v5, $v5, $v5
+    vmulf $v5, $v5, $v29[4]
+    vmulf $v10, $v6, $v28[3]
+    vmacf $v10, $v7, $v27[0]
+    vadd  $v10, $v10, $v28[0]
+    vmulf $v10, $v10, $v9
+    vmulf $v11, $v6, $v28[4]
+    vmacf $v11, $v7, $v27[1]
+    vadd  $v11, $v11, $v28[1]
+    vmulf $v11, $v11, $v9
+    vmulf $v12, $v6, $v28[5]
+    vmacf $v12, $v7, $v27[2]
+    vadd  $v12, $v12, $v28[2]
+    vmulf $v12, $v12, $v9
+    vadd  $v15, $v0, $v27[3]
+    vsub  $v15, $v15, $v10
+    vmulf $v15, $v15, $v5
+    vadd  $v10, $v10, $v15
+    vmulf $v10, $v10, $v8
+    vmulf $v10, $v10, $v29[5]
+    vadd  $v16, $v0, $v27[4]
+    sqv   $v10[0], 96(a2)
+    vsub  $v16, $v16, $v11
+    vmulf $v16, $v16, $v5
+    vadd  $v11, $v11, $v16
+    vmulf $v11, $v11, $v8
+    vmulf $v11, $v11, $v29[5]
+    vadd  $v17, $v0, $v27[5]
+    sqv   $v11[0], 112(a2)
+    vsub  $v17, $v17, $v12
+    vmulf $v17, $v17, $v5
+    vadd  $v12, $v12, $v17
+    vmulf $v12, $v12, $v8
+    vmulf $v12, $v12, $v29[5]
+    vmudn $v14, $v14, $v29[7]                ; alpha: how much of the finer texture
+    vmadh $v14, $v13, $v29[7]
+    vmadh $v13, $v24, $v29[6]
+    sqv   $v12[0], 128(a2)
+    vge   $v13, $v13, $v0
+    vlt   $v13, $v13, $v28[6]
+    vmulf $v13, $v13, $v29[5]
+    sqv   $v13[0], 144(a2)
+    addiu a2, a2, 192
+    bne   a2, t0, ocm_eight
+    addiu a0, a0, 16                         ; (slot)
+    addiu k0, zero, global_rspq_scratch+1104
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 383                      ; (slot)
+    lh    t0, 8(s0)
+    addiu s2, s2, 384
+    addiu s3, s3, 1
+    addiu t1, zero, 13
+    bne   s3, t1, ocm_row
+    addu  s1, s1, t0                         ; (slot)
+    addiu s7, s7, -1
+    bne   s7, zero, ocm_quarter
+    addiu s0, s0, 16                         ; (slot)
+    jal   rspqk_dma_idle
+    nop
+    lw    s0, global_rspq_scratch+2512(zero)
+    lw    s1, global_rspq_scratch+2516(zero)
+    lw    s2, global_rspq_scratch+2520(zero)
+    lw    s3, global_rspq_scratch+2524(zero)
+    lw    s4, global_rspq_scratch+2528(zero)
+    lw    s5, global_rspq_scratch+2532(zero)
+    lw    s6, global_rspq_scratch+2536(zero)
+    lw    s7, global_rspq_scratch+2540(zero)
+    lw    ra, global_rspq_scratch+2544(zero)
+    jr    ra
+    nop
+  EndASM
+EndProcedure

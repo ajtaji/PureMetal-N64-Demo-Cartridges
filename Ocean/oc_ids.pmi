@@ -1,0 +1,16 @@
+; ======================================================================
+;  oc_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's. The assembly compares with these numbers.
+#OC_CMD_PHASE = 32                ; oc_wave.n64rsp: the spectrum at a moment
+#OC_CMD_TURN = 33                 ; oc_wave.n64rsp: one direction of the inverse Fourier transform
+#OC_CMD_PAINT = 34                ; oc_paint.n64rsp: the water's colour, 32 x 32 texels
+#OC_CMD_SOFT = 35                ; oc_soft.n64rsp: the same for far away, averaged down
+#OC_CMD_SHOW = 36                ; oc_show.n64rsp: a field or a spectrum as a picture
+#OC_CMD_MESH = 37                 ; oc_mesh.n64rsp: the surface's vertices
+#OC_CMD_STAMP = 38                ; oc_prog.n64rsp: a time stamp
+#OC_CMD_LAST = 39
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#OC_SEG_WAVE = 1
+#OC_SEG_PAINT = 2
+#OC_SEG_MESH = 3

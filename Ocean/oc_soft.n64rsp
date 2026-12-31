@@ -1,0 +1,139 @@
+; ======================================================================
+;  oc_soft.n64rsp - the water's colour for far away: the long sea's texture averaged down, and its mean colour
+; ======================================================================
+;  WHY. A texel of the long sea's texture is 2.5 units. Far off, one line of the picture covers many of them, and taking one of them for
+;  all makes the water there speckled. So the surface goes from this texture to one with texels of 10 units, and from that to one colour.
+;  WHAT. #OC_CMD_SOFT: arguments 0 the texture (32 x 32, 16 bits), 1 where to: 8 x 8 texels, each the mean of 4 x 4, and
+;  2 where to: the sum of all 64 for red, green, blue, 16 bits each and one of nothing: 31,744 is the brightest.
+;  THE SCRATCH: 0 the texture, 2048 the result, 2176 a row's sums, 2224 the three sums, 2528 a register kept.
+; ======================================================================
+#RSP_SEGMENT_OcSoft = #OC_SEG_PAINT
+ProcedureNaked OcSoft()
+  ASM
+ocf_start:
+    ctc2  zero, $0                           ; no carries: adds take the values alone
+    sw    ra, global_rspq_scratch+2528(zero)
+    lw    k1, global_rspqarg+0(zero)
+    addiu k0, zero, global_rspq_scratch+0
+    jal   rspqk_dma_in
+    addiu v0, zero, 2047                     ; (slot)
+    vxor  $v0, $v0, $v0                      ; $v0: 0
+    addiu t0, zero, 0x07C0
+    addiu t1, zero, 0x003E
+    addiu t2, zero, 32
+    addiu t3, zero, 1024
+    addiu t8, zero, -32768
+    mtc2  t0, $v31[0]                        ; green's bits, blue's
+    mtc2  t1, $v31[2]
+    mtc2  t2, $v31[4]                        ; and what brings red, green, blue down to 0 to 31
+    mtc2  t3, $v31[6]
+    mtc2  t8, $v31[8]
+    addiu t0, zero, 8
+    addiu t1, zero, 0x01F0
+    addiu t2, zero, 128
+    addiu t3, zero, 4
+    addiu t8, zero, 8192
+    addiu t9, zero, 1
+    mtc2  t0, $v30[0]                        ; a half; five bits; to their places in a texel; its last bit
+    mtc2  t1, $v30[2]
+    mtc2  t2, $v30[4]
+    mtc2  t3, $v30[6]
+    mtc2  t8, $v30[8]
+    mtc2  t9, $v30[10]
+    vxor  $v20, $v20, $v20                   ; the sums of all
+    vxor  $v21, $v21, $v21
+    vxor  $v22, $v22, $v22
+    addiu a0, zero, global_rspq_scratch+0
+    addiu a1, zero, global_rspq_scratch+2048
+    addiu a2, a1, 128
+ocf_row:
+    addiu a3, zero, global_rspq_scratch+2176
+    addiu t0, a3, 16
+ocf_eight:                                   ; four rows of eight texels: two sums of 4 x 4
+    lqv   $v1[0], 0(a0)
+    lqv   $v2[0], 64(a0)
+    lqv   $v3[0], 128(a0)
+    lqv   $v4[0], 192(a0)
+    vmudl $v5, $v1, $v31[2]
+    vmadl $v5, $v2, $v31[2]
+    vmadl $v5, $v3, $v31[2]
+    vmadl $v5, $v4, $v31[2]
+    vand  $v6, $v1, $v31[0]
+    vand  $v7, $v2, $v31[0]
+    vand  $v8, $v3, $v31[0]
+    vand  $v9, $v4, $v31[0]
+    vmudl $v6, $v6, $v31[3]
+    vmadl $v6, $v7, $v31[3]
+    vmadl $v6, $v8, $v31[3]
+    vmadl $v6, $v9, $v31[3]
+    vand  $v7, $v1, $v31[1]
+    vand  $v8, $v2, $v31[1]
+    vand  $v9, $v3, $v31[1]
+    vand  $v10, $v4, $v31[1]
+    vmudl $v7, $v7, $v31[4]
+    vmadl $v7, $v8, $v31[4]
+    vmadl $v7, $v9, $v31[4]
+    vmadl $v7, $v10, $v31[4]
+    vadd  $v5, $v5, $v5[1q]                  ; along the four: elements 0 and 4 hold the sums
+    vadd  $v6, $v6, $v6[1q]
+    vadd  $v7, $v7, $v7[1q]
+    vadd  $v5, $v5, $v5[2h]
+    vadd  $v6, $v6, $v6[2h]
+    vadd  $v7, $v7, $v7[2h]
+    ssv   $v5[0], 0(a3)
+    ssv   $v5[8], 2(a3)
+    ssv   $v6[0], 16(a3)
+    ssv   $v6[8], 18(a3)
+    ssv   $v7[0], 32(a3)
+    ssv   $v7[8], 34(a3)
+    addiu a3, a3, 4
+    bne   a3, t0, ocf_eight
+    addiu a0, a0, 16                         ; (slot)
+    lqv   $v5[0], -16(a3)
+    lqv   $v6[0], 0(a3)
+    lqv   $v7[0], 16(a3)
+    vadd  $v20, $v20, $v5
+    vadd  $v21, $v21, $v6
+    vadd  $v22, $v22, $v7
+    vadd  $v5, $v5, $v30[0]
+    vadd  $v6, $v6, $v30[0]
+    vadd  $v7, $v7, $v30[0]
+    vand  $v5, $v5, $v30[1]
+    vand  $v6, $v6, $v30[1]
+    vand  $v7, $v7, $v30[1]
+    vmudn $v5, $v5, $v30[2]
+    vmudn $v6, $v6, $v30[3]
+    vmudl $v7, $v7, $v30[4]
+    vor   $v5, $v5, $v6
+    vor   $v7, $v7, $v30[5]
+    addiu a0, a0, 192                        ; the three rows below are done, too
+    vor   $v5, $v5, $v7
+    addiu a1, a1, 16
+    bne   a1, a2, ocf_row
+    sqv   $v5[0], -16(a1)                    ; (slot)
+    vadd  $v20, $v20, $v20[1q]
+    vadd  $v21, $v21, $v21[1q]
+    vadd  $v22, $v22, $v22[1q]
+    vadd  $v20, $v20, $v20[2h]
+    vadd  $v21, $v21, $v21[2h]
+    vadd  $v22, $v22, $v22[2h]
+    vadd  $v20, $v20, $v20[4]
+    vadd  $v21, $v21, $v21[4]
+    vadd  $v22, $v22, $v22[4]
+    ssv   $v20[0], 32(a3)                     ; (a3: 2192)
+    ssv   $v21[0], 34(a3)
+    ssv   $v22[0], 36(a3)
+    ssv   $v0[0], 38(a3)
+    addiu k0, zero, global_rspq_scratch+2048
+    lw    k1, global_rspqarg+4(zero)
+    jal   rspqk_dma_out
+    addiu v0, zero, 127                      ; (slot)
+    addiu k0, zero, global_rspq_scratch+2224
+    lw    k1, global_rspqarg+8(zero)
+    jal   rspqk_dma_out
+    addiu v0, zero, 7                        ; (slot)
+    lw    ra, global_rspq_scratch+2528(zero)
+    jr    ra
+    nop
+  EndASM
+EndProcedure

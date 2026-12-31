@@ -1,0 +1,797 @@
+; ======================================================================
+;  ocean.n64 - PureMetal tech demo: the ocean (Nintendo 64)
+; ======================================================================
+;  Waves from a wind's spectrum by a Fourier transform, as in Jerry Tessendorf, "Simulating Ocean Water", 1999 to 2001. The fast
+;  transform: James Cooley and John Tukey, 1965. This program is an independent implementation in PureMetal, from the published methods.
+;
+;  WHAT IT IS. The open sea at sunset. Every picture the RSP turns the phases of two seas of 4,096 waves on to the present moment and adds them
+;  up by three inverse Fourier transforms of 64 x 64: the height and the slopes of the long sea, and the slopes of a short one for the
+;  small chop. From these it raises and colours the surface's vertices and paints the water's two textures.
+;
+;  ONE PICTURE. NextBuffer waits until the RDP has finished the picture before, so nothing reads the sea, the meshes or the textures any
+;  more. The CPU writes the camera and sends, all in the one queue:
+;    1. the sky, for the RDP to draw while the RSP works
+;    2. the waves: for each of the three spectra the phases, then the transform down the columns and along the rows   (oc_wave.n64rsp)
+;    3. the two textures, and the long sea's averaged down for far away                                (oc_paint.n64rsp, oc_soft.n64rsp)
+;    4. the vertices of the grid's quarters that can be seen                                                         (oc_mesh.n64rsp)
+;    5. in a view, the pictures of the heights and slopes or of the waves                                  (oc_show.n64rsp)
+;    6. the surface, by the library's 3D pipeline: opaque, one layer. The short sea's texture near the eye, the long one's farther off, then
+;       its average, then one colour: between the deep water's colour and the vertices', which is the sky's where the water mirrors it
+;  WHAT FLOATS takes its height and its tilt from the same heights: the CPU reads them where the boat and the buoy are, from the picture before.
+;  THE TIME is counted in fields of 1/60 second and goes on by the pace, so the sea's speed is right as long as no picture is late.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the Z buffer, 153,600 bytes, to $A0296800            the RDP's
+;    $A0298000  the 3D pipeline's work buffer, 32 KB                 the RSP's
+;    $A02A0000  the 3D pipeline's two RDP lists, 2 x 255 KB          written by the RSP, read by the RDP
+;    $A0320000  the sea: a spectrum at its moment, 16 KB; a transform half done, 16 KB; three transforms' results, 3 x 16 KB          the RSP's
+;    $A0334000  the water's two textures, 2 KB each                  written by the RSP, read by the RDP
+;    $A0335000  the numbers of the RSP's commands, 2 KB; $A0335800 its time stamps; $A0335900 the texture for far away and its mean
+;    $A0336000  oc_sea.bin, 148,784 bytes, below $A035B000           written by the PI, read by the RSP
+;    $A035B000  oc_mesh.bin, below $A0390000                         written by the PI, the grid's vertices by the RSP
+;    $A0390000  oc_art.bin: clouds, lines, a light, the views' numbers, 6,656 bytes                  written by the PI
+;    $A0392000  the views' two pictures of 64 x 64 x 16, 8 KB each   written by the RSP, read by the RDP
+;    $A03A0000  the frame blocks (768 bytes each) and, from $A03A1000, the object blocks (128)       written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B0100  the long sea's heights as the round's last picture had them, 16 KB: to compare with the model      written by the CPU
+;    $A03B5000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;  An Expansion Pak is not used, and so its last 4 KB are left alone.
+; ======================================================================
+;  THE RESULT WORDS, at $A03B0000, written after every picture of the tour's first round, the first word when it has ended (times in microseconds, a picture's from its start to the RDP's last pixel):
+;    +00 $4F43454E ("OCEN"), or $4641494C when the setting up failed   +04 the steps that ran, a bit each: 511 all
+;    +08 the RDP library's errors   +0C lists dropped   +10 the 3D library's error   +14 the font's   +18 the program's own refusals
+;    +1C pictures   +20 late by either meaning   +24 whole picture longer than its three fields   +28 shown more than three fields
+;    +2C a picture on average, +30 the longest   +34 the CPU on average, +38 the most   +3C the most bytes a picture wrote for the RDP, +40 of how many
+;    +44 the most quarters of the grid   +48 waves, textures, vertices, drawing on the RSP on average, +58 the most of each
+;    +68 THE LONGEST PICTURE: its number, its view, the CPU, the four parts, its quarters, its bytes
+;    +8C the time of the heights kept at +100 (16 KB, oc_wave.n64rsp's first field)   +90 quarters on average x 10   +94 pictures without the finest ring
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "oc_ids.pmi"
+
+ASM
+  .rspfile "oc_prog.n64rsp"               ; cartridge file 0
+  .cartfile "oc_small.pmft"               ; 1: Lato 11
+  .cartfile "oc_sea.bin"                  ; 2: the wave tables, the twiddles, the RSP's numbers
+  .cartfile "oc_mesh.bin"                 ; 3: the meshes
+  .cartfile "oc_title.pmft"               ; 4: Lato 14
+  .cartfile "oc_art.bin"                  ; 5: the clouds, the grid's lines, a light, the views' numbers
+EndASM
+
+#PICTURES = $A0200000
+#ZBUFFER = $A0271000
+#WORK = $A0298000 : #WORK_ROOM = $8000
+#LISTS = $A02A0000 : #LISTS_ROOM = $7F800
+#SPECTRUM = $A0320000
+#HALFWAY = $A0324000
+#FIELDS = $A0328000                       ; three of $4000: height + i slope across, slope along + i sharpness, the short sea's slopes
+#WATER = $A0334000                        ; the long sea's texture, + $800 the short one's
+#NUMBERS = $A0335000                      ; the vertices' numbers; + $300 and + $340 the textures'
+#STAMPS = $A0335800                       ; 8 bytes each
+#SOFT = $A0335900                         ; the long sea's texture as 8 x 8 texels; + $80 the sums of its colours
+#SEA = $A0336000 : #SEA_ROOM = $25000
+#MESHES = $A035B000 : #MESHES_ROOM = $35000
+#ART = $A0390000 : #ART_ROOM = $2000      ; the clouds; + $1000 the lines; + $1400 the light; + $1800 the views' numbers, $80 each
+#SHOWN = $A0392000                        ; two pictures of $2000
+#FRAMES = $A03A0000                       ; $300 each: the world's, the sky's
+#OBJECTS = $A03A1000                      ; $80 each
+#OUT = $A03B0000 : #OUT_WORDS = 64
+#KEPT = $A03B0100                         ; the first field after the round's last picture, 16 KB
+#PROG = $A03B5000
+
+#TABLES = #SEA + 1024                     ; the wave tables, 49,168 bytes each
+#TABLE = 49168
+#OWN = #TABLES + 3 * #TABLE               ; the numbers as oc_assets.py made them: 64, 64, 128 bytes
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#FOV = 54.0
+#NEAR = 1.5
+#FAR = 1500.0
+#PIXELS = 235.514                         ; 120 / tan 27: how large a unit is at distance 1
+#CELL = 1.25                              ; a cell of the long sea
+#SUNX = 0.118160                          ; the sun's direction, as in oc_assets.py
+#SUNY = 0.128007
+#SUNZ = -0.984709
+#O_WORLD = 0                              ; the object blocks: what stands still; the sky; the grid near and far
+#O_SKY = 1
+#O_NEAR = 2
+#O_FAR = 3
+#O_ROCK = 4
+#O_BOAT = 5
+#O_BUOY = 6
+#RINGS = 6
+#E_WHOLE = 24                             ; mesh numbers: the second ring without a hole, the sky, the sun, the rock, the boat, the buoy
+#E_SKY = 28
+#E_SUN = 29
+#E_ROCK = 30
+#E_BOAT = 31
+#E_BUOY = 32
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second
+#ALL_STEPS = 511
+#SEEN_OCEAN = 0                           ; the views
+#SEEN_GRID = 1
+#SEEN_HEIGHTS = 2
+#SEEN_WAVES = 3
+#LONG = 1000                              ; pictures of the tour
+#STOPS = 11
+#FADE = 8
+#CARD = 160                               ; pictures a page of the title card stays, unless a button goes on: 8 seconds
+#ALONE = 200                              ; pictures without a hand until the tour begins again
+#FULL = 44000                             ; the load controller's microseconds
+#EASY = 38000
+#ROCKX = -78.0
+#ROCKZ = -135.0
+#BUOYX = 6.0
+#BUOYZ = -34.0
+#LAMP = 30.0
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]
+Global Dim mesh.i[40], meshes.i, Dim recs.i[12]
+Global ex.d, ey.d, ez.d, lookX.d, lookY.d, lookZ.d, headX.d, headZ.d, wind.d = 0.7
+Global time.i, view.i, picture.i, sent.i, ownErrs.i, quarters.i, snapX.i, snapZ.i
+Global lookDown.d, wide.d                            ; the view's half width at 1 along the heading
+Global Dim seen.i[24]                                ; the quarters in view, in the order the RSP makes them
+Global startAt.i, drawnAt.i, cpuDone.i, cpuUs.i, wholeUs.i, drawUs.i, paceUs.i, late.i, overstay.i, slow.i
+Global Dim part.i[8]                                 ; microseconds: the waves, the textures, the vertices, the drawing on the RSP
+Global wrote.i
+Global farRed.i = 135, farGreen.i = 132, farBlue.i = 128     ; the mean colour of the long sea's texture, a picture late
+; the round's sums
+Global t_pictures.i, t_whole.i, t_most.i, t_cpu.i, t_cpuMost.i, t_wrote.i, t_quarters.i, t_sumQuarters.i, t_done.i, t_coarse.i, Dim t_part.i[8], Dim t_partMost.i[8], Dim longest.i[12]
+Global now.i, byHand.i, idle.i, held.i, yaw.d, handX.d, handY.d, handZ.d, handWind.d
+Global coarse.i, hold.i, easy.i                      ; the load controller: the finest ring left out
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SEA
+; ----------------------------------------------------------------------
+
+Procedure.i Q15(x.d)
+  If x > 0.9999 : ProcedureReturn 32767 : EndIf
+  If x < -1.0 : x = -1.0 : EndIf
+  ProcedureReturn LpmT3dTrunc(x * 32768.0)
+EndProcedure
+
+; A texture's numbers from the camera's heading. The eye's ray is taken as going down by high in 1; steep: how strongly a slope counts;
+; flat: the mirror of still water.
+Procedure PaintNumbers(at.i, high.d, steep.d, flat.d)
+  Protected x.d, y.d, z.d, l.d, hx.d, hy.d, hz.d
+  l = 1.0 / LpmT3dSqrt(1.0 + high * high)
+  x = -headX * l : y = high * l : z = -headZ * l     ; from the water to the eye
+  hx = x + #SUNX : hy = y + #SUNY : hz = z + #SUNZ   ; the slope that mirrors the sun into it stands across this
+  PokeW(at + 16, Q15(steep * x * 0.5)) : PokeW(at + 18, Q15(steep * z * 0.5)) : PokeW(at + 20, Q15(flat * 0.5))
+  PokeW(at + 22, Q15(-hx / hy)) : PokeW(at + 24, Q15(-hz / hy))
+  PokeW(at + 60, Q15(wind))
+EndProcedure
+
+; Is any of the flat piece from (x0 z0) to (x1 z1), from the eye, in view? Not when all four corners are behind the eye, or all to one side.
+Procedure.i Piece(x0.d, z0.d, x1.d, z1.d)
+  Protected c.i, x.d, z.d, a.d, b.d, behind.i, left.i, right.i
+  For c = 0 To 3
+    x = x0 : z = z0
+    If c & 1 : x = x1 : EndIf
+    If c & 2 : z = z1 : EndIf
+    a = z * headX - x * headZ                        ; to the right of the heading
+    b = x * headX + z * headZ                        ; along it
+    If b < 0.0 : behind = behind + 1 : EndIf
+    If a > b * wide : right = right + 1 : EndIf
+    If -a > b * wide : left = left + 1 : EndIf
+  Next
+  ProcedureReturn Bool(behind < 4 And left < 4 And right < 4)
+EndProcedure
+
+; Which quarters of the grid can be seen. A ring's quarter is an L round the finer ring: two pieces. The eye looks down by lookDown in 1 along the
+; heading, so the picture's lower corners reach farther to the side than its middle.
+Procedure InView()
+  Protected r.i, k.i, n.i, u.d, big.d, hole.d, midX.d, midZ.d, sx.d, sz.d, l.d
+  l = LpmT3dSqrt(1.0 + lookDown * lookDown)
+  wide = 160.0 * l / (#PIXELS - 120.0 * lookDown)
+  midX = snapX * #CELL - ex : midZ = snapZ * #CELL - ez
+  quarters = 0
+  For r = coarse To #RINGS - 1
+    n = PeekL(?ringTable + r * 12)
+    u = n * #CELL : big = u * 12.0 : hole = 0.0
+    If r = 5 : hole = u * 2.0 : big = u * 8.0 : ElseIf r > coarse : hole = u * 6.0 : EndIf
+    For k = 0 To 3
+      sx = -1.0 : sz = -1.0
+      If k & 1 : sx = 1.0 : EndIf
+      If k & 2 : sz = 1.0 : EndIf
+      n = Piece(midX + sx * hole, midZ, midX + sx * big, midZ + sz * big)
+      If n = 0 And r > coarse : n = Piece(midX, midZ + sz * hole, midX + sx * hole, midZ + sz * big) : EndIf
+      If n And quarters < 20 : seen[quarters] = r * 4 + k : quarters = quarters + 1 : EndIf
+    Next
+  Next
+EndProcedure
+
+; The mesh of the quarter in view i.
+Procedure.i Quarter(i.i)
+  If coarse And seen[i] < 8 : ProcedureReturn mesh[#E_WHOLE - 4 + seen[i]] : EndIf
+  ProcedureReturn mesh[seen[i]]
+EndProcedure
+
+; The numbers of the vertices: the camera, the wind, the list of quarters.
+Procedure MeshNumbers()
+  Protected i.i, at.i, r.i, k.i, n.i
+  PokeL(#NUMBERS, #FIELDS & $1FFFFFFF) : PokeL(#NUMBERS + 4, quarters)
+  PokeW(#NUMBERS + 8, snapX & 63) : PokeW(#NUMBERS + 10, snapZ & 63)
+  PokeW(#NUMBERS + 16, LpmT3dTrunc((ex - snapX * #CELL) * 16.0)) : PokeW(#NUMBERS + 18, LpmT3dTrunc(ey * 16.0)) : PokeW(#NUMBERS + 20, LpmT3dTrunc((ez - snapZ * #CELL) * 16.0))
+  PokeW(#NUMBERS + 22, Q15(wind))
+  For i = 0 To quarters - 1
+    at = #NUMBERS + 128 + i * 16 : r = seen[i] >> 2 : k = seen[i] & 3
+    n = PeekL(?ringTable + r * 12)
+    PokeL(at, (Quarter(i) + 80) & $1FFFFFFF)
+    PokeW(at + 4, (1 - (k & 1)) * -12 * n) : PokeW(at + 6, (1 - (k >> 1)) * -12 * n)
+    PokeW(at + 8, n) : PokeW(at + 10, PeekL(?ringTable + r * 12 + 4)) : PokeW(at + 12, PeekL(?ringTable + r * 12 + 8))
+    PokeB(at + 14, (k >> 1) * 12) : PokeB(at + 15, (k & 1) * 12)
+  Next
+EndProcedure
+
+Procedure Stamp(k.i)
+  LpmRspqCmd(rq, #OC_CMD_STAMP, (#STAMPS + k * 8) & $1FFFFFFF, 0, 0)
+EndProcedure
+
+; The view's picture p (0, 1) from the array at from, by the numbers n.
+Procedure Show(n.i, p.i, from.i)
+  n = #ART + $1800 + n * $80
+  PokeL(n, from & $1FFFFFFF) : PokeL(n + 4, (#SHOWN + p * $2000) & $1FFFFFFF)
+  LpmRspqCmd(rq, #OC_CMD_SHOW, n & $1FFFFFFF, 0, 0)
+EndProcedure
+
+; The sea at the present moment, its textures and vertices: all on the RSP, in the queue's order.
+Procedure SendSea()
+  Protected k.i, s.i = #SPECTRUM & $1FFFFFFF, h.i = #HALFWAY & $1FFFFFFF, a.i = #SEA & $1FFFFFFF, f.i = #FIELDS & $1FFFFFFF
+  Stamp(0)
+  For k = 0 To 2
+    LpmRspqCmd(rq, #OC_CMD_PHASE, (#TABLES + k * #TABLE) & $1FFFFFFF, s, time & $FFFFFFFF)
+    If view = #SEEN_WAVES And k <> 1 : Show(2 + (k >> 1), k >> 1, #SPECTRUM) : EndIf
+    LpmRspqCmd(rq, #OC_CMD_TURN, a, s, h)
+    LpmRspqCmd(rq, #OC_CMD_TURN, a + 512, h, f + k * $4000)
+  Next
+  Stamp(1)
+  LpmRspqCmd(rq, #OC_CMD_PAINT, (#NUMBERS + $300) & $1FFFFFFF, 0, 0)
+  LpmRspqCmd(rq, #OC_CMD_PAINT, (#NUMBERS + $340) & $1FFFFFFF, 0, 0)
+  LpmRspqCmd(rq, #OC_CMD_SOFT, #WATER & $1FFFFFFF, #SOFT & $1FFFFFFF, (#SOFT + $80) & $1FFFFFFF)
+  If view = #SEEN_HEIGHTS : Show(0, 0, #FIELDS) : Show(1, 1, #FIELDS + $4000) : EndIf
+  Stamp(2)
+  LpmRspqCmd(rq, #OC_CMD_MESH, #NUMBERS & $1FFFFFFF, 128 + quarters * 16, 0)
+  Stamp(3)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+Procedure Draw(ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAMES + Bool(ob = #O_SKY) * $300, #OBJECTS + ob * $80, m) = 0 : ownErrs = ownErrs + 1 : EndIf
+EndProcedure
+
+; Object block ob: moved to (x y z).
+Procedure Put(ob.i, x.d, y.d, z.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x, y, z)
+  LpmT3dObject(#OBJECTS + ob * $80, #M)
+EndProcedure
+
+; What floats: its height, its heading and its tilt in degrees.
+Procedure Float(ob.i, x.d, y.d, z.d, heading.d, bow.d, side.d)
+  LpmT3dIdentity(#M)
+  LpmT3dTranslate(#M, x, y, z)
+  LpmT3dRotate(#M, heading, 0.0, 1.0, 0.0)
+  LpmT3dRotate(#M, bow, 1.0, 0.0, 0.0)
+  LpmT3dRotate(#M, side, 0.0, 0.0, 1.0)
+  LpmT3dObject(#OBJECTS + ob * $80, #M)
+EndProcedure
+
+; The long sea's height at (x z), between four places, from the picture before; lower far off, as the grid's vertices are.
+Procedure.d SeaAt(x.d, z.d)
+  Protected gx.d = x / #CELL + 4096.0, gz.d = z / #CELL + 4096.0, ix.i, iz.i, a.i, b.i, c.i, d.i, v.d, far.d
+  ix = LpmT3dTrunc(gx) : iz = LpmT3dTrunc(gz) : gx = gx - ix : gz = gz - iz
+  a = #FIELDS + ((iz & 63) << 8) : b = #FIELDS + (((iz + 1) & 63) << 8)
+  c = ((ix & 56) << 2) + ((ix & 7) << 1) : ix = ix + 1 : d = ((ix & 56) << 2) + ((ix & 7) << 1)
+  v = (PeekW(a + c) * (1.0 - gx) + PeekW(a + d) * gx) * (1.0 - gz) + (PeekW(b + c) * (1.0 - gx) + PeekW(b + d) * gx) * gz
+  x = x - ex : z = z - ez
+  far = 1.06 - 1.94 * (x * x + z * z) / 102400.0
+  If far > 1.0 : far = 1.0 : EndIf
+  If far < 0.0 : far = 0.0 : EndIf
+  ProcedureReturn v * far * wind / 8192.0
+EndProcedure
+
+; The boat on its way, and the buoy: height and tilt from four places round each.
+Procedure Afloat()
+  Protected x.d = -30.0 + now * 0.052, z.d = -12.0 - now * 0.030, a.d, b.d, c.d, d.d
+  a = SeaAt(x + 2.6, z - 1.5) : b = SeaAt(x - 2.6, z + 1.5) : c = SeaAt(x + 0.8, z + 1.39) : d = SeaAt(x - 0.8, z - 1.39)       ; bow, stern, right, left
+  Float(#O_BOAT, x, (a + b + c + d) * 0.25 + 0.20, z, -60.0, LpmT3dAtan2(a - b, 6.0) * 57.3, LpmT3dAtan2(c - d, 3.2) * 40.0 - 6.0)
+  a = SeaAt(#BUOYX + 1.2, #BUOYZ) : b = SeaAt(#BUOYX - 1.2, #BUOYZ) : c = SeaAt(#BUOYX, #BUOYZ + 1.2) : d = SeaAt(#BUOYX, #BUOYZ - 1.2)
+  Float(#O_BUOY, #BUOYX, (a + b + c + d) * 0.25, #BUOYZ, 0.0, LpmT3dAtan2(d - c, 2.4) * 57.3, LpmT3dAtan2(a - b, 2.4) * 57.3)
+EndProcedure
+
+; The sky with its clouds, and the sun, without depth.
+Procedure Sky()
+  Protected h.i
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | $C00 | #LPM_RDP_PERSP, 0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpEnvColour(219, 133, 117, 255)                ; the clouds' colour
+  LpmRdpCombiner2(#LPM_CC_ENV, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  h = LpmRdpLoadTexture(#ART, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP_S)
+  If h = 0 : ownErrs = ownErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  LpmT3dTexture(h)
+  Draw(#O_SKY, mesh[#E_SKY])
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmT3dRdpFlush(rq)
+  LpmT3dTexture(0)
+  Draw(#O_SKY, mesh[#E_SUN])
+EndProcedure
+
+; The rock, the boat, the buoy, and the lamp's light, which goes round.
+Procedure Scenery()
+  Protected x.d, z.d, f.d, r.i, h.i, s.i, px.i, py.i
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  LpmT3dTexture(0)
+  Draw(#O_ROCK, mesh[#E_ROCK]) : Draw(#O_BOAT, mesh[#E_BOAT]) : Draw(#O_BUOY, mesh[#E_BUOY])
+  If LpmT3dProject(#P, #V, #ROCKX, #LAMP, #ROCKZ) = 0 : ProcedureReturn : EndIf
+  x = ex - #ROCKX : z = ez - #ROCKZ
+  f = LpmT3dCos(time * 0.021 - LpmT3dAtan2(x, z))    ; how near the beam is to the eye: once round in five seconds
+  If f < 0.0 : f = 0.0 : EndIf
+  f = f * f : f = f * f : f = f * f
+  r = LpmT3dTrunc(#PIXELS * (2.5 + 9.0 * f) / LpmT3dSqrt(x * x + z * z)) + 2
+  px = LpmT3dTrunc(lpm_t3d_px) : py = LpmT3dTrunc(lpm_t3d_py)
+  If px + r < 0 Or px - r > 319 Or py + r < 0 Or py - r > 239 Or r > 200 : ProcedureReturn : EndIf
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpPrimColour(255, 236, 170, 110 + LpmT3dTrunc(f * 145.0))
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  h = LpmRdpLoadTexture(#ART + $1400, 32, 32, #LPM_TEX_IA8)
+  If h = 0 : ownErrs = ownErrs + 1 : EndIf
+  s = 16384 / r
+  LpmRdpTextureRectSub(px - r, py - r, px + r, py + r, 0, 0, s, s)
+EndProcedure
+
+; The two pictures of a view, 128 x 128 pixels each: a picture is as large as the RDP's texture memory twice, so in two halves.
+Procedure Pictures()
+  Protected k.i, n.i, x.i
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(20, 14, 300, 150)
+  LpmRdpModeOneCycle(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For k = 0 To 1
+    LpmRdpTextureForget(#SHOWN + k * $2000)
+    x = 24 + k * 144
+    For n = 0 To 1
+      If LpmRdpLoadTextureSub(#SHOWN + k * $2000, 64, 0, n * 32, 64, 32, #LPM_TEX_RGBA16) = 0 : ownErrs = ownErrs + 1 : EndIf
+      LpmRdpTextureRectSub(x, 18 + n * 64, x + 128, 82 + n * 64, 0, n * 1024, 512, 512)
+    Next
+  Next
+EndProcedure
+
+; The grid's lines over a surface half as bright.
+Procedure Lines()
+  LpmRdpPrimColour(255, 236, 170, 150)
+  LpmRdpCombiner2(#LPM_CC_PRIM, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_COMBINED, #LPM_CC_ENV, #LPM_CC_PRIM_ALPHA, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+EndProcedure
+
+; Two of the water's textures in TMEM together. 0: the short sea's, 32 texels on 8 cells, and the long one's, 32 on 64. 1: the long one's and its
+; average, 8 on 64. 2: the average alone. 3 to 6: the lines, a cell of
+; ring 0 to 3. The vertices' alpha goes from the first to the second, by the distance (oc_mesh.n64rsp).
+Procedure WaterTextures(which.i)
+  Protected h.i, n.i = 2
+  recs[0] = #WATER + $800 : recs[1] = 32 : recs[2] = 32 : recs[3] = 32 : recs[4] = #LPM_TEX_RGBA16 | #LPM_TEX_WRAP : recs[5] = 0
+  recs[6] = #WATER : recs[7] = 32 : recs[8] = 32 : recs[9] = 32 : recs[10] = #LPM_TEX_RGBA16 | #LPM_TEX_WRAP : recs[11] = LpmRdpTexShift(3, 3)
+  If which >= 3
+    recs[0] = #ART + $1000 : recs[4] = #LPM_TEX_I8 | #LPM_TEX_WRAP : recs[5] = LpmRdpTexShift(which - 6, which - 6) : n = 1
+  ElseIf which
+    For h = 0 To 5 : recs[h] = recs[h + 6] : Next
+    h = (which - 1) * 6
+    recs[6 - h] = #SOFT : recs[7 - h] = 8 : recs[8 - h] = 8 : recs[9 - h] = 8 : recs[10 - h] = #LPM_TEX_RGBA16 | #LPM_TEX_WRAP : recs[11 - h] = LpmRdpTexShift(5, 5)
+    If which = 2 : n = 1 : EndIf
+  EndIf
+  h = LpmRdpLoadTextures(@recs[0], n)
+  If h = 0 : ownErrs = ownErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  If LpmT3dTextureLevels(h, 1) = 0 : ownErrs = ownErrs + 1 : EndIf
+EndProcedure
+
+Procedure Water()
+  Protected i.i, now.i = -1, which.i
+  LpmRdpTextureForget(#WATER) : LpmRdpTextureForget(#WATER + $800) : LpmRdpTextureForget(#SOFT)       ; the RSP has painted them anew
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | $C00 | #LPM_RDP_PERSP, 0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpEnvColour(8, 31, 51, 255)                    ; the deep water's colour
+  LpmRdpPrimColour(farRed, farGreen, farBlue, 255)
+  LpmRdpCombiner2(#LPM_CC_TEX0, #LPM_CC_TEX1, #LPM_CC_SHADE_ALPHA, #LPM_CC_TEX1, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_SHADE, #LPM_CC_ENV, #LPM_CC_COMBINED, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For i = 0 To quarters - 1
+    which = 0
+    If seen[i] >= 16 : which = 2 : ElseIf seen[i] >= 12 : which = 1 : EndIf
+    If view = #SEEN_GRID And seen[i] < 16 : which = 3 + (seen[i] >> 2) : EndIf
+    If which <> now
+      If which >= 3 And now < 3 : Lines() : EndIf
+      If which = 2                                   ; from the average to the texture's mean colour
+        LpmRdpPrimColour(farRed, farGreen, farBlue, 255)
+        LpmRdpCombiner2(#LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_SHADE_ALPHA, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_SHADE, #LPM_CC_ENV, #LPM_CC_COMBINED, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+      EndIf
+      WaterTextures(which) : now = which
+    EndIf
+    Draw(#O_NEAR + Bool(seen[i] >= 16), Quarter(i))
+  Next
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, wake.i
+  Repeat
+    wake = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, wake, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure.i Between(a.i, b.i)                        ; two stamps' time apart in microseconds
+  ProcedureReturn ((PeekL(#STAMPS + b * 8) - PeekL(#STAMPS + a * 8)) & $FFFFFF) * 2 / 125
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The result words as they are so far, after every picture of the first round: a run that ends early still tells its times.
+Procedure Words()
+  Protected k.i, n.i = t_pictures
+  If n = 0 : n = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, LpmFontError()) : PokeL(#OUT + $18, ownErrs)
+  PokeL(#OUT + $1C, t_pictures) : PokeL(#OUT + $20, late) : PokeL(#OUT + $24, slow) : PokeL(#OUT + $28, overstay)
+  PokeL(#OUT + $2C, t_whole / n) : PokeL(#OUT + $30, t_most) : PokeL(#OUT + $34, t_cpu / n) : PokeL(#OUT + $38, t_cpuMost)
+  PokeL(#OUT + $3C, t_wrote) : PokeL(#OUT + $40, LpmT3dRdpBuffersBytes()) : PokeL(#OUT + $44, t_quarters)
+  For k = 0 To 3 : PokeL(#OUT + $48 + k * 4, t_part[k] / n) : PokeL(#OUT + $58 + k * 4, t_partMost[k]) : Next
+  For k = 0 To 8 : PokeL(#OUT + $68 + k * 4, longest[k]) : Next
+  PokeL(#OUT + $8C, time) : PokeL(#OUT + $90, t_sumQuarters * 10 / n)
+  PokeL(#OUT + $94, t_coarse)
+EndProcedure
+
+; The first round has ended, or the setting up failed: the heights of its last picture, and last of all the magic word.
+Procedure Result()
+  Protected k.i
+  If t_pictures = 0 : Words() : EndIf
+  For k = 0 To $3FF8 Step 8 : PokeQ(#KEPT + k, PeekQ(#FIELDS + k)) : Next
+  If steps = #ALL_STEPS : PokeL(#OUT, $4F43454E) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("OCEAN DONE")
+EndProcedure
+
+; The picture before has ended: its times, and the load controller. A picture that took too long: the finest ring goes. Thirty with room: it comes back.
+Procedure Ended()
+  Protected k.i, n.i
+  cpuUs = Us(cpuDone - startAt)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = cpuUs : If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  For k = 0 To 3 : part[k] = Between(k, k + 1) : Next
+  wrote = (PeekL(#STAMPS + 36) & $FFFFFF) - (#LISTS & $FFFFFF)
+  farRed = PeekW(#SOFT + $80) * 255 / 31744 : farGreen = PeekW(#SOFT + $82) * 255 / 31744 : farBlue = PeekW(#SOFT + $84) * 255 / 31744
+  If hold : hold = hold - 1 : EndIf
+  If wholeUs > #FULL
+    easy = 0
+    If hold = 0 And coarse = 0 : coarse = 1 : hold = 6 : EndIf
+  ElseIf wholeUs < #EASY
+    easy = easy + 1
+    If easy > 30 : easy = 0 : coarse = 0 : EndIf
+  EndIf
+  n = Bool(t_pictures > 0 And LpmDisplayDeltaFields() > #PACE)
+  k = Bool(wholeUs > paceUs)
+  If t_done = 0
+    slow = slow + k : overstay = overstay + n : late = late + (k | n)
+    t_pictures = t_pictures + 1 : t_coarse = t_coarse + coarse
+    t_sumQuarters = t_sumQuarters + quarters
+    t_whole = t_whole + wholeUs : t_cpu = t_cpu + cpuUs
+    If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+    If wrote > t_wrote : t_wrote = wrote : EndIf
+    If quarters > t_quarters : t_quarters = quarters : EndIf
+    For k = 0 To 3
+      t_part[k] = t_part[k] + part[k]
+      If part[k] > t_partMost[k] : t_partMost[k] = part[k] : EndIf
+    Next
+    If wholeUs > t_most
+      t_most = wholeUs
+      longest[0] = t_pictures : longest[1] = view : longest[2] = cpuUs : longest[3] = part[0] : longest[4] = part[1] : longest[5] = part[2] : longest[6] = part[3]
+      longest[7] = quarters : longest[8] = wrote
+    EndIf
+    Words()
+  EndIf
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s = "The ocean"
+  If view = #SEEN_GRID : a = "The grid the RSP raises" : EndIf
+  If view = #SEEN_HEIGHTS : a = "The heights, and the slopes" : EndIf
+  If view = #SEEN_WAVES : a = "The waves: long sea, small chop" : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(0, 191, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  LpmTextPrint(small, 20, 191, "^1" + a + "^0   wind " + Str(LpmT3dTrunc(wind * 100.0)) + " %")
+  LpmTextPrint(small, 20, 204, Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s  CPU " + Tenth(cpuUs / 100) + "  all " + Tenth(wholeUs / 100) + " ms  late " + Str(late))
+  LpmTextPrint(small, 20, 217, "RSP ms: waves " + Tenth(part[0] / 100) + "  colour " + Tenth(part[1] / 100) + "  grid " + Tenth(part[2] / 100) + "  drawing " + Tenth(part[3] / 100))
+EndProcedure
+
+Procedure TourAgain()
+  byHand = 0 : idle = 0 : view = #SEEN_OCEAN : now = 0
+EndProcedure
+
+; The camera between the tour's stops, on a curve through them; the wind; the views.
+Procedure Tour()
+  Protected k.i, i.i, f.d, p.d, q.d, v.d, w.d, a.i, b.i, c.i, d.i
+  Protected Dim at.d[6]
+  f = now : f = f * (#STOPS - 1) / #LONG
+  i = LpmT3dTrunc(f) : If i > #STOPS - 2 : i = #STOPS - 2 : EndIf
+  f = f - i
+  a = i - 1 : b = i : c = i + 1 : d = i + 2
+  If a < 0 : a = 0 : EndIf
+  If d > #STOPS - 1 : d = #STOPS - 1 : EndIf
+  For k = 0 To 5
+    p = PeekL(?stopTable + (a * 6 + k) * 4) : q = PeekL(?stopTable + (b * 6 + k) * 4) : v = PeekL(?stopTable + (c * 6 + k) * 4) : w = PeekL(?stopTable + (d * 6 + k) * 4)
+    at[k] = 0.05 * (2.0 * q + f * (v - p + f * (2.0 * p - 5.0 * q + 4.0 * v - w + f * (3.0 * q - p - 3.0 * v + w))))
+  Next
+  ex = at[0] : ey = at[1] : ez = at[2] : lookX = at[3] : lookY = at[4] : lookZ = at[5]
+  wind = 0.72 + 0.24 * LpmT3dSin(now * 0.0105 - 1.2)
+  view = #SEEN_OCEAN
+  If now >= 300 And now < 390 : view = #SEEN_GRID : EndIf
+  If now >= 440 And now < 520 : view = #SEEN_HEIGHTS : EndIf
+  If now >= 520 And now < 600 : view = #SEEN_WAVES : EndIf
+EndProcedure
+
+; The controller. Any use of it takes over where the tour is.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, l.d, dx.d, dz.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  If byHand = 0
+    byHand = 1 : handX = ex : handY = ey : handZ = ez : handWind = wind
+    yaw = LpmT3dAtan2(lookX - ex, ez - lookZ)
+  EndIf
+  idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = (view + 1) & 3 : EndIf
+  If b & #LPM_PAD_R : handWind = handWind + 0.02 : If handWind > 1.0 : handWind = 1.0 : EndIf : EndIf
+  If b & #LPM_PAD_L : handWind = handWind - 0.02 : If handWind < 0.1 : handWind = 0.1 : EndIf : EndIf
+  yaw = yaw + x * 0.0006
+  l = y * 0.010
+  handX = handX + LpmT3dSin(yaw) * l : handZ = handZ - LpmT3dCos(yaw) * l
+  If b & #LPM_PAD_C_UP : handY = handY + 0.3 : EndIf
+  If b & #LPM_PAD_C_DOWN : handY = handY - 0.3 : EndIf
+  If b & #LPM_PAD_C_RIGHT : handX = handX + LpmT3dCos(yaw) * 0.5 : handZ = handZ + LpmT3dSin(yaw) * 0.5 : EndIf
+  If b & #LPM_PAD_C_LEFT : handX = handX - LpmT3dCos(yaw) * 0.5 : handZ = handZ - LpmT3dSin(yaw) * 0.5 : EndIf
+  If handY < 2.0 : handY = 2.0 : EndIf : If handY > 30.0 : handY = 30.0 : EndIf
+  If handX > 1000.0 : handX = 1000.0 : EndIf : If handX < -1000.0 : handX = -1000.0 : EndIf
+  If handZ > 1000.0 : handZ = 1000.0 : EndIf : If handZ < -1000.0 : handZ = -1000.0 : EndIf
+  dx = handX - #ROCKX : dz = handZ - #ROCKZ : l = LpmT3dSqrt(dx * dx + dz * dz)
+  If l < 34.0 And l > 0.1 : handX = #ROCKX + dx * 34.0 / l : handZ = #ROCKZ + dz * 34.0 / l : EndIf       ; not into the rock
+EndProcedure
+
+Procedure HandView()
+  ex = handX : ey = handY : ez = handZ : wind = handWind
+  lookX = ex + LpmT3dSin(yaw) * 20.0 : lookZ = ez - LpmT3dCos(yaw) * 20.0 : lookY = ey - 1.2 - ey * 0.25
+EndProcedure
+
+Procedure Look()
+  Protected l.d, g.i = 4
+  l = SeaAt(ex, ez) + 1.8 : If ey < l : ey = l : EndIf       ; over the water
+  If view = #SEEN_GRID : g = 8 : EndIf                ; (so that the lines of the ring with cells of 8 lie on them)
+  headX = lookX - ex : headZ = lookZ - ez
+  l = LpmT3dSqrt(headX * headX + headZ * headZ) : lookDown = (ey - lookY) / l : headX = headX / l : headZ = headZ / l
+  snapX = LpmT3dTrunc(ex / (#CELL * g) + 1024.5) * g - 1024 * g        ; the grid goes with the eye, four cells at a time
+  snapZ = LpmT3dTrunc(ez / (#CELL * g) + 1024.5) * g - 1024 * g
+  If lookDown < 0.0 : lookDown = -lookDown : EndIf
+  LpmT3dLookAt(#V, ex, ey, ez, lookX, lookY, lookZ, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dLookAt(#M, 0.0, 0.0, 0.0, lookX - ex, lookY - ey, lookZ - ez, 0.0, 1.0, 0.0)
+  LpmT3dFrame(#FRAMES + $300, #P, #M)                ; the sky's: the camera's turn alone, the eye in the dome's middle
+  LpmT3dFrame(#FRAMES, #P, #V)
+  Put(#O_SKY, 0.0, 0.0, 0.0)
+  Put(#O_NEAR, snapX * #CELL, 0.0, snapZ * #CELL)
+  Put(#O_FAR, snapX * #CELL, 0.0, snapZ * #CELL)
+  Put(#O_ROCK, #ROCKX, 0.0, #ROCKZ)
+  Afloat()
+EndProcedure
+
+Procedure DrawPicture()
+  Protected fb.i = NextBuffer(), k.i
+  LpmRspqWait(LpmRspqFence())                        ; nobody reads the blocks now
+  If picture : Ended() : EndIf
+  startAt = LpmCpuCount()
+  ; every picture's RDP commands start in an empty buffer: a pair of another size is another pair
+  If LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (picture & 1) * 2048) = 0 : ownErrs = ownErrs + 1 : EndIf
+  LpmRdpKick()                                       ; and so do the CPU's own
+  Hand()
+  now = now + 1 : time = time + #PACE
+  If byHand
+    HandView()
+  Else
+    If now >= #LONG
+      If t_done = 0 : t_done = 1 : Result() : EndIf
+      now = 0
+    EndIf
+    Tour()
+  EndIf
+  Look()
+  InView()
+  MeshNumbers()
+  PaintNumbers(#NUMBERS + $300, 0.20, 1.0, 0.72)
+  PaintNumbers(#NUMBERS + $340, 0.40, 1.3, 0.72)
+  LpmRdpAttach(fb)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  Sky()
+  LpmRspqFlush()                                     ; the RSP and the RDP begin
+  SendSea()
+  Water()
+  Scenery()
+  If view >= #SEEN_HEIGHTS : Pictures() : EndIf
+  k = now : If #LONG - 1 - now < k : k = #LONG - 1 - now : EndIf       ; dark between two rounds
+  If byHand = 0 And k < #FADE : LpmRdpDepth(#LPM_Z_OFF) : LpmRdpModeFlat(0, 0, 0, 255 - k * 255 / #FADE) : LpmRdpFillRect(0, 0, 320, 240) : EndIf
+  HeadUp()
+  LpmT3dRdpFlush(rq)
+  Stamp(4)
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages. Any button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(10, 18, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 160, 80, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: the ocean")
+        LpmTextDraw(@cardA[0], 16, 40)
+      Else
+        LpmTextPrint(title, 160, 13, "The controller")
+        LpmTextDraw(@cardB[0], 16, 40)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To #OUT_WORDS - 1 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #ZBUFFER, $A0400000, $A0800000)            ; the pictures below the Z buffer
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  paceUs = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(4, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(1, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(2, rq)
+  Ran(3, Bool(LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM) <> 0 And LpmT3dWork(#WORK, #WORK_ROOM) <> 0))
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Ran(4, Bool(LoadFile(2, #SEA, #SEA_ROOM) = #OWN - #SEA + 256))
+  For k = 0 To 127 Step 8 : PokeQ(#NUMBERS + k, PeekQ(#OWN + 128 + k)) : PokeQ(#NUMBERS + $300 + k, PeekQ(#OWN + k)) : Next
+  n = #FIELDS & $1FFFFFFF
+  PokeL(#NUMBERS + $300, n) : PokeL(#NUMBERS + $304, n + $4000) : PokeL(#NUMBERS + $308, #WATER & $1FFFFFFF) : PokeL(#NUMBERS + $30C, (16 << 16) | 512)
+  PokeL(#NUMBERS + $340, n + $8000) : PokeL(#NUMBERS + $344, n + $8000) : PokeL(#NUMBERS + $348, (#WATER + $800) & $1FFFFFFF) : PokeL(#NUMBERS + $34C, 16)
+  Ran(5, LoadFile(3, #MESHES, #MESHES_ROOM))
+  meshes = PeekL(#MESHES) : n = 0
+  If meshes > 40 : meshes = 0 : EndIf
+  For k = 0 To meshes - 1
+    mesh[k] = LpmT3dMeshAt(#MESHES + PeekL(#MESHES + 4 + k * 4))
+    If mesh[k] : n = n + 1 : EndIf
+  Next
+  Ran(6, Bool(n = meshes And n = #E_BUOY + 1))
+  Ran(7, Bool(LoadFile(5, #ART, #ART_ROOM) = $1A00))
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "Every picture the RSP turns two seas of 4,096 waves on to the moment and adds them up by inverse Fourier transforms of 64 x 64: the water's shape and its colour. The boat and the buoy ride on the same heights." + nl + nl + "Jerry Tessendorf, " + q + "Simulating Ocean Water" + q + ", 1999 to 2001. The fast transform: James Cooley and John Tukey, 1965." + nl + "A Fourier transform on the N64's RSP was done before, for sound: libdragon's Opus decoder." + nl + nl + "The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1Stick^0: turn, go on or back" + nl + "^1C up, down, left, right^0: the camera" + nl + "^1L^0, ^1R^0: less wind, more wind" + nl + "^1A^0 or ^1Z^0: the view: the ocean; the grid; the heights and the slopes; the waves" + nl + "^1Start^0: the tour from its beginning" + nl + nl + "The camera makes its tour until a hand is on the controller, and again after ten seconds without one.")
+  Ran(8, Bool(n <> 0 And k <> 0))
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("OCEAN: steps " + Str(steps) + ", font " + Str(LpmFontError()) + ", meshes " + Str(n) + " of " + Str(meshes) + ", 3D " + Str(LpmT3dError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The grid's rings: cells of the sea a cell, the mesh's units a cell of the sea, the height's factor (oc_assets.py, RINGS).
+ringTable:
+  Data.l 1, 160, 512, 2, 160, 512, 4, 160, 512, 8, 160, 512, 16, 40, 128, 96, 40, 128
+; The tour's stops in tenths of a unit: the eye, the point it looks at.
+stopTable:
+  Data.l -60, 60, 160, -90, 20, -300
+  Data.l -150, 34, 30, -200, 22, -220
+  Data.l -80, 32, -10, -240, 30, -260
+  Data.l 0, 45, -100, 30, 15, -500
+  Data.l 100, 120, -80, 100, 0, -600
+  Data.l 220, 150, -220, -140, 20, -900
+  Data.l -60, 90, -620, -660, 110, -1250
+  Data.l -300, 50, -880, -760, 150, -1350
+  Data.l -120, 60, -320, 40, 30, -700
+  Data.l 30, 34, -240, 170, 24, -440
+  Data.l 90, 36, -260, 260, 26, -620
+EndDataSection
+
+Main()

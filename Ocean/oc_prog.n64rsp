@@ -1,0 +1,52 @@
+; ======================================================================
+;  oc_prog.n64rsp - the RSP program of the ocean: the 3D pipeline and the sea
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads one
+;  SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this program adds three:
+;     1  the waves and their Fourier transform (oc_wave.n64rsp)
+;     2  the water's colour averaged for far away, and the views' pictures (oc_paint, oc_soft, oc_show)
+;     3  the surface's vertices (oc_mesh.n64rsp)
+; ======================================================================
+XIncludeFile "oc_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #OC_SEG_WAVE) | (1 << #OC_SEG_PAINT) | (1 << #OC_SEG_MESH)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "oc_wave.n64rsp"
+XIncludeFile "oc_paint.n64rsp"
+XIncludeFile "oc_soft.n64rsp"
+XIncludeFile "oc_mesh.n64rsp"
+XIncludeFile "oc_show.n64rsp"
+
+; A TIME STAMP: argument 0 where to: the RCP's clock (62.5 MHz, 24 bits), and DPC_END, how far the 3D pipeline has filled its buffer.
+; It writes from the arguments' own place and touches no scratch.
+ProcedureNaked OcStamp()
+  ASM
+    mfc0  t0, $12
+    mfc0  t1, $9
+    lw    k1, global_rspqarg+0(zero)
+    sw    t0, global_rspqarg+0(zero)
+    sw    t1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j     rspqk_dma_out                      ; it returns to our caller
+    addiu v0, zero, 7                        ; (slot)
+  EndASM
+EndProcedure
+
+; (by ranges of the numbers in oc_ids.pmi, not by a Select: this part stays in memory, and there is room for little)
+Procedure RspqCommand(id.l)
+  If id = #T3D_DRAW
+    T3dDraw()
+  ElseIf id < #OC_CMD_PAINT
+    If RspqSegment(#OC_SEG_WAVE) : OcWave() : EndIf
+  ElseIf id < #OC_CMD_MESH
+    If RspqSegment(#OC_SEG_PAINT) : OcPaint() : EndIf         ; (which goes on to the other two)
+  ElseIf id < #OC_CMD_STAMP
+    If RspqSegment(#OC_SEG_MESH) : OcMesh() : EndIf
+  ElseIf id < #OC_CMD_LAST
+    OcStamp()
+  EndIf
+EndProcedure
+
+LpmRspqKernel()

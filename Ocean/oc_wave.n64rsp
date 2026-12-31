@@ -1,0 +1,289 @@
+; ======================================================================
+;  oc_wave.n64rsp - the sea's spectrum at a moment, and its inverse Fourier transform
+; ======================================================================
+;  THE METHOD is Tessendorf's (Simulating Ocean Water, 1999 to 2001): the sea is a sum of waves of all lengths and directions, each
+;  with its own height from a wind's spectrum, and each wave's phase turns at the speed deep water gives its length. An inverse
+;  Fourier transform adds them all up, 64 x 64 waves into 64 x 64 places. The fast transform: Cooley and Tukey, 1965.
+;
+;  1. PHASE (#OC_CMD_PHASE): arguments 0 the table (oc_assets.py), 1 the spectrum to write (16 KB), 2 the time in fields of 1/60 s.
+;     For every wave   F = a e^(i w t) + b e^(-i w t)
+;     where a and b hold the wave and the one that runs against it, already multiplied by what the transform shall give: two real
+;     fields share one complex transform, one in its real part, one in its imaginary part. The table holds the sums that are needed,
+;     a row of eight waves at a time, 96 bytes: P Q R U, and w in turns of a field x 65,536 with 16 more bits of fraction:
+;         F real = P cos + Q sin        F imaginary = R cos + U sin
+;     w t is taken modulo one turn in whole numbers from the time itself: nothing adds up, nothing drifts, whatever pictures were late.
+;     The sine is u + u (c0 + c1 u^2 + c2 u^4), u the angle folded into a quarter turn either way; off by 1 / 7,000 at most.
+;  2. TURN (#OC_CMD_TURN): arguments 0 the twiddles (336 bytes), 1 from, 2 to (16 KB each).
+;     A 64 x 64 array lies in rows of 8 groups; a group is eight real parts, then eight imaginary parts, 32 bytes. The command takes
+;     a column of groups (64 rows, 2,048 bytes) into the scratch and transforms its eight columns at once: every element of a vector is a
+;     transform of its own, so nothing is shuffled. 64 = 4 x 4 x 4: three rounds of sixteen butterflies of four. Each result is
+;     written with its rows and columns exchanged, so the same command run again does the other direction and leaves the array the right way
+;     round. The butterflies want their input in the order of the index's base-4 digits reversed: the table is already in it, both ways.
+;     NUMBERS: 16 bits all through. A round multiplies by a scale (in the twiddles) before it adds four numbers up: 1/2 in each
+;     round of the first direction, nothing in the second, so the sum of all waves comes out divided by 8.
+;  THE SCRATCH: phase 0 and 768 two table rows (one worked on, one coming), 1536 the result; turn 0 the column, 2048 the twiddles,
+;  2384 eight vectors on their way through the exchange. Both: 2512 registers kept.
+; ======================================================================
+#RSP_SEGMENT_OcWave = #OC_SEG_WAVE
+ProcedureNaked OcWave()
+  ASM
+    ctc2  zero, $0                           ; no carries: adds take the values alone
+    sw    s0, global_rspq_scratch+2512(zero)
+    sw    s1, global_rspq_scratch+2516(zero)
+    sw    s2, global_rspq_scratch+2520(zero)
+    sw    s3, global_rspq_scratch+2524(zero)
+    sw    s4, global_rspq_scratch+2528(zero)
+    sw    s5, global_rspq_scratch+2532(zero)
+    sw    ra, global_rspq_scratch+2536(zero)
+    lw    t0, global_rspq_id(zero)
+    lw    s0, global_rspqarg+0(zero)
+    lw    s1, global_rspqarg+4(zero)
+    lw    s2, global_rspqarg+8(zero)
+    addiu t1, zero, 32
+    bne   t0, t1, ocw_turn
+    vxor  $v0, $v0, $v0                      ; (slot) $v0: 0, all through
+
+    ; ---------------- the phase ----------------
+    addiu k0, zero, global_rspq_scratch+0
+    addu  k1, s0, zero
+    jal   rspqk_dma_in                       ; the sine's numbers, 16 bytes
+    addiu v0, zero, 15                       ; (slot)
+    lqv   $v31[0], global_rspq_scratch+0(zero)
+    srl   t0, s2, 16
+    mtc2  s2, $v30[0]                        ; the time's low half, its high half
+    mtc2  t0, $v30[2]
+    vadd  $v29, $v0, $v31[0]                 ; 16,384, a quarter turn, in every element
+    addiu s0, s0, 16
+    addiu s3, zero, global_rspq_scratch+0    ; s3: the row worked on
+    addiu s4, zero, global_rspq_scratch+768  ; s4: the one that comes in
+    addiu s5, zero, 64                       ; s5: rows left
+    addu  k0, s3, zero
+    addu  k1, s0, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 767                      ; (slot)
+ocw_row:
+    addiu s0, s0, 768
+    addiu s5, s5, -1
+    addu  k0, s4, zero
+    jal   rspqk_dma_idle                     ; this row is here, and the last result has left
+    addu  k1, s0, zero                       ; (slot)
+    blez  s5, ocw_calc
+    addiu v0, zero, 767                      ; (slot)
+    jal   rspqk_dma_in_async
+    nop
+ocw_calc:
+    addiu a0, zero, global_rspq_scratch+1536
+    addiu a1, zero, global_rspq_scratch+1792
+    addu  a2, s3, zero
+ocw_eight:
+    lqv   $v6[0], 80(a2)                     ; w's fraction
+    lqv   $v5[0], 64(a2)                     ; w
+    lqv   $v1[0], 0(a2)                      ; P
+    vmudl $v7, $v6, $v30[0]
+    lqv   $v2[0], 16(a2)                     ; Q
+    vmadn $v7, $v6, $v30[1]
+    lqv   $v3[0], 32(a2)                     ; R
+    vmadn $v7, $v5, $v30[0]
+    lqv   $v4[0], 48(a2)                     ; U
+    vsar  $v7, $v7, 10                       ; w t: its low 16 bits are the angle, 65,536 a turn
+    addiu a2, a2, 96
+    vabs  $v8, $v7, $v7
+    addiu a0, a0, 32
+    vsub  $v9, $v8, $v29
+    vsub  $v10, $v29, $v8                    ; the cosine's angle
+    vabs  $v9, $v9, $v9
+    vadd  $v10, $v10, $v10
+    vsub  $v9, $v29, $v9
+    vmulf $v12, $v10, $v10
+    vabs  $v9, $v7, $v9                      ; the sine's, with its sign
+    vmulf $v14, $v12, $v31[3]
+    vadd  $v9, $v9, $v9
+    vadd  $v14, $v14, $v31[2]
+    vmulf $v11, $v9, $v9
+    vmulf $v14, $v14, $v12
+    vmulf $v13, $v11, $v31[3]
+    vadd  $v14, $v14, $v31[1]
+    vadd  $v13, $v13, $v31[2]
+    vmulf $v14, $v14, $v10
+    vmulf $v13, $v13, $v11
+    vadd  $v10, $v10, $v14                   ; cos
+    vadd  $v13, $v13, $v31[1]
+    vmulf $v13, $v13, $v9
+    vmulf $v15, $v1, $v10
+    vadd  $v9, $v9, $v13                     ; sin
+    vmulf $v16, $v3, $v10
+    vmacf $v16, $v4, $v9
+    vmulf $v15, $v1, $v10
+    vmacf $v15, $v2, $v9
+    sqv   $v16[0], -16(a0)
+    bne   a0, a1, ocw_eight
+    sqv   $v15[0], -32(a0)                   ; (slot)
+    addiu k0, zero, global_rspq_scratch+1536
+    addu  k1, s1, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 255                      ; (slot)
+    addiu s1, s1, 256
+    addu  t0, s3, zero
+    addu  s3, s4, zero
+    bne   s5, zero, ocw_row
+    addu  s4, t0, zero                       ; (slot)
+    j     ocw_end
+    nop
+
+    ; ---------------- one direction of the transform ----------------
+ocw_turn:
+    addiu k0, zero, global_rspq_scratch+2048
+    addu  k1, s0, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 335                      ; (slot)
+    addiu s5, zero, 8                        ; s5: columns of groups left
+ocw_column:
+    addiu k0, zero, global_rspq_scratch+0
+    addu  k1, s1, zero
+    ConstU32 v0, $0E03F01F                   ; 64 rows of 32 bytes, 224 between them
+    jal   rspqk_dma_in
+    addiu s1, s1, 32                         ; (slot)
+    addiu a0, zero, global_rspq_scratch+2048 ; the twiddles, one vector after the other
+    addiu a1, zero, 32                       ; from one leg of the butterfly to the next
+ocw_round:
+    lqv   $v31[0], 0(a0)
+    addiu a2, zero, global_rspq_scratch+0    ; the round's first butterfly with these twiddles
+    addu  a3, a2, a1                         ; where the twiddles end
+    vadd  $v30, $v0, $v31[0]                 ; the round's scale: the first twiddle's cosine
+ocw_twiddle:
+    lqv   $v31[0], 0(a0)                     ; c1 s1 c2 s2 c3 s3 -s1 -s2
+    addiu a0, a0, 16
+    addu  t0, a2, zero
+    addu  t1, t0, a1
+    addu  t2, t1, a1
+    addu  t3, t2, a1
+    sll   t8, a1, 2
+    addiu t9, zero, global_rspq_scratch+2048
+ocw_butterfly:
+    lqv   $v1[0], 0(t0)                      ; the four legs, real and imaginary; the order is the two units' pairs
+    lqv   $v2[0], 16(t0)
+    lqv   $v3[0], 0(t1)
+    lqv   $v4[0], 16(t1)
+    vmulf $v1, $v1, $v30                     ; leg 0 x the scale
+    vmulf $v2, $v2, $v30
+    lqv   $v5[0], 0(t2)
+    vmulf $v11, $v3, $v31[0]                 ; legs 1, 2, 3 x their twiddles: $v11 $v12, $v13 $v14, $v15 $v16
+    lqv   $v6[0], 16(t2)
+    lqv   $v8[0], 16(t3)
+    vmacf $v11, $v4, $v31[6]
+    vmulf $v12, $v3, $v31[1]
+    lqv   $v7[0], 0(t3)
+    vmacf $v12, $v4, $v31[0]
+    vmulf $v13, $v5, $v31[2]
+    vmacf $v13, $v6, $v31[7]
+    vmulf $v14, $v5, $v31[3]
+    vmacf $v14, $v6, $v31[2]
+    vsub  $v9, $v0, $v8
+    vmulf $v15, $v7, $v31[4]
+    vmacf $v15, $v9, $v31[5]
+    vmulf $v16, $v7, $v31[5]
+    vmacf $v16, $v8, $v31[4]
+    vadd  $v17, $v1, $v13                    ; 0 + 2, 0 - 2, 1 + 3, 1 - 3 ...
+    vsub  $v18, $v1, $v13
+    vadd  $v19, $v2, $v14
+    vsub  $v20, $v2, $v14
+    vadd  $v21, $v11, $v15
+    vsub  $v22, $v11, $v15
+    vadd  $v23, $v12, $v16
+    vsub  $v24, $v12, $v16
+    vadd  $v1, $v17, $v21                    ; ... and the four sums: + +, - -, and +i, -i of the differences
+    vsub  $v5, $v17, $v21
+    vadd  $v2, $v19, $v23
+    vsub  $v6, $v19, $v23
+    sqv   $v1[0], 0(t0)
+    vsub  $v3, $v18, $v24
+    sqv   $v2[0], 16(t0)
+    vadd  $v7, $v18, $v24
+    addu  t0, t0, t8
+    vadd  $v4, $v20, $v22
+    vsub  $v8, $v20, $v22
+    sqv   $v3[0], 0(t1)
+    sqv   $v4[0], 16(t1)
+    addu  t1, t1, t8
+    sqv   $v5[0], 0(t2)
+    sqv   $v6[0], 16(t2)
+    addu  t2, t2, t8
+    slt   v1, t0, t9
+    sqv   $v7[0], 0(t3)
+    sqv   $v8[0], 16(t3)
+    bne   v1, zero, ocw_butterfly
+    addu  t3, t3, t8                         ; (slot)
+    addiu a2, a2, 32
+    bne   a2, a3, ocw_twiddle
+    nop
+    sll   a1, a1, 2
+    addiu v1, zero, 2048
+    bne   a1, v1, ocw_round
+    nop
+    ; the exchange of rows and columns, a block of eight rows at a time, and out
+    addiu a0, zero, global_rspq_scratch+0
+    addiu a1, zero, global_rspq_scratch+2048
+    addiu a2, zero, global_rspq_scratch+2384
+    addu  s3, s2, zero
+ocw_block:
+    addiu a3, a0, 32
+ocw_part:
+    lqv   $v16[0], 0(a0)
+    lqv   $v17[0], 32(a0)
+    lqv   $v18[0], 64(a0)
+    lqv   $v19[0], 96(a0)
+    lqv   $v20[0], 128(a0)
+    lqv   $v21[0], 160(a0)
+    lqv   $v22[0], 192(a0)
+    lqv   $v23[0], 224(a0)
+    stv   $v16[0], 0(a2)
+    stv   $v16[2], 16(a2)
+    stv   $v16[4], 32(a2)
+    stv   $v16[6], 48(a2)
+    stv   $v16[8], 64(a2)
+    stv   $v16[10], 80(a2)
+    stv   $v16[12], 96(a2)
+    stv   $v16[14], 112(a2)
+    ltv   $v16[0], 0(a2)
+    ltv   $v16[14], 16(a2)
+    ltv   $v16[12], 32(a2)
+    ltv   $v16[10], 48(a2)
+    ltv   $v16[8], 64(a2)
+    ltv   $v16[6], 80(a2)
+    ltv   $v16[4], 96(a2)
+    ltv   $v16[2], 112(a2)
+    sqv   $v16[0], 0(a0)
+    sqv   $v17[0], 32(a0)
+    sqv   $v18[0], 64(a0)
+    sqv   $v19[0], 96(a0)
+    sqv   $v20[0], 128(a0)
+    sqv   $v21[0], 160(a0)
+    sqv   $v22[0], 192(a0)
+    sqv   $v23[0], 224(a0)
+    addiu a0, a0, 16
+    bne   a0, a3, ocw_part                   ; the real parts, then the imaginary ones
+    nop
+    addiu k0, a0, -32
+    addu  k1, s3, zero
+    ConstU32 v0, $0E00701F                   ; 8 rows of 32 bytes, 224 between them
+    jal   rspqk_dma_out_async
+    addiu a0, a0, 224                        ; (slot)
+    bne   a0, a1, ocw_block
+    addiu s3, s3, 32                         ; (slot)
+    addiu s5, s5, -1
+    bne   s5, zero, ocw_column
+    addiu s2, s2, 2048                       ; (slot)
+ocw_end:
+    jal   rspqk_dma_idle
+    nop
+    lw    s0, global_rspq_scratch+2512(zero)
+    lw    s1, global_rspq_scratch+2516(zero)
+    lw    s2, global_rspq_scratch+2520(zero)
+    lw    s3, global_rspq_scratch+2524(zero)
+    lw    s4, global_rspq_scratch+2528(zero)
+    lw    s5, global_rspq_scratch+2532(zero)
+    lw    ra, global_rspq_scratch+2536(zero)
+    jr    ra
+    nop
+  EndASM
+EndProcedure

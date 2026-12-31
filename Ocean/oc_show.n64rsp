@@ -1,0 +1,117 @@
+; ======================================================================
+;  oc_show.n64rsp - the views: a field of the sea, or a spectrum at its moment, as a picture of 64 x 64
+; ======================================================================
+;  WHAT. #OC_CMD_SHOW, argument 0 the numbers (128 bytes, below). It reads an array of 64 rows of 8 groups (eight real parts, eight
+;  imaginary parts) and writes 64 x 64 pixels of 16 bits, a row at a time.
+;    A FIELD: v = the real or the imaginary part x more, held between -1 and 1; red = r0 + r1 v, green and blue in the same way.
+;    A SPECTRUM: red = |real part| x more, blue = |imaginary part| x more, green half of both: a wave is a dot, and its colour goes round
+;    with its phase. The array lies in the order the transform wants it, the base-4 digits of rows and columns reversed; the
+;    numbers hold where each belongs, so that the wave of no length comes to the middle.
+;  THE NUMBERS: +0 from   +4 to   +8 0 a field, 1 a spectrum   +12 0 the real part, 16 the imaginary part (a field)
+;    +16 more, r1 g1 b1, r0 g0 b0, 16384      +32 $7C00 2 $1000 $80 1, three of nothing      +48 64 bytes: the places
+;  THE SCRATCH: 0 the numbers, 128 a row of the array, 384 the row of pixels, 512 the same in its right order, 2512 registers kept.
+; ======================================================================
+#RSP_SEGMENT_OcShow = #OC_SEG_PAINT
+ProcedureNaked OcShow()
+  ASM
+ocv_start:
+    ctc2  zero, $0                           ; no carries: adds and compares take the values alone
+    ctc2  zero, $2
+    sw    s0, global_rspq_scratch+2512(zero)
+    sw    s1, global_rspq_scratch+2516(zero)
+    sw    s2, global_rspq_scratch+2520(zero)
+    sw    s3, global_rspq_scratch+2524(zero)
+    sw    ra, global_rspq_scratch+2528(zero)
+    lw    k1, global_rspqarg+0(zero)
+    addiu k0, zero, global_rspq_scratch+0
+    jal   rspqk_dma_in
+    addiu v0, zero, 127                      ; (slot)
+    vxor  $v0, $v0, $v0                      ; $v0: 0
+    lqv   $v31[0], global_rspq_scratch+16(zero)
+    lqv   $v30[0], global_rspq_scratch+32(zero)
+    lw    s0, global_rspq_scratch+0(zero)    ; s0: the array's row
+    lw    s1, global_rspq_scratch+4(zero)    ; s1: the picture
+    lw    s2, global_rspq_scratch+8(zero)    ; s2: a spectrum?
+    addu  s3, zero, zero                     ; s3: the row's number
+ocv_row:
+    addiu k0, zero, global_rspq_scratch+128
+    addu  k1, s0, zero
+    jal   rspqk_dma_in                       ; waited: the row of pixels before it has left, too
+    addiu v0, zero, 255                      ; (slot)
+    addiu a0, zero, global_rspq_scratch+128
+    addiu a1, zero, global_rspq_scratch+384
+    addiu a2, a1, 128
+    lw    t0, global_rspq_scratch+12(zero)
+    addu  a3, a0, t0
+ocv_eight:
+    bne   s2, zero, ocv_wave
+    lqv   $v1[0], 0(a3)                      ; (slot)
+    vmudh $v1, $v1, $v31[0]
+    vmulf $v2, $v1, $v31[1]
+    vmulf $v3, $v1, $v31[2]
+    vmulf $v4, $v1, $v31[3]
+    vadd  $v2, $v2, $v31[4]
+    vadd  $v3, $v3, $v31[5]
+    j     ocv_pack
+    vadd  $v4, $v4, $v31[6]                  ; (slot)
+ocv_wave:
+    lqv   $v4[0], 16(a3)
+    vabs  $v1, $v1, $v1
+    vabs  $v4, $v4, $v4
+    vmudh $v2, $v1, $v31[0]
+    vmudh $v4, $v4, $v31[0]
+    vmulf $v3, $v2, $v31[7]
+    vmacf $v3, $v4, $v31[7]
+ocv_pack:
+    vge   $v2, $v2, $v0
+    vge   $v3, $v3, $v0
+    vge   $v4, $v4, $v0
+    vand  $v2, $v2, $v30[0]                  ; five bits a colour
+    vand  $v3, $v3, $v30[0]
+    vand  $v4, $v4, $v30[0]
+    vmudl $v3, $v3, $v30[2]
+    vmudl $v4, $v4, $v30[3]
+    vmudn $v2, $v2, $v30[1]
+    vor   $v3, $v3, $v4
+    addiu a3, a3, 32
+    vor   $v2, $v2, $v30[4]
+    addiu a1, a1, 16
+    vor   $v2, $v2, $v3
+    bne   a1, a2, ocv_eight
+    sqv   $v2[0], -16(a1)                    ; (slot)
+    addiu k0, zero, global_rspq_scratch+384
+    beq   s2, zero, ocv_out
+    addu  t3, s3, zero                       ; (slot) a field's row goes to its own place
+    ; a spectrum's pixels go to their waves' places
+    addiu a0, zero, global_rspq_scratch+384
+    addiu a1, zero, global_rspq_scratch+48
+ocv_place:
+    lbu   t0, 0(a1)
+    lhu   t1, 0(a0)
+    addiu a0, a0, 2
+    sll   t0, t0, 1
+    sh    t1, global_rspq_scratch+512(t0)
+    bne   a0, a2, ocv_place
+    addiu a1, a1, 1                          ; (slot)
+    addiu k0, zero, global_rspq_scratch+512
+    lbu   t3, global_rspq_scratch+48(s3)
+ocv_out:
+    sll   t3, t3, 7
+    addu  k1, s1, t3
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 127                      ; (slot)
+    addiu s3, s3, 1
+    addiu t0, zero, 64
+    bne   s3, t0, ocv_row
+    addiu s0, s0, 256                        ; (slot)
+    jal   rspqk_dma_idle
+    nop
+    lw    s0, global_rspq_scratch+2512(zero)
+    lw    s1, global_rspq_scratch+2516(zero)
+    lw    s2, global_rspq_scratch+2520(zero)
+    lw    s3, global_rspq_scratch+2524(zero)
+    lw    ra, global_rspq_scratch+2528(zero)
+    jr    ra
+    nop
+  EndASM
+EndProcedure
