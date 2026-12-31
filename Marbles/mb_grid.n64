@@ -1,0 +1,601 @@
+; ======================================================================
+;  mb_grid.n64 - which marbles may touch: one routine of VR4300 assembly
+; ======================================================================
+;  THE GRID. The world is cut into 32 x 16 upright columns, 1,024 across: a marble and a little room. Marbles that touch are in the same
+;  column or in columns side by side. In a column the marbles are in order of their height, so of each column only a short run is
+;  looked at, and no cells one above the other are needed.
+;
+;  THE STEPS
+;    1. every marble: its column is counted. One that has fallen below the scene, or flown out of the grid, is left out
+;    2. the counts become starts, and every marble goes to its place in the new order, x first, then z
+;    3. each column is put in order of height. It nearly is already, since the list is the last step's: one look at most marbles
+;    4. every column with itself and with the four columns after it (the four before it have done it already), so each pair
+;       is met once. A run of candidates is bounded by the height; the test of x, y and z against 1,024 is one subtraction and one
+;       addition on all three numbers at once in a 64-bit register. Then the distance itself, its three squares from a table:
+;       nearer than 960 (they touch at 800), and each of the two is written into the other's list
+;    5. a block of eight marbles whose lists are complete gets its number of rows, and its lines go to memory for the RSP
+;  WHAT THE RSP GETS is in mb_step.n64rsp's head: addresses in its own memory, so it looks up nothing.
+;
+;  THE THREE NUMBERS AT ONCE. A = x | y | z | 0, 16 bits each and none of them over 32,767. With G the top bit of each and D 1,024 in
+;  each, (A + D | G) - B keeps the top bit of a number where b <= a + 1,024, and B + (G + D - A) where b >= a - 1,024. No borrow and no
+;  carry crosses from one number into the next. The low 10 bits of the first difference are a - b + 1,024: the table's index.
+;
+;  ARGUMENT: the numbers #MB_G_... of mb_ids.pmi. RESULT, in a0: how many marbles are in the new order.
+; ======================================================================
+ProcedureNaked.i GridStep(work.i)
+  ASM
+    daddiu sp, sp, -112
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sd    s8, 96(sp)
+    sd    ra, 104(sp)
+    sll   a0, a0, 0
+    sd    a0, 64(sp)
+    lw    s0, 0(a0)                     ; the places (lw makes the address as the CPU wants it: sign extended)
+    lw    s1, 4(a0)                     ; the places before
+    lw    s2, 8(a0)                     ; the new ones
+    lw    s3, 12(a0)
+    lw    s4, 16(a0)                    ; how many
+    lw    s5, 20(a0)
+    lw    s7, 36(a0)                    ; the lowest height
+
+    ; the RSP wrote these: what the cache still holds of them is old
+    sll   t1, s4, 3
+    addu  t1, s0, t1
+    addu  t0, s0, zero
+    addu  t2, s1, zero
+mbg_old:
+    cache 0x11, 0(t0)
+    cache 0x11, 0(t2)
+    addiu t0, t0, 16
+    sltu  v0, t0, t1
+    bne   v0, zero, mbg_old
+    addiu t2, t2, 16                    ; (slot)
+
+    ; 1) the columns counted; + 64: room before the first column's end
+    addu  t0, s5, zero
+    addiu t2, s5, 2176
+mbg_clear:
+    cache 0xD, 0(t0)
+    sd    zero, 0(t0)
+    sd    zero, 8(t0)
+    addiu t0, t0, 16
+    bne   t0, t2, mbg_clear
+    nop
+    addiu s5, s5, 64                    ; s5: the columns
+    beq   s4, zero, mbg_none
+    addu  t0, s0, zero                  ; (slot)
+mbg_count:
+    ld    v0, 0(t0)
+    addiu t0, t0, 8
+    dsrl32 v1, v0, 21                    ; x / 1,024 in bits 5 - 9
+    dsrl  t2, v0, 25                    ; z / 1,024 in bits 1 - 4
+    andi  v1, v1, 0x3E0
+    andi  t2, t2, 0x3E                  ; (bit 5: z of 16,384 and more, out of the grid)
+    dsll  t3, v0, 16
+    dsra32 t3, t3, 16                   ; y, with its sign
+    slt   t3, t3, s7
+    sltiu a1, t2, 32
+    xori  a1, a1, 1
+    or    t3, t3, a1
+    slti  a1, v1, 0x3E0                 ; x in the last 1,024, or below 0: out too
+    xori  a1, a1, 1
+    or    t3, t3, a1
+    bne   t3, zero, mbg_count9
+    addu  v1, v1, t2                    ; (slot)
+    addu  v1, s5, v1
+    lhu   a1, 0(v1)
+    addiu a1, a1, 1
+    sh    a1, 0(v1)
+mbg_count9:
+    bne   t0, t1, mbg_count
+    nop
+
+    ; 2) the counts become starts ...
+    addu  t0, s5, zero
+    addiu t2, s5, 1024
+    addu  v1, zero, zero
+    addu  a2, zero, zero                ; a2: the fullest column
+mbg_sum:
+    lhu   v0, 0(t0)
+    sh    v1, 0(t0)
+    slt   a1, a2, v0
+    beq   a1, zero, mbg_sum1
+    addu  v1, v1, v0                    ; (slot)
+    addu  a2, v0, zero
+mbg_sum1:
+    addiu t0, t0, 2
+    bne   t0, t2, mbg_sum
+    nop
+    addu  s6, v1, zero                  ; s6: how many there are now
+    ld    a0, 64(sp)
+    sw    s6, 40(a0)
+    sw    a2, 56(a0)
+    ; (the columns after the last one: empty, at the end)
+    addiu t3, t2, 64
+mbg_sum2:
+    sh    s6, 0(t2)
+    addiu t2, t2, 2
+    bne   t2, t3, mbg_sum2
+    nop
+    ; ... and every marble goes to its place; a column's start moves on and is its end when all are there
+    addu  t0, s0, zero
+    addu  a3, s1, zero
+mbg_move:
+    ld    v0, 0(t0)
+    ld    a4, 0(a3)
+    addiu t0, t0, 8
+    addiu a3, a3, 8
+    dsrl32 v1, v0, 21
+    dsrl  t2, v0, 25
+    andi  v1, v1, 0x3E0
+    andi  t2, t2, 0x3E
+    dsll  t3, v0, 16
+    dsra32 t3, t3, 16
+    slt   t3, t3, s7
+    sltiu a1, t2, 32
+    xori  a1, a1, 1
+    or    t3, t3, a1
+    slti  a1, v1, 0x3E0                 ; x in the last 1,024, or below 0: out too
+    xori  a1, a1, 1
+    or    t3, t3, a1
+    bne   t3, zero, mbg_move9
+    addu  v1, v1, t2                    ; (slot)
+    addu  v1, s5, v1
+    lhu   a1, 0(v1)
+    sll   a2, a1, 3
+    addiu a1, a1, 1
+    sh    a1, 0(v1)
+    addu  a1, s2, a2
+    addu  a2, s3, a2
+    sd    v0, 0(a1)
+    sd    a4, 0(a2)
+mbg_move9:
+    bne   t0, t1, mbg_move
+    nop
+    beq   s6, zero, mbg_none
+    nop
+
+    ; 3) each column in order of height. The key is the record without x, so that y is on top
+    addu  a3, s5, zero                  ; a3: the column
+    addiu a4, s5, 1024
+    addu  a5, zero, zero                ; a5: its start
+mbg_col:
+    lhu   a6, 0(a3)                     ; a6: its end
+    addiu a3, a3, 2
+    subu  v0, a6, a5
+    slti  v0, v0, 2
+    bne   v0, zero, mbg_col9
+    sll   t0, a5, 3                     ; (slot)
+    addu  t0, s2, t0                    ; t0: the last one in order
+    sll   t1, a6, 3
+    addu  t1, s2, t1
+    addiu t1, t1, -8                    ; t1: the last of the column
+    addu  a7, t0, zero                  ; a7: the first
+    ld    v0, 0(t0)
+    dsll  v0, v0, 16
+mbg_next:
+    ld    v1, 8(t0)
+    dsll  t2, v1, 16
+    sltu  t3, t2, v0
+    bne   t3, zero, mbg_down
+    nop
+    daddu v0, t2, zero
+    addiu t0, t0, 8
+    bne   t0, t1, mbg_next
+    nop
+    j     mbg_col9
+    nop
+mbg_down:
+    ; it goes down past those that are higher; the places before move along
+    subu  a2, s3, s2
+    addu  a2, a2, t0                    ; the same place in the other list
+    addu  a1, t0, zero
+    ld    t9, 8(a2)
+mbg_down1:
+    ld    v0, 0(a1)
+    ld    t8, 0(a2)
+    sd    v0, 8(a1)
+    beq   a1, a7, mbg_down2
+    sd    t8, 8(a2)                     ; (slot)
+    ld    v0, -8(a1)
+    dsll  v0, v0, 16
+    sltu  t3, t2, v0
+    beq   t3, zero, mbg_down2
+    nop
+    addiu a1, a1, -8
+    j     mbg_down1
+    addiu a2, a2, -8                    ; (slot)
+mbg_down2:
+    sd    v1, 0(a1)
+    sd    t9, 0(a2)
+    addiu t0, t0, 8
+    ld    v0, 0(t0)
+    bne   t0, t1, mbg_next
+    dsll  v0, v0, 16                    ; (slot)
+mbg_col9:
+    bne   a3, a4, mbg_col
+    addu  a5, a6, zero                  ; (slot)
+
+    ; 4) the pairs
+    ld    a0, 64(sp)
+    lw    s0, 24(a0)                    ; s0: the lists
+    lw    t9, 28(a0)                    ; t9: the ring in DMEM
+    lw    s1, 32(a0)                    ; s1: the squares
+    lui   s3, 0x0400                    ; s3: D
+    ori   s3, s3, 0x0400
+    dsll  s3, s3, 16
+    ori   s3, s3, 0x0400
+    dsll  s3, s3, 16
+    lui   s4, 0x8000                    ; s4: G
+    ori   s4, s4, 0x8000
+    dsll  s4, s4, 16
+    ori   s4, s4, 0x8000
+    dsll  s4, s4, 16
+    daddu s7, s4, s3                    ; s7: G + D, and ones where a record has no place
+    ori   s7, s7, 0xFFFF
+    sw    zero, 76(sp)                  ; pairs too far apart in the list
+    sw    zero, 80(sp)                  ; no place in a list
+    sw    zero, 84(sp)                  ; the first marble whose list is not finished
+    addu  t8, zero, zero                ; t8: pairs
+    addu  s8, s5, zero                  ; s8: the column
+    addu  ra, s0, zero                  ; ra: the lists from here on are not begun
+mbg_column:
+    lhu   v0, -2(s8)
+    lhu   v1, 0(s8)
+    beq   v0, v1, mbg_column9           ; empty
+    lhu   t0, 34(s8)                    ; (slot) the end of the last column it meets
+    sll   v0, v0, 3
+    addu  v0, s2, v0
+    sw    v0, 88(sp)                    ; its first marble
+    sll   a4, v1, 3
+    addu  a4, s2, a4                    ; a4: its end
+    ; the lists of all it can meet are begun: every place names the marble that is nowhere. How far a list has got, in bytes, stands in
+    ; the fourth number of the marble's own record, which nothing else needs until the RSP has made its steps. The first marble of
+    ; each eight begins with its second place: the first one is for the eight's number of rows
+    addiu t0, t0, 7
+    srl   t0, t0, 3
+    sll   t0, t0, 8
+    addu  t0, s0, t0
+    addiu v0, t9, 2432                  ; its address, four times
+    dsll  v1, v0, 16
+    or    v0, v0, v1
+    dsll32 v1, v0, 0
+    or    v0, v0, v1
+    subu  t3, ra, s0
+    srl   t3, t3, 2
+    addu  t3, s2, t3                    ; t3: the records of these lists
+    sltu  t1, ra, t0
+mbg_begin:
+    beq   t1, zero, mbg_begun
+    nop
+    cache 0xD, 0(ra)
+    cache 0xD, 16(ra)
+    sd    v0, 0(ra)
+    sd    v0, 8(ra)
+    sd    v0, 16(ra)
+    sd    v0, 24(ra)
+    andi  v1, ra, 255                   ; (the lists begin at a multiple of 256)
+    sltiu v1, v1, 1
+    sll   v1, v1, 1
+    sh    v1, 6(t3)
+    addiu t3, t3, 8
+    addiu ra, ra, 32
+    j     mbg_begin
+    sltu  t1, ra, t0                    ; (slot)
+mbg_begun:
+    addu  t0, zero, zero                ; the column itself, then z + 1, then the three of x + 1
+mbg_meet:
+    sw    t0, 72(sp)
+    addu  t0, s8, t0
+    lhu   v0, -2(t0)
+    lhu   v1, 0(t0)
+    beq   v0, v1, mbg_meet9
+    lw    a2, 88(sp)                    ; (slot) a2: the marble
+    sll   v0, v0, 3
+    sll   v1, v1, 3
+    addu  a3, s2, v0                    ; a3: the lowest one in the other column that may touch it, or a later one
+    addu  a5, s2, v1                    ; a5: that column's end
+mbg_marble:
+    addiu v0, a2, 8
+    sltu  v1, a3, v0
+    beq   v1, zero, mbg_later
+    nop
+    addu  a3, v0, zero                  ; (in its own column: those after it)
+mbg_later:
+    ld    v0, 0(a2)
+    ori   v0, v0, 0xFFFF
+    daddu a0, v0, s3                    ; a0: A + D | G
+    or    a0, a0, s4
+    beq   a3, a5, mbg_meet9
+    dsubu a1, s7, v0                    ; (slot) a1: G + D - A
+mbg_low:
+    ld    a7, 0(a3)                     ; a7: B
+    addu  a6, a3, zero                  ; a6: where it is
+    daddu t1, a7, a1
+    dsll  v0, t1, 16
+    bltz  v0, mbg_test                  ; not more than 1,024 lower
+    addiu a3, a3, 8                     ; (slot)
+    bne   a3, a5, mbg_low
+    nop
+    j     mbg_meet9                     ; all lower, and the next marbles are higher still
+    nop
+mbg_test:
+    addu  a3, a6, zero                  ; the first for the next marble too
+mbg_test1:
+    dsubu t0, a0, a7
+    dsll  v0, t0, 16
+    bgez  v0, mbg_marble9               ; more than 1,024 higher: so are the rest
+    and   v1, t0, t1                    ; (slot)
+    and   v1, v1, s4
+    bne   v1, s4, mbg_test9
+    dsrl32 t2, t0, 18                    ; (slot)
+    andi  t2, t2, 0x1FE
+    addu  t2, s1, t2
+    lhu   t2, 0(t2)
+    dsrl32 t3, t0, 2
+    andi  t3, t3, 0x1FE
+    addu  t3, s1, t3
+    lhu   t3, 0(t3)
+    dsrl  v0, t0, 18
+    andi  v0, v0, 0x1FE
+    addu  v0, s1, v0
+    lhu   v0, 0(v0)
+    addu  t2, t2, t3
+    addu  t2, t2, v0
+    sltiu v0, t2, 28800                 ; 960 x 960 / 32
+    beq   v0, zero, mbg_test9
+    subu  v0, a6, a2                    ; (slot)
+    sltiu v0, v0, 961
+    beq   v0, zero, mbg_far
+    subu  t2, a2, s2                    ; (slot)
+    ; each into the other's list
+    subu  t3, a6, s2
+    addiu t8, t8, 1
+    andi  v0, t3, 0x7F8
+    addu  v0, t9, v0
+    sll   v1, t2, 2
+    addu  v1, s0, v1
+    lhu   t0, 6(a2)
+    sltiu t1, t0, 32
+    beq   t1, zero, mbg_full
+    addu  t1, v1, t0                    ; (slot)
+    sh    v0, 0(t1)
+    addiu t0, t0, 2
+    sh    t0, 6(a2)
+mbg_other:
+    andi  v0, t2, 0x7F8
+    addu  v0, t9, v0
+    sll   v1, t3, 2
+    addu  v1, s0, v1
+    lhu   t0, 6(a6)
+    sltiu t1, t0, 32
+    beq   t1, zero, mbg_full2
+    addu  t1, v1, t0                    ; (slot)
+    sh    v0, 0(t1)
+    addiu t0, t0, 2
+    sh    t0, 6(a6)
+mbg_test9:
+    addiu a6, a6, 8
+    beq   a6, a5, mbg_marble9
+    nop
+    ld    a7, 0(a6)
+    j     mbg_test1
+    daddu t1, a7, a1                    ; (slot)
+mbg_far:
+    lw    v0, 76(sp)
+    addiu v0, v0, 1
+    j     mbg_test9
+    sw    v0, 76(sp)                    ; (slot)
+mbg_full:
+    lw    t0, 80(sp)
+    addiu t0, t0, 1
+    j     mbg_other
+    sw    t0, 80(sp)                    ; (slot)
+mbg_full2:
+    lw    t0, 80(sp)
+    addiu t0, t0, 1
+    j     mbg_test9
+    sw    t0, 80(sp)                    ; (slot)
+mbg_marble9:
+    addiu a2, a2, 8
+    bne   a2, a4, mbg_marble
+    nop
+mbg_meet9:
+    lw    t0, 72(sp)                    ; the columns at 0, 1, 15, 16, 17 from here
+    slti  v0, t0, 34
+    beq   v0, zero, mbg_met
+    addiu v1, zero, 2                   ; (slot)
+    bne   t0, v1, mbg_meet
+    addiu t0, t0, 2                     ; (slot)
+    j     mbg_meet
+    addiu t0, zero, 30                  ; (slot)
+mbg_met:
+    lhu   a4, 0(s8)                     ; the lists before this column's end are complete
+mbg_finish:
+    ; 5) blocks of eight that are complete: the rows, and the lines to memory
+    lw    t0, 84(sp)
+mbg_block:
+    addiu t1, t0, 8
+    slt   v0, a4, t1
+    bne   v0, zero, mbg_block9
+    sll   t2, t0, 5                     ; (slot)
+    addu  t2, s0, t2
+    addiu t3, t2, 256
+    addu  v1, zero, zero
+    sll   a2, t0, 3
+    addu  a2, s2, a2
+    addiu a5, a2, 64
+mbg_rows:
+    lhu   v0, 6(a2)
+    sltu  a3, v1, v0
+    beq   a3, zero, mbg_rows1
+    addiu a2, a2, 8                     ; (slot)
+    addu  v1, v0, zero
+mbg_rows1:
+    bne   a2, a5, mbg_rows
+    nop
+    addiu v1, v1, 2                     ; twice the longest: the rows made even
+    srl   v1, v1, 2
+    sll   v1, v1, 1
+    sh    v1, 0(t2)
+mbg_lines:
+    cache 0x19, 0(t2)
+    cache 0x19, 16(t2)
+    addiu t2, t2, 32
+    bne   t2, t3, mbg_lines
+    nop
+    j     mbg_block
+    addu  t0, t1, zero                  ; (slot)
+mbg_block9:
+    sw    t0, 84(sp)
+mbg_column9:
+    addiu s8, s8, 2
+    addiu v0, s5, 1024
+    sltu  v1, s8, v0
+    bne   v1, zero, mbg_column
+    nop
+    addiu a4, s6, 7                     ; at the end the last block, full or not
+    srl   a4, a4, 3
+    sll   a4, a4, 3
+    beq   s8, v0, mbg_finish
+    nop
+
+    ; the last block filled up with marbles far from everything
+    ld    a0, 64(sp)
+    lw    s3, 12(a0)
+    lui   v1, 0x7D00
+    ori   v1, v1, 0x3E80
+    dsll  v1, v1, 16
+    ori   v1, v1, 0x7D00
+    dsll  v1, v1, 16
+    sll   t0, s6, 3
+    sll   t1, a4, 3
+mbg_fill:
+    beq   t0, t1, mbg_filled
+    addu  v0, s2, t0                    ; (slot)
+    sd    v1, 0(v0)
+    addu  v0, s3, t0
+    sd    v1, 0(v0)
+    j     mbg_fill
+    addiu t0, t0, 8                     ; (slot)
+mbg_filled:
+    addu  t0, s2, zero                  ; and the new order to memory
+    addu  t1, s2, t1
+    addu  t2, s3, zero
+mbg_new:
+    cache 0x19, 0(t0)
+    cache 0x19, 0(t2)
+    addiu t0, t0, 16
+    sltu  v0, t0, t1
+    bne   v0, zero, mbg_new
+    addiu t2, t2, 16                    ; (slot)
+    sw    t8, 44(a0)
+    lw    v0, 76(sp)
+    lw    v1, 80(sp)
+    sw    v0, 48(a0)
+    j     mbg_out
+    sw    v1, 52(a0)                    ; (slot)
+mbg_none:
+    ld    a0, 64(sp)
+    addu  s6, zero, zero
+    sw    zero, 40(a0)
+    sw    zero, 44(a0)
+    sw    zero, 48(a0)
+    sw    zero, 52(a0)
+    sw    zero, 56(a0)
+mbg_out:
+    addu  a0, s6, zero                  ; the result: a naked procedure gives it back in a0
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    ld    s8, 96(sp)
+    ld    ra, 104(sp)
+    jr    ra
+    daddiu sp, sp, 112
+  EndASM
+EndProcedure
+
+; ======================================================================
+;  THE VIEW OF THE GRID: how full each column was in the last GridStep. Two things are made of it: a measure for every marble (bits
+;  8 - 11 of its record's fourth number), from which mb_draw.n64rsp takes its tint, and a square for every column that is not empty,
+;  a record of five numbers for LpmRdpFillRects.
+;  ARGUMENTS: the columns (as #MB_G_COLUMNS); the marbles' records, 8 bytes each, a cached address; the squares' records; 16 colours,
+;  8 bytes each; the map's left and top. RESULT, in a0: how many squares.
+; ======================================================================
+ProcedureNaked.i GridMap(columns.i, tints.i, rects.i, colours.i, left.i, top.i)
+  ASM
+    sll   a0, a0, 0
+    sll   a1, a1, 0
+    sll   a2, a2, 0
+    sll   a3, a3, 0
+    addiu a0, a0, 64                    ; a0: the columns' ends
+    addu  t8, a1, zero
+    addu  a6, zero, zero                ; a6: the column's number
+    addu  a7, zero, zero                ; a7: its start
+    addu  t9, zero, zero                ; t9: squares
+mbm_column:
+    lhu   t0, 0(a0)
+    addiu a0, a0, 2
+    subu  t1, t0, a7
+    blez  t1, mbm_next
+    sll   v0, t1, 1                     ; (slot)
+    addu  v0, v0, t1                    ; 3/4 of how many, 15 at most
+    srl   v0, v0, 2
+    slti  v1, v0, 16
+    bne   v1, zero, mbm_tint
+    nop
+    addiu v0, zero, 15
+mbm_tint:
+    sll   v1, v0, 8
+mbm_marble:
+    sh    v1, 6(a1)
+    addiu a7, a7, 1
+    bne   a7, t0, mbm_marble
+    addiu a1, a1, 8                     ; (slot)
+    sll   v0, v0, 3
+    addu  v0, a3, v0
+    ld    v1, 0(v0)
+    srl   t2, a6, 4                     ; x to the right, z downwards, four pixels each
+    sll   t2, t2, 2
+    addu  t2, a4, t2
+    andi  t3, a6, 15
+    sll   t3, t3, 2
+    addu  t3, a5, t3
+    sd    t2, 0(a2)
+    sd    t3, 8(a2)
+    addiu t2, t2, 3
+    addiu t3, t3, 3
+    sd    t2, 16(a2)
+    sd    t3, 24(a2)
+    sd    v1, 32(a2)
+    addiu a2, a2, 40
+    addiu t9, t9, 1
+mbm_next:
+    addiu a6, a6, 1
+    slti  v0, a6, 512
+    bne   v0, zero, mbm_column
+    nop
+mbm_line:
+    sltu  v0, t8, a1
+    beq   v0, zero, mbm_done
+    nop
+    cache 0x19, 0(t8)
+    j     mbm_line
+    addiu t8, t8, 16                    ; (slot)
+mbm_done:
+    jr    ra
+    addu  a0, t9, zero                  ; (slot)
+  EndASM
+EndProcedure

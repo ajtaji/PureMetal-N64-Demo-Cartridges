@@ -1,0 +1,461 @@
+; ======================================================================
+;  mb_draw.n64rsp - the marbles as pictures: each one rectangle of a lit glass ball, with a depth of its own
+; ======================================================================
+;  THE COMMAND #MB_CMD_DRAW (physical addresses): RspqArg
+;    0: places, 8 bytes each: x y z; bits 8 - 10 of the fourth number are the marble's colour (its tile, whose palette it is)
+;    1: 8 bytes each, of which the fourth number is a measure: it picks one of 16 tints
+;    2: the numbers #MB_V_... of mb_ids.pmi        3: where the RDP's list goes: 32 bytes a marble and 24
+;    4: blocks of eight                            5: 16 bytes for the report: the clock before and after, marbles drawn, and how far the
+;       RDP had been given commands before
+;
+;  EIGHT AT A TIME: the way from the eye, turned into right, down, away; one reciprocal a marble. With q = 2^25 / away and a focal
+;  length of 256 pixels a place in the picture is x q / 4,096, in 32nds of a pixel, and no other constant is needed. A marble moves by
+;  32nds of a pixel though its rectangle has whole ones: the texture's first texel moves instead. The texels a pixel are away x a
+;  constant, so the size needs no division either.
+;  THE DEPTH is that of the ball's front, 16,384 + 16,383 (f + n - 2 f n / away) / (f - n) as the 3D pipeline has it. One depth
+;  for the whole rectangle: two marbles that touch meet in the picture along a line of the nearer one's edge.
+;  THE GLASS: 32 x 32 texels, four pictures of it one below the other, a quarter turn apart; the place picks one, so the threads in the
+;  glass turn when it rolls. (It is the place that is looked up: no turning is worked out.)
+;  A marble that does not show costs its transform and no command: each goes into the next place, which only then moves on.
+;  Scratch: +0 the numbers; +192 places; +256 measures; +320 and +576 the commands, eight of 32 bytes, by turns
+; ======================================================================
+#RSP_SEGMENT_MarbleDraw = #MB_SEG_DRAW
+Procedure MarbleDraw()
+  ASM
+    addiu sp, sp, -48
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+    mfc0  t0, $12
+    mfc0  t1, $9                             ; DPC_END: how far the RDP has been given commands
+    sw    t0, 36(sp)
+    sw    t1, 40(sp)
+    addiu s0, zero, global_rspq_scratch      ; s0: the scratch, all through
+    lw    k1, global_rspqarg+8(zero)
+    addu  k0, s0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 159                      ; (slot)
+    vxor  $v0, $v0, $v0
+    ctc2  zero, $0
+    lqv   $v31[0], 0(s0)
+    lqv   $v30[0], 16(s0)
+    lqv   $v29[0], 32(s0)
+    lqv   $v28[0], 48(s0)
+    lqv   $v27[0], 64(s0)
+    vadd  $v26, $v0, $v29[2]                 ; 1 in every element
+    vadd  $v25, $v0, $v30[3]                 ; the radius
+    vadd  $v23, $v0, $v29[6]                 ; 2
+    ; what is the same in every marble's commands, once: SET_PRIM_DEPTH, SET_PRIM_COLOR
+    lui   t0, 0x2E00
+    lui   t1, 0x3A00
+    addiu t2, s0, 320
+    addiu t3, s0, 832
+mbd_same:
+    sw    t0, 0(t2)
+    sw    zero, 4(t2)
+    sw    t1, 8(t2)
+    addiu t2, t2, 32
+    bne   t2, t3, mbd_same
+    nop
+    lw    s1, global_rspqarg+0(zero)         ; s1: the places
+    lw    s2, global_rspqarg+4(zero)         ; s2: the measures
+    lw    s3, global_rspqarg+12(zero)        ; s3: where the list goes on
+    lw    s4, global_rspqarg+16(zero)        ; s4: blocks to go
+    addu  s5, s3, zero                       ; s5: the list from here on is not yet the RDP's
+    addu  s7, s3, zero                       ; s7: ... and what lies before this has landed
+    addiu s6, s0, 320                        ; s6: this block's commands
+    beq   s4, zero, mbd_end
+    nop
+mbd_block:
+    addiu k0, s0, 192
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 63                       ; (slot)
+    addiu k0, s0, 256
+    addu  k1, s2, zero
+    jal   rspqk_dma_in                       ; waited: the block before has landed too
+    addiu v0, zero, 63                       ; (slot)
+    addiu s1, s1, 64
+    addiu s2, s2, 64
+    jal   mbd_hand
+    addu  s7, s3, zero                       ; (slot)
+    addiu a1, s0, 256
+    lsv $v1[0], -64(a1)
+    lsv $v1[2], -56(a1)
+    lsv $v2[0], -62(a1)
+    lsv $v1[4], -48(a1)
+    lsv $v2[2], -54(a1)
+    lsv $v3[0], -60(a1)
+    lsv $v1[6], -40(a1)
+    lsv $v2[4], -46(a1)
+    lsv $v3[2], -52(a1)
+    lsv $v1[8], -32(a1)
+    lsv $v2[6], -38(a1)
+    lsv $v3[4], -44(a1)
+    lsv $v1[10], -24(a1)
+    lsv $v2[8], -30(a1)
+    lsv $v3[6], -36(a1)
+    lsv $v1[12], -16(a1)
+    lsv $v2[10], -22(a1)
+    lsv $v3[8], -28(a1)
+    lsv $v1[14], -8(a1)
+    lsv $v2[12], -14(a1)
+    lsv $v3[10], -20(a1)
+    lsv $v2[14], -6(a1)
+    vsub  $v6, $v1, $v31[0]
+    lsv $v3[12], -12(a1)
+    lsv $v3[14], -4(a1)
+    lsv $v4[0], -58(a1)
+    vsub  $v7, $v2, $v31[1]
+    lsv $v5[0], 6(a1)
+    vsub  $v8, $v3, $v31[2]
+    vmulf $v9, $v6, $v31[4]
+    lsv $v4[2], -50(a1)
+    vmacf $v9, $v7, $v31[5]
+    lsv $v5[2], 14(a1)
+    lsv $v4[4], -42(a1)
+    vmacf $v9, $v8, $v31[6]
+    vmulf $v10, $v6, $v30[0]
+    lsv $v5[4], 22(a1)
+    vmacf $v10, $v7, $v30[1]
+    lsv $v4[6], -34(a1)
+    vmacf $v10, $v8, $v30[2]
+    lsv $v5[6], 30(a1)
+    vmulf $v11, $v6, $v30[4]
+    lsv $v4[8], -26(a1)
+    lsv $v5[8], 38(a1)
+    vmacf $v11, $v7, $v30[5]
+    lsv $v4[10], -18(a1)
+    vmacf $v11, $v8, $v30[6]
+    lsv $v5[10], 46(a1)
+    lsv $v4[12], -10(a1)
+    lsv $v5[12], 54(a1)
+    vmudn $v12, $v11, $v31[3]
+    lsv $v4[14], -2(a1)
+    vsar  $v13, $v13, 9
+    lsv $v5[14], 62(a1)
+    vrcph $v18, $v0, $v13[0]
+    vrcpl $v14, $v0, $v12[0]
+    vrcph $v18, $v1, $v13[1]
+    vrcpl $v14, $v1, $v12[1]
+    vrcph $v18, $v2, $v13[2]
+    vrcpl $v14, $v2, $v12[2]
+    vrcph $v18, $v3, $v13[3]
+    vrcpl $v14, $v3, $v12[3]
+    vrcph $v18, $v4, $v13[4]
+    vrcpl $v14, $v4, $v12[4]
+    vrcph $v18, $v5, $v13[5]
+    vrcpl $v14, $v5, $v12[5]
+    vrcph $v18, $v6, $v13[6]
+    vrcpl $v14, $v6, $v12[6]
+    vrcph $v18, $v7, $v13[7]
+    vrcpl $v14, $v7, $v12[7]
+    vmudh $v18, $v9, $v14
+    vsar  $v18, $v18, 8
+    vsar  $v19, $v19, 9
+    vmudn $v15, $v19, $v31[7]
+    vmadh $v15, $v18, $v31[7]
+    vmadh $v15, $v26, $v29[0]
+    vmudh $v18, $v10, $v14
+    vsar  $v18, $v18, 8
+    vsar  $v19, $v19, 9
+    vmudn $v16, $v19, $v31[7]
+    vmadh $v16, $v18, $v31[7]
+    vmadh $v16, $v26, $v29[1]
+    vmudh $v18, $v25, $v14
+    vsar  $v18, $v18, 8
+    vsar  $v19, $v19, 9
+    vmudn $v17, $v19, $v31[7]
+    vmadh $v17, $v18, $v31[7]
+    vmudh $v18, $v17, $v29[3]
+    vmulf $v18, $v18, $v14
+    vadd  $v18, $v18, $v14
+    vmudm $v24, $v18, $v29[5]
+    vmadh $v24, $v18, $v29[4]
+    vmadh $v24, $v23, $v29[7]
+    vge   $v24, $v24, $v0
+    vsub  $v18, $v15, $v17
+    vadd  $v19, $v15, $v17
+    vsub  $v20, $v16, $v17
+    vadd  $v21, $v16, $v17
+    vadd  $v19, $v19, $v28[0]
+    vmudm $v6, $v18, $v28[1]
+    vadd  $v21, $v21, $v28[0]
+    vmudm $v7, $v19, $v28[1]
+    vmudm $v8, $v20, $v28[1]
+    vmudm $v9, $v21, $v28[1]
+    vge   $v6, $v6, $v0
+    vge   $v8, $v8, $v0
+    vlt   $v7, $v7, $v28[4]
+    vmudm $v10, $v11, $v30[7]
+    vlt   $v9, $v9, $v28[5]
+    vmudh $v12, $v6, $v28[2]
+    vsub  $v12, $v12, $v18
+    vmudh $v13, $v8, $v28[2]
+    vadd  $v12, $v12, $v28[3]
+    vsub  $v13, $v13, $v20
+    vadd  $v13, $v13, $v28[3]
+    vmudh $v14, $v12, $v10
+    vsar  $v14, $v14, 8
+    vsar  $v15, $v15, 9
+    vmudn $v12, $v15, $v31[3]
+    vmadh $v12, $v14, $v31[3]
+    vsub  $v12, $v12, $v28[3]
+    vmudh $v14, $v13, $v10
+    vsar  $v14, $v14, 8
+    vsar  $v15, $v15, 9
+    vmudn $v13, $v15, $v31[3]
+    vmadh $v13, $v14, $v31[3]
+    vsub  $v13, $v13, $v28[3]
+    vadd  $v14, $v1, $v3
+    vand  $v14, $v14, $v27[0]
+    vadd  $v14, $v14, $v14
+    vadd  $v13, $v13, $v14
+    vsub  $v18, $v7, $v6
+    vsub  $v19, $v9, $v8
+    vmudn $v15, $v7, $v28[6]
+    vsar  $v14, $v14, 9
+    vmudh $v16, $v9, $v29[3]
+    vor   $v14, $v14, $v27[1]
+    vor   $v15, $v15, $v16
+    vmudn $v17, $v6, $v28[6]
+    vsar  $v16, $v16, 9
+    vand  $v20, $v4, $v27[6]
+    vor   $v16, $v16, $v20
+    vmudh $v20, $v8, $v29[3]
+    vor   $v17, $v17, $v20
+    vand  $v5, $v5, $v27[5]
+    vmudm $v5, $v5, $v27[2]
+    vlt   $v5, $v5, $v27[4]
+    vand  $v5, $v5, $v27[3]
+    vlt   $v18, $v18, $v19
+    vsub  $v19, $v11, $v28[7]
+    vlt   $v18, $v18, $v19
+    vge   $v18, $v18, $v26
+    cfc2  a3, $1                             ; a3: which of them show, a bit each
+    addu  a0, s6, zero                       ; a0: the next place for commands
+    mfc2 t0, $v5[0]
+    ssv $v24[0], 4(a0)
+    andi a2, a3, 1
+    ssv $v14[0], 16(a0)
+    ssv $v15[0], 18(a0)
+    ssv $v16[0], 20(a0)
+    ssv $v17[0], 22(a0)
+    ssv $v12[0], 24(a0)
+    ssv $v13[0], 26(a0)
+    ssv $v10[0], 28(a0)
+    ssv $v10[0], 30(a0)
+    addu t0, t0, s0
+    lw t0, 80(t0)
+    sll a2, a2, 5
+    sw t0, 12(a0)
+    addu a0, a0, a2
+    mfc2 t1, $v5[2]
+    ssv $v24[2], 4(a0)
+    andi a2, a3, 2
+    ssv $v14[2], 16(a0)
+    ssv $v15[2], 18(a0)
+    ssv $v16[2], 20(a0)
+    ssv $v17[2], 22(a0)
+    ssv $v12[2], 24(a0)
+    ssv $v13[2], 26(a0)
+    ssv $v10[2], 28(a0)
+    ssv $v10[2], 30(a0)
+    addu t1, t1, s0
+    lw t1, 80(t1)
+    sll a2, a2, 4
+    sw t1, 12(a0)
+    addu a0, a0, a2
+    mfc2 t2, $v5[4]
+    ssv $v24[4], 4(a0)
+    andi a2, a3, 4
+    ssv $v14[4], 16(a0)
+    ssv $v15[4], 18(a0)
+    ssv $v16[4], 20(a0)
+    ssv $v17[4], 22(a0)
+    ssv $v12[4], 24(a0)
+    ssv $v13[4], 26(a0)
+    ssv $v10[4], 28(a0)
+    ssv $v10[4], 30(a0)
+    addu t2, t2, s0
+    lw t2, 80(t2)
+    sll a2, a2, 3
+    sw t2, 12(a0)
+    addu a0, a0, a2
+    mfc2 t3, $v5[6]
+    ssv $v24[6], 4(a0)
+    andi a2, a3, 8
+    ssv $v14[6], 16(a0)
+    ssv $v15[6], 18(a0)
+    ssv $v16[6], 20(a0)
+    ssv $v17[6], 22(a0)
+    ssv $v12[6], 24(a0)
+    ssv $v13[6], 26(a0)
+    ssv $v10[6], 28(a0)
+    ssv $v10[6], 30(a0)
+    addu t3, t3, s0
+    lw t3, 80(t3)
+    sll a2, a2, 2
+    sw t3, 12(a0)
+    addu a0, a0, a2
+    mfc2 t0, $v5[8]
+    ssv $v24[8], 4(a0)
+    andi a2, a3, 16
+    ssv $v14[8], 16(a0)
+    ssv $v15[8], 18(a0)
+    ssv $v16[8], 20(a0)
+    ssv $v17[8], 22(a0)
+    ssv $v12[8], 24(a0)
+    ssv $v13[8], 26(a0)
+    ssv $v10[8], 28(a0)
+    ssv $v10[8], 30(a0)
+    addu t0, t0, s0
+    lw t0, 80(t0)
+    sll a2, a2, 1
+    sw t0, 12(a0)
+    addu a0, a0, a2
+    mfc2 t1, $v5[10]
+    ssv $v24[10], 4(a0)
+    andi a2, a3, 32
+    ssv $v14[10], 16(a0)
+    ssv $v15[10], 18(a0)
+    ssv $v16[10], 20(a0)
+    ssv $v17[10], 22(a0)
+    ssv $v12[10], 24(a0)
+    ssv $v13[10], 26(a0)
+    ssv $v10[10], 28(a0)
+    ssv $v10[10], 30(a0)
+    addu t1, t1, s0
+    lw t1, 80(t1)
+    sll a2, a2, 0
+    sw t1, 12(a0)
+    addu a0, a0, a2
+    mfc2 t2, $v5[12]
+    ssv $v24[12], 4(a0)
+    andi a2, a3, 64
+    ssv $v14[12], 16(a0)
+    ssv $v15[12], 18(a0)
+    ssv $v16[12], 20(a0)
+    ssv $v17[12], 22(a0)
+    ssv $v12[12], 24(a0)
+    ssv $v13[12], 26(a0)
+    ssv $v10[12], 28(a0)
+    ssv $v10[12], 30(a0)
+    addu t2, t2, s0
+    lw t2, 80(t2)
+    srl a2, a2, 1
+    sw t2, 12(a0)
+    addu a0, a0, a2
+    mfc2 t3, $v5[14]
+    ssv $v24[14], 4(a0)
+    andi a2, a3, 128
+    ssv $v14[14], 16(a0)
+    ssv $v15[14], 18(a0)
+    ssv $v16[14], 20(a0)
+    ssv $v17[14], 22(a0)
+    ssv $v12[14], 24(a0)
+    ssv $v13[14], 26(a0)
+    ssv $v10[14], 28(a0)
+    ssv $v10[14], 30(a0)
+    addu t3, t3, s0
+    lw t3, 80(t3)
+    srl a2, a2, 2
+    sw t3, 12(a0)
+    addu a0, a0, a2
+    subu  t0, a0, s6
+    beq   t0, zero, mbd_none
+    addu  k0, s6, zero                       ; (slot)
+    addu  k1, s3, zero
+    addu  s3, s3, t0
+    jal   rspqk_dma_out_async
+    addiu v0, t0, -1                         ; (slot)
+    subu  s6, s6, s0                         ; the other place for the next block
+    xori  s6, s6, 768                        ; (320 and 576)
+    addu  s6, s6, s0
+mbd_none:
+    addiu s4, s4, -1
+    bne   s4, zero, mbd_block
+    nop
+mbd_end:
+    ; the end of the list: SYNC_PIPE, SYNC_TILE, SYNC_LOAD, so that what the CPU draws next never meets a marble on its way
+    jal   rspqk_dma_idle
+    nop
+    lui   t0, 0x2700
+    lui   t1, 0x2800
+    lui   t2, 0x2600
+    sw    t0, 192(s0)
+    sw    zero, 196(s0)
+    sw    t1, 200(s0)
+    sw    zero, 204(s0)
+    sw    t2, 208(s0)
+    sw    zero, 212(s0)
+    addiu k0, s0, 192
+    addu  k1, s3, zero
+    jal   rspqk_dma_out
+    addiu v0, zero, 23                       ; (slot)
+    lw    t0, global_rspqarg+12(zero)
+    subu  t1, s3, t0
+    srl   t2, t1, 5
+    sw    t2, 200(s0)
+    lw    t1, 40(sp)
+    sw    t1, 204(s0)
+    lw    t0, 36(sp)
+    mfc0  t1, $12
+    sw    t0, 192(s0)
+    sw    t1, 196(s0)
+    addiu k0, s0, 192
+    lw    k1, global_rspqarg+20(zero)
+    jal   rspqk_dma_out
+    addiu v0, zero, 15                       ; (slot)
+    addiu s3, s3, 24
+    addu  s7, s3, zero
+mbd_rest:
+    jal   mbd_hand                           ; the rest to the RDP, as soon as it takes it
+    nop
+    bne   s5, s7, mbd_rest
+    nop
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    j     mbd_out
+    addiu sp, sp, 48                         ; (slot)
+
+    ; THE HAND-OVER of s5 to s7, with the two rules of the library's own: nothing is written while a START or an END is pending, and
+    ; a START only goes to an RDP that has fetched all it was given. A list that follows on from the last one needs its END alone.
+    ; Refused: s5 stays, and the next call hands over more at once. USES t0, t1.
+mbd_hand:
+    beq   s5, s7, mbd_hand9
+    nop
+    mfc0  t0, $11                            ; DPC_STATUS
+    andi  t0, t0, 0x600
+    bne   t0, zero, mbd_hand9
+    nop
+    mfc0  t0, $9                             ; DPC_END
+    beq   t0, s5, mbd_hand5
+    nop
+    mfc0  t1, $10                            ; DPC_CURRENT
+    bne   t0, t1, mbd_hand9
+    nop
+    mtc0  s5, $8                             ; DPC_START
+mbd_hand5:
+    sw    zero, global_rspq_hdr+52(zero)     ; the RDP's last list is no longer the 3D pipeline's
+    mtc0  s7, $9                             ; DPC_END: the RDP reads it
+    addu  s5, s7, zero
+mbd_hand9:
+    jr    ra
+    nop
+mbd_out:
+  EndASM
+EndProcedure

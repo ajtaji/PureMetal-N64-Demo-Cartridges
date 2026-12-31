@@ -1,0 +1,643 @@
+; ======================================================================
+;  mb_step.n64rsp - one time step of the marbles: pushed apart, out of the shapes, moved on
+; ======================================================================
+;  THE COMMAND #MB_CMD_STEP (physical addresses): RspqArg
+;    0: the places, 8 bytes a marble: x y z and a measure (below), in the order of the grid's cells (mb_grid.n64)
+;    1: the places before, 8 bytes a marble: x y z and what the program keeps of the marble
+;    2: the lists of neighbours, #MB_LIST bytes a marble        3: the numbers of mb_ids.pmi
+;    4: blocks of eight << 16 | steps << 8 | passes                  5: 16 bytes for the report
+;
+;  THE METHOD is that of "Position Based Dynamics" and of Jakobsen's paper: a marble has a place and the place before, no speed.
+;  When two are nearer than two radii each is moved half the way apart, along the line between them; a marble in a shape is moved out of
+;  it. A few passes over all of them, and what has moved is the speed of the next step. Nothing can gain speed from a push that
+;  is too strong, which is why a heap can lie still.
+;
+;  EIGHT PAIRS AT A TIME. The vector unit has eight lanes, and a lane needs a marble of its own. So each lane takes one of eight marbles
+;  that follow each other in the list, and row by row one neighbour of each: eight pairs, and none of them writes what another reads.
+;  Every pair is worked out twice, once from each side. What a marble's neighbours push is added up; with half as much again as half of
+;  it the marble is moved, and it is back in the scratch before the next eight look at it, so a push goes on through the heap within a pass.
+;
+;  THE PUSH without a root: with s = |d|^2 and L two radii, a marble goes d x f, f = (L / |d| - 1) / 2. d is scaled so that L^2 is
+;  15,312 of 32,768; h = 15,312 - s, and f is a polynomial of h, right to 1/8 of itself from touching down to half the distance. The
+;  shapes use the same one, scaled for their own lengths.
+;
+;  THE SHAPES are worked out, not looked up: a bowl (a piece of a hollow sphere with a round rim, leaning towards the stairs), a ball,
+;  stairs with round edges, their side walls, a table. The bowl's root is the series 1 / sqrt(1 - 2E) = 1 + E + 3/2 E^2 round the middle of its wall.
+;
+;  THE MOVE, after the last pass: speed = place - place before, a little less of it for a marble in a heap; gravity; not
+;  faster than 9/10 of a radius a step, so none can jump through a wall, and slower upwards: glass that lands does not hop. The place before becomes this place.
+;  THE MEASURE left beside each place: bits 8 - 14 how hard its neighbours press it, bits 0 - 7 how much lies above it.
+;
+;  MEMORY. The scratch has a ring of 256 marbles: number n is at 8 x (n & 255). mb_grid.n64 gives no pair that is more than #MB_REACH
+;  places apart, so for eight marbles the ring holds all their neighbours while it goes once through the list, and every place is
+;  fetched once a pass. Scratch: +0 the ring; +2048 the lists of eight marbles; +2304 the numbers; +2432 the marble that is nowhere.
+;  THE ORDER of the instructions in the long runs is a schedule for the RSP's two units; every instruction is written here.
+; ======================================================================
+#RSP_SEGMENT_MarbleStep = #MB_SEG_STEP
+Procedure MarbleStep()
+  ASM
+    addiu sp, sp, -48
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+    mfc0  t0, $12                            ; the RCP's clock
+    sw    t0, 40(sp)
+    addiu s0, zero, global_rspq_scratch      ; s0: the scratch, all through
+    addiu k0, s0, 2304
+    lw    k1, global_rspqarg+12(zero)
+    jal   rspqk_dma_in
+    addiu v0, zero, 175                      ; (slot) the numbers
+    vxor  $v0, $v0, $v0                      ; $v0: 0, all through
+    ctc2  zero, $0                           ; no carries: adds and compares take the values alone
+    addiu a3, s0, 2304                       ; a3: the numbers, all through
+    lqv   $v31[0], 0(a3)
+    lqv   $v29[0], 16(a3)
+    lqv   $v26[0], 64(a3)
+    lqv   $v25[0], 80(a3)
+    vadd  $v30, $v0, $v31[5]
+    lbu   t1, global_rspqarg+18(zero)
+    sw    t1, 36(sp)                         ; steps to go
+    lhu   t0, global_rspqarg+16(zero)
+    beq   t0, zero, mbs_report               ; no marbles: the report alone
+    nop
+
+    ; ---------------- the passes ----------------
+mbs_step:
+    lbu   s7, global_rspqarg+19(zero)        ; s7: passes to go
+mbs_pass:
+    lw    s1, global_rspqarg+0(zero)         ; s1: the next places to fetch
+    addu  s2, s1, zero                       ; s2: where the next eight go back
+    lw    s3, global_rspqarg+8(zero)         ; s3: the lists
+    lhu   s4, global_rspqarg+16(zero)        ; s4: blocks to go
+    addiu s5, zero, 1024                     ; s5: where in the ring the next eight come
+    addu  s6, s0, zero                       ; s6: the eight marbles' places in it
+    addu  k0, s0, zero                       ; the first 128 places
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 1023                     ; (slot)
+    addiu s1, s1, 1024
+    addiu k0, s0, 2048
+    addu  k1, s3, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+mbs_eight:
+    jal   rspqk_dma_idle                     ; the lists and the places are here
+    addiu a1, s0, 2048                       ; (slot) a1: the row of the lists
+    lhu   t9, 0(a1)                          ; t9: rows to go. It stands in the first marble's first place, which then
+    addiu t0, s0, 2432                       ; names the marble that is nowhere
+    sh    t0, 0(a1)
+    ; the eight marbles in $v1 - $v3; their sums in $v4 - $v6, the pressure in $v7, what lies above in $v8; the first row's neighbours
+    lhu t0, 0(a1)
+    vxor $v4, $v4, $v4
+    lsv $v1[0], 0(s6)
+    vxor $v5, $v5, $v5
+    lsv $v2[0], 2(s6)
+    vxor $v6, $v6, $v6
+    lsv $v3[0], 4(s6)
+    vxor $v7, $v7, $v7
+    lsv $v9[0], 0(t0)
+    vxor $v8, $v8, $v8
+    lsv $v10[0], 2(t0)
+    lsv $v11[0], 4(t0)
+    lhu t1, 32(a1)
+    lsv $v1[2], 8(s6)
+    lsv $v2[2], 10(s6)
+    lsv $v3[2], 12(s6)
+    lsv $v9[2], 0(t1)
+    lsv $v10[2], 2(t1)
+    lsv $v11[2], 4(t1)
+    lhu t2, 64(a1)
+    lsv $v1[4], 16(s6)
+    lsv $v2[4], 18(s6)
+    lsv $v3[4], 20(s6)
+    lsv $v9[4], 0(t2)
+    lsv $v10[4], 2(t2)
+    lsv $v11[4], 4(t2)
+    lhu t3, 96(a1)
+    lsv $v1[6], 24(s6)
+    lsv $v2[6], 26(s6)
+    lsv $v3[6], 28(s6)
+    lsv $v9[6], 0(t3)
+    lsv $v10[6], 2(t3)
+    lsv $v11[6], 4(t3)
+    lhu a4, 128(a1)
+    lsv $v1[8], 32(s6)
+    lsv $v2[8], 34(s6)
+    lsv $v3[8], 36(s6)
+    lsv $v9[8], 0(a4)
+    lsv $v10[8], 2(a4)
+    lsv $v11[8], 4(a4)
+    lhu a5, 160(a1)
+    lsv $v1[10], 40(s6)
+    lsv $v2[10], 42(s6)
+    lsv $v3[10], 44(s6)
+    lsv $v9[10], 0(a5)
+    lsv $v10[10], 2(a5)
+    lsv $v11[10], 4(a5)
+    lhu a6, 192(a1)
+    lsv $v1[12], 48(s6)
+    lsv $v2[12], 50(s6)
+    lsv $v3[12], 52(s6)
+    lsv $v9[12], 0(a6)
+    lsv $v10[12], 2(a6)
+    lsv $v11[12], 4(a6)
+    lhu a7, 224(a1)
+    lsv $v1[14], 56(s6)
+    lsv $v2[14], 58(s6)
+    lsv $v3[14], 60(s6)
+    lsv $v9[14], 0(a7)
+    lsv $v10[14], 2(a7)
+    lsv $v11[14], 4(a7)
+    beq   t9, zero, mbs_alone
+    nop
+mbs_row:
+    ; two rows: the first one's pairs while the second's neighbours are gathered, and the other way round
+    vsub $v12, $v1, $v9
+    lhu t0, 2(a1)
+    vsub $v13, $v2, $v10
+    lhu t1, 34(a1)
+    vsub $v14, $v3, $v11
+    lhu t2, 66(a1)
+    lsv $v17[0], 0(t0)
+    vmudh $v15, $v12, $v31[0]
+    vmudh $v16, $v13, $v31[0]
+    lsv $v18[0], 2(t0)
+    vmudh $v27, $v14, $v31[0]
+    lsv $v17[2], 0(t1)
+    lsv $v18[2], 2(t1)
+    vmulf $v15, $v15, $v15
+    vmacf $v15, $v16, $v16
+    lsv $v17[4], 0(t2)
+    vmacf $v15, $v27, $v27
+    lhu t3, 98(a1)
+    lsv $v19[0], 4(t0)
+    lsv $v18[4], 2(t2)
+    lsv $v17[6], 0(t3)
+    vsub $v15, $v30, $v15
+    lhu a4, 130(a1)
+    lsv $v19[2], 4(t1)
+    lsv $v18[6], 2(t3)
+    vge $v15, $v15, $v0
+    lsv $v17[8], 0(a4)
+    lhu a5, 162(a1)
+    lsv $v19[4], 4(t2)
+    vadd $v27, $v15, $v15
+    lsv $v18[8], 2(a4)
+    lsv $v17[10], 0(a5)
+    lhu a6, 194(a1)
+    vmulf $v16, $v27, $v31[3]
+    lsv $v19[6], 4(t3)
+    lsv $v18[10], 2(a5)
+    lsv $v17[12], 0(a6)
+    vadd $v16, $v16, $v31[2]
+    lhu a7, 226(a1)
+    lsv $v19[8], 4(a4)
+    lsv $v18[12], 2(a6)
+    vmulf $v16, $v16, $v27
+    lsv $v17[14], 0(a7)
+    lsv $v19[10], 4(a5)
+    lsv $v18[14], 2(a7)
+    vadd $v16, $v16, $v31[1]
+    lsv $v19[12], 4(a6)
+    lsv $v19[14], 4(a7)
+    lhu t0, 4(a1)
+    vmulf $v16, $v16, $v27
+    vlt $v27, $v13, $v0
+    lhu t1, 36(a1)
+    vadd $v7, $v7, $v15
+    lhu t2, 68(a1)
+    lsv $v9[0], 0(t0)
+    vmulf $v12, $v12, $v16
+    vmulf $v13, $v13, $v16
+    lsv $v10[0], 2(t0)
+    vadd $v8, $v8, $v27
+    lsv $v11[0], 4(t0)
+    vmulf $v14, $v14, $v16
+    lsv $v9[2], 0(t1)
+    vadd $v4, $v4, $v12
+    lsv $v10[2], 2(t1)
+    vadd $v5, $v5, $v13
+    lsv $v11[2], 4(t1)
+    lsv $v9[4], 0(t2)
+    vadd $v6, $v6, $v14
+    vsub $v20, $v1, $v17
+    lsv $v10[4], 2(t2)
+    vsub $v21, $v2, $v18
+    lsv $v11[4], 4(t2)
+    vsub $v22, $v3, $v19
+    lhu t3, 100(a1)
+    lhu a4, 132(a1)
+    vmudh $v23, $v20, $v31[0]
+    vmudh $v24, $v21, $v31[0]
+    lsv $v9[6], 0(t3)
+    vmudh $v28, $v22, $v31[0]
+    lsv $v10[6], 2(t3)
+    lsv $v11[6], 4(t3)
+    vmulf $v23, $v23, $v23
+    vmacf $v23, $v24, $v24
+    lsv $v9[8], 0(a4)
+    vmacf $v23, $v28, $v28
+    lsv $v10[8], 2(a4)
+    lsv $v11[8], 4(a4)
+    lhu a5, 164(a1)
+    lhu a6, 196(a1)
+    vsub $v23, $v30, $v23
+    lsv $v9[10], 0(a5)
+    lsv $v10[10], 2(a5)
+    lsv $v11[10], 4(a5)
+    vge $v23, $v23, $v0
+    lsv $v9[12], 0(a6)
+    lsv $v10[12], 2(a6)
+    lsv $v11[12], 4(a6)
+    vadd $v28, $v23, $v23
+    lhu a7, 228(a1)
+    addiu a1, a1, 4
+    addiu t9, t9, -2
+    vmulf $v24, $v28, $v31[3]
+    lsv $v9[14], 0(a7)
+    lsv $v10[14], 2(a7)
+    lsv $v11[14], 4(a7)
+    vadd $v24, $v24, $v31[2]
+    vmulf $v24, $v24, $v28
+    vadd $v24, $v24, $v31[1]
+    vmulf $v24, $v24, $v28
+    vlt $v28, $v21, $v0
+    vadd $v7, $v7, $v23
+    vmulf $v20, $v20, $v24
+    vmulf $v21, $v21, $v24
+    vadd $v8, $v8, $v28
+    vmulf $v22, $v22, $v24
+    vadd $v4, $v4, $v20
+    vadd $v5, $v5, $v21
+    vadd $v6, $v6, $v22
+    bne   t9, zero, mbs_row
+    nop
+mbs_alone:
+    ; the next lists and the next eight places, while the shapes are worked out
+    addiu s3, s3, 256
+    addiu k0, s0, 2048
+    addu  k1, s3, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 255                      ; (slot)
+    addu  k0, s0, s5
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 63                       ; (slot)
+    vmulf $v4, $v4, $v31[4]                  ; what of the sum is applied
+    vmulf $v5, $v5, $v31[4]
+    vmulf $v6, $v6, $v31[4]
+    lqv   $v28[0], 32(a3)
+    lqv   $v27[0], 48(a3)
+    lqv   $v24[0], 96(a3)
+    vadd  $v4, $v4, $v4
+    vadd  $v5, $v5, $v5
+    vadd  $v6, $v6, $v6
+    addiu s1, s1, 64
+    addiu s5, s5, 64
+    vadd  $v1, $v1, $v4
+    vadd  $v2, $v2, $v5
+    vadd  $v3, $v3, $v6
+    andi  s5, s5, 2047
+    ; the bowl, its rim, the ball, the table, the stairs, the far wall; and back into the ring
+    vsub  $v4, $v1, $v29[0]
+    vsub  $v5, $v2, $v29[1]
+    vsub  $v6, $v3, $v29[2]
+    vmulf $v9, $v4, $v29[3]
+    vmacf $v9, $v5, $v29[4]
+    vmudh $v10, $v4, $v28[4]
+    vmudh $v11, $v5, $v28[4]
+    vmudh $v12, $v6, $v28[4]
+    vmulf $v13, $v10, $v10
+    vmacf $v13, $v11, $v11
+    vmacf $v13, $v12, $v12
+    vsub  $v13, $v0, $v13
+    vadd  $v13, $v13, $v28[0]
+    vmulf $v13, $v13, $v28[1]
+    vmulf $v14, $v13, $v13
+    vmulf $v15, $v14, $v29[7]
+    vmacf $v15, $v14, $v29[7]
+    vadd  $v15, $v15, $v13
+    vmulf $v16, $v15, $v29[6]
+    vadd  $v16, $v16, $v29[6]
+    vsub  $v17, $v15, $v16
+    vlt   $v17, $v17, $v0
+    vadd  $v18, $v15, $v16
+    vge   $v18, $v18, $v0
+    vge   $v19, $v15, $v0
+    vmrg  $v17, $v17, $v18
+    vmulf $v20, $v4, $v17
+    vmulf $v21, $v5, $v17
+    vmulf $v22, $v6, $v17
+    vmulf $v10, $v9, $v29[3]
+    vmulf $v11, $v9, $v29[4]
+    vsub  $v10, $v4, $v10
+    vsub  $v11, $v5, $v11
+    vmudh $v12, $v10, $v28[4]
+    vmudh $v13, $v11, $v28[4]
+    vmudh $v14, $v6, $v28[4]
+    vmulf $v15, $v12, $v12
+    vmacf $v15, $v13, $v13
+    vmacf $v15, $v14, $v14
+    vsub  $v15, $v0, $v15
+    vadd  $v15, $v15, $v28[2]
+    vmulf $v15, $v15, $v28[3]
+    vmulf $v16, $v15, $v15
+    vmulf $v18, $v16, $v29[7]
+    vmacf $v18, $v16, $v29[7]
+    vadd  $v18, $v18, $v15
+    vsub  $v18, $v0, $v18
+    vsub  $v9, $v9, $v29[5]
+    vmulf $v12, $v10, $v18
+    vmacf $v12, $v9, $v29[3]
+    vmulf $v13, $v11, $v18
+    vmacf $v13, $v9, $v29[4]
+    vmulf $v14, $v6, $v18
+    vmudh $v10, $v12, $v28[5]
+    vmudh $v11, $v13, $v28[5]
+    vmudh $v16, $v14, $v28[5]
+    vmulf $v19, $v10, $v10
+    vmacf $v19, $v11, $v11
+    vmacf $v19, $v16, $v16
+    vsub  $v19, $v30, $v19
+    vge   $v19, $v19, $v0
+    vlt   $v16, $v15, $v28[7]
+    vmrg  $v19, $v19, $v0
+    vadd $v10, $v19, $v19
+    vmulf $v11, $v10, $v31[3]
+    vadd $v11, $v11, $v31[2]
+    vmulf $v11, $v11, $v10
+    vadd $v11, $v11, $v31[1]
+    vmulf $v11, $v11, $v10
+    vadd  $v11, $v11, $v11
+    vmulf $v12, $v12, $v11
+    vmulf $v13, $v13, $v11
+    vmulf $v14, $v14, $v11
+    vlt   $v9, $v9, $v0
+    vmrg  $v20, $v20, $v12
+    vmrg  $v21, $v21, $v13
+    vmrg  $v22, $v22, $v14
+    vadd  $v1, $v1, $v20
+    vadd  $v2, $v2, $v21
+    vadd  $v3, $v3, $v22
+    vsub  $v4, $v1, $v27[0]
+    vsub  $v5, $v2, $v27[1]
+    vsub  $v6, $v3, $v27[2]
+    vmudh $v9, $v4, $v27[3]
+    vmudh $v10, $v5, $v27[3]
+    vmudh $v11, $v6, $v27[3]
+    vmulf $v12, $v9, $v9
+    vmacf $v12, $v10, $v10
+    vmacf $v12, $v11, $v11
+    vsub  $v12, $v30, $v12
+    vge   $v12, $v12, $v0
+    vadd $v13, $v12, $v12
+    vmulf $v14, $v13, $v31[3]
+    vadd $v14, $v14, $v31[2]
+    vmulf $v14, $v14, $v13
+    vadd $v14, $v14, $v31[1]
+    vmulf $v14, $v14, $v13
+    vadd  $v14, $v14, $v14
+    vmulf $v4, $v4, $v14
+    vmulf $v5, $v5, $v14
+    vmulf $v6, $v6, $v14
+    vadd  $v1, $v1, $v4
+    vadd  $v2, $v2, $v5
+    vadd  $v3, $v3, $v6
+    vsub  $v4, $v3, $v27[5]
+    vabs  $v5, $v4, $v4
+    vge   $v9, $v2, $v25[1]
+    vsub  $v9, $v9, $v2
+    vlt   $v10, $v5, $v25[3]
+    vmrg  $v9, $v9, $v0
+    vge   $v10, $v1, $v25[4]
+    vmrg  $v9, $v9, $v0
+    vlt   $v10, $v9, $v25[6]
+    vmrg  $v9, $v9, $v0
+    vadd  $v2, $v2, $v9
+    vmulf $v10, $v9, $v25[2]
+    vsub  $v1, $v1, $v10
+    vsub  $v6, $v1, $v27[4]
+    vmudm $v9, $v6, $v27[6]
+    vge   $v9, $v9, $v24[0]
+    vlt   $v9, $v9, $v27[7]
+    vmudh $v10, $v9, $v26[0]
+    vmudh $v11, $v9, $v26[1]
+    vsub  $v10, $v6, $v10
+    vsub  $v11, $v0, $v11
+    vadd  $v11, $v11, $v26[2]
+    vsub  $v12, $v2, $v11
+    vmudh $v13, $v10, $v25[0]
+    vsub  $v12, $v12, $v25[7]
+    vmudh $v14, $v12, $v25[0]
+    vmulf $v15, $v13, $v13
+    vmacf $v15, $v14, $v14
+    vsub  $v15, $v30, $v15
+    vge   $v15, $v15, $v0
+    vadd $v16, $v15, $v15
+    vmulf $v17, $v16, $v31[3]
+    vadd $v17, $v17, $v31[2]
+    vmulf $v17, $v17, $v16
+    vadd $v17, $v17, $v31[1]
+    vmulf $v17, $v17, $v16
+    vmulf $v18, $v10, $v26[3]
+    vadd  $v17, $v17, $v17
+    vsub  $v11, $v11, $v18
+    vnor  $v23, $v0, $v0
+    vge   $v18, $v1, $v26[4]
+    vmrg  $v19, $v23, $v0
+    vlt   $v18, $v5, $v26[5]
+    vmrg  $v19, $v19, $v0
+    vsub  $v13, $v11, $v2
+    vlt   $v18, $v13, $v25[6]
+    vmrg  $v19, $v19, $v0
+    vge   $v13, $v13, $v0
+    vlt   $v14, $v1, $v26[6]
+    vmrg  $v13, $v13, $v0
+    vand  $v13, $v13, $v19
+    vge   $v18, $v9, $v0
+    vmrg  $v20, $v19, $v0
+    vlt   $v18, $v10, $v25[5]
+    vmrg  $v20, $v20, $v0
+    vsub  $v14, $v0, $v10
+    vmulf $v15, $v10, $v17
+    vmulf $v16, $v12, $v17
+    vadd  $v14, $v14, $v25[5]
+    vlt   $v18, $v12, $v0
+    vmrg  $v14, $v14, $v15
+    vmrg  $v16, $v0, $v16
+    vand  $v14, $v14, $v20
+    vand  $v16, $v16, $v20
+    vadd  $v1, $v1, $v14
+    vadd  $v2, $v2, $v16
+    vmulf $v15, $v13, $v26[3]
+    vadd  $v2, $v2, $v13
+    vadd  $v1, $v1, $v15
+    vlt   $v15, $v4, $v26[7]
+    ssv $v2[0], 2(s6)
+    ssv $v2[2], 10(s6)
+    ssv $v2[4], 18(s6)
+    ssv $v2[6], 26(s6)
+    vge   $v15, $v15, $v24[1]
+    ssv $v2[8], 34(s6)
+    ssv $v2[10], 42(s6)
+    ssv $v2[12], 50(s6)
+    vsub  $v15, $v15, $v4
+    ssv $v2[14], 58(s6)
+    vand  $v15, $v15, $v19
+    vadd  $v3, $v3, $v15
+    vlt   $v1, $v1, $v28[6]
+    vand  $v7, $v7, $v31[6]
+    vsub  $v8, $v0, $v8
+    ssv $v3[0], 4(s6)
+    ssv $v1[0], 0(s6)
+    ssv $v1[2], 8(s6)
+    ssv $v1[4], 16(s6)
+    vmudm $v8, $v8, $v31[7]
+    ssv $v1[6], 24(s6)
+    ssv $v1[8], 32(s6)
+    ssv $v1[10], 40(s6)
+    vor   $v7, $v7, $v8
+    ssv $v1[12], 48(s6)
+    ssv $v1[14], 56(s6)
+    ssv $v3[2], 12(s6)
+    ssv $v3[4], 20(s6)
+    ssv $v3[6], 28(s6)
+    ssv $v3[8], 36(s6)
+    ssv $v3[10], 44(s6)
+    ssv $v3[12], 52(s6)
+    ssv $v3[14], 60(s6)
+    ssv $v7[0], 6(s6)
+    ssv $v7[2], 14(s6)
+    ssv $v7[4], 22(s6)
+    ssv $v7[6], 30(s6)
+    ssv $v7[8], 38(s6)
+    ssv $v7[10], 46(s6)
+    ssv $v7[12], 54(s6)
+    ssv $v7[14], 62(s6)
+    addu  k0, s6, zero
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 63                       ; (slot)
+    addiu s2, s2, 64
+    subu  s6, s6, s0
+    addiu s6, s6, 64
+    andi  s6, s6, 2047
+    addiu s4, s4, -1
+    bne   s4, zero, mbs_eight
+    addu  s6, s6, s0                         ; (slot)
+    jal   rspqk_dma_idle
+    addiu s7, s7, -1                         ; (slot)
+    bne   s7, zero, mbs_pass
+    nop
+
+    ; ---------------- the move: 64 marbles at a time, two in a vector ----------------
+    lqv   $v28[0], 112(a3)
+    lqv   $v22[0], 144(a3)                   ; the greatest speeds up, down
+    lqv   $v21[0], 160(a3)
+    vnor  $v23, $v0, $v0
+    vadd  $v27, $v0, $v28[0]                 ; what is left of the speed in the air
+    vadd  $v26, $v0, $v28[1]                 ; in a heap
+    vadd  $v25, $v0, $v28[5]                 ; 256: less is no heap
+    vsub  $v24, $v0, $v0                     ; gravity in the places of y
+    mfc2  t0, $v28[4]                        ; (mfc2 and mtc2 count bytes: gravity is the third number)
+    mtc2  t0, $v24[2]
+    mtc2  t0, $v24[10]
+    mtc2  zero, $v23[6]                      ; a mask: x y z
+    mtc2  zero, $v23[14]
+    lw    s1, global_rspqarg+0(zero)
+    lw    s2, global_rspqarg+4(zero)
+    lhu   s4, global_rspqarg+16(zero)
+mbs_chunk:
+    addu  k0, s0, zero
+    addu  k1, s1, zero
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 511                      ; (slot)
+    addiu k0, s0, 1024
+    addu  k1, s2, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 511                      ; (slot) waited: both are here
+    addiu a0, s0, 512                        ; places at -512, places before at + 512
+    addiu a2, s0, 1024
+mbs_two:
+    lqv   $v1[0], -512(a0)
+    lqv   $v2[0], 512(a0)
+    lqv   $v11[0], -496(a0)
+    lqv   $v12[0], 528(a0)
+    vsub  $v3, $v1, $v2                      ; the speed
+    vge   $v4, $v1, $v25                     ; (the measure's lane: in a heap?)
+    vmrg  $v4, $v26, $v27
+    vsub  $v13, $v11, $v12
+    vge   $v14, $v11, $v25
+    vmrg  $v14, $v26, $v27
+    vand  $v6, $v1, $v23
+    vmulf $v3, $v3, $v4[3h]
+    vmulf $v13, $v13, $v14[3h]
+    vand  $v16, $v11, $v23
+    vnor  $v7, $v23, $v23
+    vadd  $v3, $v3, $v24
+    vadd  $v13, $v13, $v24
+    vand  $v2, $v2, $v7
+    vand  $v12, $v12, $v7
+    vlt   $v3, $v3, $v22
+    vlt   $v13, $v13, $v22
+    vor   $v2, $v2, $v6                      ; this place, with what the program keeps
+    vor   $v12, $v12, $v16
+    vge   $v3, $v3, $v21
+    vge   $v13, $v13, $v21
+    sqv   $v2[0], 512(a0)
+    sqv   $v12[0], 528(a0)
+    vand  $v3, $v3, $v23
+    vand  $v13, $v13, $v23
+    vadd  $v1, $v1, $v3
+    vadd  $v11, $v11, $v13
+    addiu a0, a0, 32
+    sqv   $v1[0], -544(a0)
+    bne   a0, a2, mbs_two
+    sqv   $v11[0], -528(a0)                   ; (slot)
+    addu  k0, s0, zero
+    addu  k1, s1, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 511                      ; (slot)
+    addiu k0, s0, 1024
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 511                      ; (slot)
+    addiu s1, s1, 512
+    addiu s4, s4, -8
+    bgtz  s4, mbs_chunk
+    addiu s2, s2, 512                        ; (slot)
+    lw    t0, 36(sp)
+    addiu t0, t0, -1
+    bne   t0, zero, mbs_step                 ; the next step, with the same lists
+    sw    t0, 36(sp)                         ; (slot)
+
+mbs_report:
+    lw    t0, 40(sp)
+    mfc0  t1, $12
+    sw    s0, 2056(s0)
+    sw    t0, 2048(s0)
+    sw    t1, 2052(s0)
+    mfc0  t2, $9                             ; DPC_END: how far the RDP has been given commands
+    sw    t2, 2060(s0)
+    addiu k0, s0, 2048
+    lw    k1, global_rspqarg+20(zero)
+    jal   rspqk_dma_out                      ; waited: the places have landed too
+    addiu v0, zero, 15                       ; (slot)
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    addiu sp, sp, 48
+  EndASM
+EndProcedure

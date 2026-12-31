@@ -1,0 +1,1027 @@
+; ======================================================================
+;  marbles.n64 - PureMetal tech demo: glass marbles (Nintendo 64)
+; ======================================================================
+;  The method is that of Matthias Mueller, Bruno Heidelberger, Marcus Hennix and John Ratcliff, "Position Based Dynamics", 2007, and of
+;  Thomas Jakobsen, "Advanced Character Physics", 2001. This program is an independent implementation in PureMetal, made from
+;  the published method.
+;
+;  WHAT IT IS. Glass marbles pour from a pipe into a wooden bowl, pile up, roll over its low side and down some steps. Then a heavy
+;  ball swings through the heap. Every marble collides with its neighbours, with the bowl, the steps, the table and the ball.
+;
+;  HOW IT WORKS, for every picture (two steps of a 60th of a second):
+;    1. the RSP and the RDP draw the scenery and then the marbles where the last picture's steps left them (mb_draw.n64rsp)
+;    2. beside the drawing the CPU sorts the marbles into the columns of a grid and writes, for each, the list of those that may touch
+;       it in this picture's two steps (mb_grid.n64, in assembly)
+;    3. the RSP takes the lists and pushes the marbles apart, eight pairs at a time, and out of the shapes; two passes a step
+;       (mb_step.n64rsp)
+;  THE LOAD. One controller follows the whole picture's time (Ended). Too long: fewer marbles may be there, 16 at a time, and as those that
+;  roll off the end are not poured again the number falls. With room it rises to what is asked for.
+;  A picture's three parts overlap, so their times do not add up to the picture's.
+;
+;  THE SCENE'S MEASURES are in marbles' radii (400 of the numbers the marbles' places are made of), x along the steps, y up, z across.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program and its variables, below $80140000                                       the compiler's
+;    $A0140000  the Z buffer, 153,600 bytes, to $A0165800; in another 1 MB bank than the pictures     the RDP's
+;    $801C0000  the stack's 256 KB, down from $80200000              the CPU's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0298000  the 3D pipeline's work buffer, 32 KB                 the RSP's
+;    $A02A0000  the pictures of mb_assets.py, 8 KB                   written by the PI, read by the RDP; the grid's table by the CPU
+;    $802A2000  the marbles: places, places before, twice each, 4 x 9 KB     the CPU's new order, then the RSP's; read by both
+;    $802AC000  the lists of neighbours, 32 bytes a marble, 32 KB    written by the CPU, read by the RSP
+;    $802B4000  the grid's columns, 2,176 bytes; $802B4900 its numbers; $802B4980 the RSP's reports (uncached)
+;    $802B5000  the marbles' measures for the view of the grid, 9 KB written by the CPU, read by the RSP
+;    $A02B8000  the steps' numbers, 176 bytes; at $A02B8200 the drawing's, 160                                  written by the CPU, read by the RSP
+;    $A02B9000  the marbles' RDP commands, 32 bytes each, to $A02C1000                               written by the RSP, read by the RDP
+;    $802C2000  the scenery's meshes, below $80300000                written by the CPU, read by the RSP
+;    $A0300000  the 3D pipeline's two buffers of RDP commands, 2 x 248 KB          written by the RSP, read by the RDP
+;    $A0380000  the frame blocks (768 bytes each) and, from $A0382000, the object blocks (128)       written by the CPU, read by the RSP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;  An Expansion Pak is not used, and so its last 4 KB are left alone.
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written after the tour's first round (or when the setting up fails); all but
+;  the first word also every 32 pictures on the way. Times in microseconds:
+;    +00 "MRBL" ($4D52424C) when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran                +08 LpmRdpErrors       +0C LpmRdpDropped      +10 LpmT3dError
+;    +14 meshes refused x 256 + LpmMeshError                      +18 LpmFontError       +1C draws, textures, buffers refused
+;    +20 the round's pictures              +24 late pictures: made in more than two fields (+28), or shown for more (+2C)
+;    +30 pictures of more than 30 ms       +34 pairs left out: too far apart in the list +38 places in a list that were not there
+;    +3C the most bytes of RDP commands a picture wrote into the 3D pipeline's buffer    +40 pictures that filled one
+;    +44 the CPU's time a picture, average, and +48 most
+;    +4C the drawing's (from the picture's start to the RDP's last pixel), average, and +50 most
+;    +54 the whole picture's (until both are done), average, and +58 most
+;    +5C the CPU's for the grid and the lists, average, and +60 most
+;    +64 the RSP's for the two steps, average, and +68 most       +6C the RSP's for the marbles' commands, average, and +70 most
+;    +74 marbles, average, and +78 most    +7C pairs, average, and +80 most
+;    +84 the longest picture: its number in the round, +88 its view, +8C the CPU's time, +90 the grid's, +94 the steps', +98 the drawing's,
+;        +9C its marbles
+;    +A0 the fullest column                +A4 marbles poured     +A8 marbles that left  +AC the fewest the controller allowed
+;    +B0 fields the round took             +B4 all pictures       +B8 the end of the scenery's meshes
+;    +BC pictures in which the controller allowed all the marbles the tour asks for      +C0 the views seen, a bit each
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "mb_ids.pmi"
+XIncludeFile "mb_grid.n64"
+
+ASM
+  .rspfile "mb_prog.n64rsp"               ; cartridge file 0
+  .cartfile "mb_small.pmft"               ; 1: Lato 11
+  .cartfile "mb_art.bin"                  ; 2: the pictures
+  .cartfile "mb_title.pmft"               ; 3: Lato 14
+EndASM
+
+#PICTURES = $A0200000
+#PICTURES_END = $A0271000
+#ZBUFFER = $A0140000                      ; not in the pictures' 1 MB of memory: the RDP would change rows between the two all the time
+#WORK = $A0298000 : #WORK_ROOM = $8000
+#ART = $A02A0000 : #ART_ROOM = $2000
+#MARBLES = $802A2000 : #MARBLES_ROOM = $2400           ; places 0 and 1, places before 0 and 1
+#NEAR_LISTS = $802AC000
+#COLUMNS = $802B4000
+#GRID = $802B4900
+#REPORTS = $A02B4980                      ; the steps' 16 bytes; at + 32 the drawing's, at + 48 the picture's last
+#MEASURES = $802B5000
+#STEP_NUMBERS = $A02B8000                 
+#DRAW_NUMBERS = $A02B8200
+#COMMANDS = $A02B9000
+#SCENERY = $802C2000 : #SCENERY_END = $80300000
+#LISTS = $A0300000 : #LISTS_ROOM = $7C000
+#FRAMES = $A0380000                       ; $300 each
+#OBJECTS = $A0382000                      ; $80 each
+#OUT = $A03B0000
+#PROG = $A03B1000
+
+#ART_GLASS = 0                            ; mb_assets.py lists them
+#ART_COLOURS = 2048
+#ART_CLEAR = 2304
+#ART_WOOD = 2560
+#ART_SQUARES = 4640                       ; the table of squares, 256 of 16 bits, for GridStep
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#FOV = 50.224860                          ; 2 atan (120 / 256): a focal length of 256 pixels, which mb_draw.n64rsp has built in
+#NEAR = 1.0                               ; 1,024 of the marbles' numbers are 1 of the 3D pipeline's
+#FAR = 40.0
+#UNIT = 0.390625                          ; a radius in them: 400 / 1,024
+#F_PLAIN = 0                              ; the frame blocks: scenery with its own colours
+#F_LAMP = 1                               ; lit, with highlights: the ball
+#PACE = 2                                 ; fields every picture stays: 30 pictures a second
+#LATE_US = 33367                          ; two fields
+#HIGH_US = 29500                          ; the load controller: over it, fewer marbles
+#LOW_US = 26000                           ; under it, more again
+#STEPS = 2                                ; time steps a picture
+#PASSES = 2                               ; passes a step
+#ALONE = 300                              ; pictures without a hand on the controller until the tour goes on: ten seconds
+#CARD = 180                               ; pictures a page of the title card stays, unless a button is pressed
+#FADE = 10                                ; pictures the scene takes to come out of the dark and to go into it
+#TOUR = 1620                              ; the tour's pictures: 54 seconds
+#BALL_GOES = 880                          ; ... the one in which the ball is let go
+#ALL_STEPS = 127
+#MOST_ASKED = 520                         ; marbles, unless the hand asks for another number
+#LEAST = 200
+
+; the scene, in radii. The step command's numbers are made of the same ones (Shapes)
+#BOWL_X = 15.0 : #BOWL_Y = 24.0 : #MID_Z = 16.0
+#BOWL_R = 12.5                            ; to the middle of what a marble's middle may not enter
+#BOWL_HALF = 1.33333                      ; half of that; the wood itself is a radius less to each side
+#BOWL_LEAN = 14.0                         ; degrees towards the steps
+#BOWL_RIM = 4.5                           ; its rim lies this far below the sphere's middle
+#STEP_X = 30.5 : #STEP_L = 5.12 : #STEP_Y = 13.6 : #STEP_H = 2.6 : #SLOPE = 0.08
+#LANDING_X = 25.0 : #END_X = 55.0 : #WALL_X = 58.0
+#STEP_Z = 10.0                            ; half the steps' width
+#TABLE_Y = 3.0 : #TABLE_X = 2.0 : #TABLE_Z = 15.5
+#BALL_R = 4.09
+#PIVOT_X = 16.5 : #PIVOT_Y = 34.0 : #ROD = 12.7
+#PIPE_X = 7.0 : #PIPE_Y = 33.0            ; where the marbles begin, on the pipe's axis
+
+Global rq.i, small.i, title.i, steps.i, ring.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]     ; the two fonts; the title card's texts laid out
+Global ex.d, ey.d, ez.d, lookX.d, lookY.d, lookZ.d  ; the camera, in radii
+Global sunX.d, sunY.d, sunZ.d
+Global picture.i, sent.i, startAt.i, drawnAt.i, cpuDone.i, cpuUs.i, drawUs.i, wholeUs.i, gridUs.i, stepUs.i, listUs.i, late.i
+Global meshErrs.i, drawErrs.i, sceneTop.i = #SCENERY, buffer.i
+Global Dim sky.i[512], Dim rowUp.i[120]
+Global table.i, bowl.i, stairs.i, brass.i, ball.i, rod.i, posts.i
+; the marbles
+Global cur.i, count.i, pairs.i, asked.i = #MOST_ASKED, allowed.i = #MOST_ASKED, named.i, easy.i
+Global angle.d, speed.d, ballHeld.i, push.d         ; the ball: radians from hanging, radians a step
+Global Dim tint.i[48], Dim mapColour.i[16], Dim rects.i[2560]
+; the scene, the tour, the controller
+Global now.i, fresh.i = 1, view.i, byHand.i, idle.i, held.i, camA.d, camR.d, camH.d
+Global Dim stop.d[96], stops.i
+Global s_view.i, s_count.i, s_pairs.i, s_round.i, s_first.i
+Global t_n.i, t_done.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i, t_grid.i, t_gridMost.i, t_step.i, t_stepMost.i
+Global t_list.i, t_listMost.i, t_count.i, t_countMost.i, t_pairs.i, t_pairsMost.i, t_slow.i, t_over.i, t_long.i, t_far.i, t_full.i
+Global t_bytes.i, t_filled.i, t_column.i, t_poured.i, t_gone.i, t_fewest.i = 100000, t_fields.i, t_views.i, t_design.i
+Global Dim longest.i[7]
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room_.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room_ : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+Procedure.i World(v.d)                               ; radii as a number of the marbles' places
+  If v < 0.0 : ProcedureReturn LpmT3dTrunc(v * 400.0 - 0.5) : EndIf
+  ProcedureReturn LpmT3dTrunc(v * 400.0 + 0.5)
+EndProcedure
+
+Procedure.i Q15(v.d)                                 ; a number of -1 to 1 as 32,768ths
+  Protected k.i = LpmT3dTrunc(v * 32768.0)
+  If k > 32767 : k = 32767 : EndIf
+  ProcedureReturn k
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SCENERY: meshes made here once, 400 to a radius, their light worked into their colours
+; ----------------------------------------------------------------------
+Procedure MeshStart()
+  If LpmMeshBegin(sceneTop, #SCENERY_END - sceneTop, 10) = 0 : meshErrs = meshErrs + 1 : EndIf
+EndProcedure
+
+Procedure.i MeshDone()
+  Protected m.i = LpmMeshEnd()
+  If m = 0 : meshErrs = meshErrs + 1 : ProcedureReturn 0 : EndIf
+  sceneTop = (sceneTop + LpmMeshUsed() + 31) & ~31
+  ProcedureReturn m
+EndProcedure
+
+Procedure.i Pack(r.d, g.d, b.d)                      ; 0 to 1 each, as $RRGGBB
+  Protected x.i = LpmT3dTrunc(r * 255.0), y.i = LpmT3dTrunc(g * 255.0), z.i = LpmT3dTrunc(b * 255.0)
+  If x > 255 : x = 255 : EndIf : If y > 255 : y = 255 : EndIf : If z > 255 : z = 255 : EndIf
+  If x < 0 : x = 0 : EndIf : If y < 0 : y = 0 : EndIf : If z < 0 : z = 0 : EndIf
+  ProcedureReturn (x << 16) | (y << 8) | z
+EndProcedure
+
+; A vertex lit here by the lamp and the room; s and t in texels.
+Global shiny.i                                      ; 1: a vertex keeps its colour and its normal, for the lamp's frame block
+Procedure.i Corner(x.d, y.d, z.d, nx.d, ny.d, nz.d, r.d, g.d, b.d, s.d, t.d)
+  Protected l.d = nx * sunX + ny * sunY + nz * sunZ, a.d = 0.34 + 0.10 * ny
+  If shiny : ProcedureReturn LpmMeshVertex(World(x), World(y), World(z), LpmT3dTrunc(nx * 32000.0), LpmT3dTrunc(ny * 32000.0), LpmT3dTrunc(nz * 32000.0), Pack(r, g, b), 0, 0) : EndIf
+  If l < 0.0 : l = 0.0 : EndIf
+  ProcedureReturn LpmMeshVertex(World(x), World(y), World(z), 0, 32767, 0, Pack(r * (a + 0.66 * l), g * (a + 0.62 * l), b * (a * 1.15 + 0.52 * l)), LpmT3dTrunc(s * 32.0), LpmT3dTrunc(t * 32.0))
+EndProcedure
+
+; How much light reaches the table at (x z): less under the bowl and beside the steps.
+Procedure.d Open(x.d, z.d)
+  Protected dx.d = (x - #BOWL_X - 1.0) / 14.0, dz.d = (z - #MID_Z + 2.0) / 14.0, d.d, o.d = 1.0
+  d = dx * dx + dz * dz
+  If d < 1.0 : o = 0.36 + 0.64 * d : EndIf
+  If x > #LANDING_X - 3.0
+    d = z - #MID_Z : If d < 0.0 : d = -d : EndIf
+    d = (d - #STEP_Z) / 5.0 : If d < 0.0 : d = 0.0 : EndIf
+    If d < 1.0 : o = o * (0.55 + 0.45 * d) : EndIf
+  EndIf
+  ProcedureReturn o
+EndProcedure
+
+; A flat piece from (x y z) along u and along v, nu by nv quads, seen from the side u x v points to4 texels a radius. shade 1: a table's light.
+Procedure Panel(x.d, y.d, z.d, ux.d, uy.d, uz.d, vx.d, vy.d, vz.d, nu.i, nv.i, r.d, g.d, b.d, shade.i)
+  Protected i.i, j.i, k.i, a.d, c.d, nx.d, ny.d, nz.d, l.d, su.d, sv.d, sw.d, th.d, o.d = 1.0
+  Protected Dim q.i[4]
+  nx = uy * vz - uz * vy : ny = uz * vx - ux * vz : nz = ux * vy - uy * vx
+  l = LpmT3dSqrt(nx * nx + ny * ny + nz * nz) : nx = nx / l : ny = ny / l : nz = nz / l
+  sw = LpmT3dSqrt(ux * ux + uy * uy + uz * uz) * 4.0 : th = LpmT3dSqrt(vx * vx + vy * vy + vz * vz) * 4.0
+  su = nu : sv = nv : su = 1.0 / su : sv = 1.0 / sv
+  For j = 0 To nv - 1
+    For i = 0 To nu - 1
+      For k = 0 To 3
+        a = (i + Bool(k = 1 Or k = 2)) * su : c = (j + (k >> 1)) * sv
+        If shade : o = Open(x + ux * a + vx * c, z + uz * a + vz * c) : EndIf
+        q[k] = Corner(x + ux * a + vx * c, y + uy * a + vy * c, z + uz * a + vz * c, nx, ny, nz, r * o, g * o, b * o, sw * (a - i * su) + (i & 1) * 32, th * (c - j * sv) + (j & 3) * 16)
+      Next
+      LpmMeshQuad(q[0], q[1], q[2], q[3])
+    Next
+  Next
+EndProcedure
+
+; A box without its underside.
+Procedure Box(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d, r.d, g.d, b.d)
+  Protected w.d = x1 - x0, h.d = y1 - y0, d.d = z1 - z0
+  Panel(x0, y0, z1, w, 0.0, 0.0, 0.0, h, 0.0, 1, 1, r, g, b, 0)
+  Panel(x1, y0, z0, -w, 0.0, 0.0, 0.0, h, 0.0, 1, 1, r, g, b, 0)
+  Panel(x1, y0, z1, 0.0, 0.0, -d, 0.0, h, 0.0, 1, 1, r, g, b, 0)
+  Panel(x0, y0, z0, 0.0, 0.0, d, 0.0, h, 0.0, 1, 1, r, g, b, 0)
+  Panel(x0, y1, z1, w, 0.0, 0.0, 0.0, 0.0, -d, 1, 1, r, g, b, 0)
+EndProcedure
+
+; The two directions across the axis (ax ay 0): out and side, for the angle a.
+Global outX.d, outY.d, outZ.d
+Procedure Around(ax.d, ay.d, a.d)
+  LpmT3dSinCos(a)
+  outX = lpm_t3d_cos * ay : outY = -lpm_t3d_cos * ax : outZ = lpm_t3d_sin
+EndProcedure
+
+; One band round the axis (ax ay 0) through (x y z): from h0 along it with radius r0 to h1 with radius r1, n pieces. The normal has
+; the part nr outwards and na along the axis at its first edge, mr and ma at its second. turned 1: seen from inside. o0 and o1: how open to
+; the light the edges are.
+Procedure Band(x.d, y.d, z.d, ax.d, ay.d, h0.d, r0.d, nr.d, na.d, h1.d, r1.d, mr.d, ma.d, n.i, turned.i, r.d, g.d, b.d, o0.d, o1.d, t0.d, t1.d)
+  Protected i.i, k.i, e.i, f.d, h.d, w.d, p.d, q_.d, o.d, t.d
+  Protected Dim q.i[4]
+  For i = 0 To n - 1
+    For k = 0 To 3
+      e = i + Bool(k = 1 Or k = 2) : f = e : f = f / n
+      Around(ax, ay, f * 6.2831853)
+      If k < 2 : h = h0 : w = r0 : p = nr : q_ = na : o = o0 : t = t0 : Else : h = h1 : w = r1 : p = mr : q_ = ma : o = o1 : t = t1 : EndIf
+      ; (the texture begins again with every piece: 16 texels each, so that its numbers stay small)
+      q[k] = Corner(x + ax * h + outX * w, y + ay * h + outY * w, z + outZ * w, outX * p + ax * q_, outY * p + ay * q_, outZ * p, r * o, g * o, b * o, ((i & 3) + e - i) * 16.0, t)
+    Next
+    If turned : LpmMeshQuad(q[0], q[1], q[2], q[3]) : Else : LpmMeshQuad(q[1], q[0], q[3], q[2]) : EndIf
+  Next
+EndProcedure
+
+; The room is only light: a colour for every height the eye can look at, 256 to a right angle, from straight down to straight up. Two
+; pixels side by side have a colour each, a step of the 32 apart where the true one lies between.
+Procedure MakeRoom()
+  Protected k.i, i.i, n.i, f.d, c.d
+  Protected Dim part.i[6], Dim cr.d[5], Dim cg.d[5], Dim cb.d[5], Dim at.i[5]
+  at[0] = 0 : cr[0] = 0.17 : cg[0] = 0.12 : cb[0] = 0.12
+  at[1] = 170 : cr[1] = 0.12 : cg[1] = 0.10 : cb[1] = 0.12
+  at[2] = 215 : cr[2] = 0.11 : cg[2] = 0.12 : cb[2] = 0.17
+  at[3] = 290 : cr[3] = 0.21 : cg[3] = 0.26 : cb[3] = 0.37
+  at[4] = 511 : cr[4] = 0.07 : cg[4] = 0.09 : cb[4] = 0.15
+  For k = 0 To 511
+    If n < 3 And k > at[n + 1] : n = n + 1 : EndIf
+    f = k - at[n] : c = at[n + 1] - at[n] : f = f / c
+    For i = 0 To 1                                   ; the left pixel a quarter up, the right one three
+      part[i * 3] = LpmT3dTrunc((cr[n] + (cr[n + 1] - cr[n]) * f) * 31.0 + 0.25 + i * 0.5)
+      part[i * 3 + 1] = LpmT3dTrunc((cg[n] + (cg[n + 1] - cg[n]) * f) * 31.0 + 0.25 + i * 0.5)
+      part[i * 3 + 2] = LpmT3dTrunc((cb[n] + (cb[n + 1] - cb[n]) * f) * 31.0 + 0.25 + i * 0.5)
+    Next
+    sky[k] = (((part[0] << 11) | (part[1] << 6) | (part[2] << 1) | 1) << 16) | (part[3] << 11) | (part[4] << 6) | (part[5] << 1) | 1
+  Next
+  For k = 0 To 119                                   ; how far above the picture's middle two rows of it lie
+    f = 119 - k * 2 : rowUp[k] = LpmT3dTrunc(LpmT3dAtan2(f, 256.0) * 162.97466 + 1024.5) - 1024
+  Next
+EndProcedure
+
+; It is painted by filling, four pixels at a time, before anything else: a picture's height of it in the time two or three marbles take.
+Procedure DrawRoom()
+  Protected k.i, i.i, dx.d = lookX - ex, dz.d = lookZ - ez, middle.i
+  middle = LpmT3dTrunc(LpmT3dAtan2(lookY - ey, LpmT3dSqrt(dx * dx + dz * dz)) * 162.97466 + 256.5)
+  LpmRdpModeFill(0)
+  For k = 0 To 119
+    i = middle + rowUp[k] : If i < 0 : i = 0 : EndIf : If i > 511 : i = 511 : EndIf
+    LpmRdpSyncPipe()
+    i = sky[i] : If k & 1 : i = (i >> 16) | ((i & $FFFF) << 16) : EndIf          ; (every other time the other way round: no upright stripes)
+    LpmRdpCmd($37000000, i)                          ; SET_FILL_COLOR, two pixels
+    LpmRdpFillRect(0, k * 2, 320, k * 2 + 2)
+  Next
+EndProcedure
+
+Procedure MakeTable()
+  MeshStart()
+  Panel(#TABLE_X, #TABLE_Y, #MID_Z + #TABLE_Z, 57.0, 0.0, 0.0, 0.0, 0.0, -2.0 * #TABLE_Z, 14, 8, 0.62, 0.50, 0.46, 1)
+  Panel(#TABLE_X, #TABLE_Y - 1.4, #MID_Z + #TABLE_Z, 57.0, 0.0, 0.0, 0.0, 1.4, 0.0, 6, 1, 0.55, 0.42, 0.36, 0)
+  Panel(#TABLE_X + 57.0, #TABLE_Y - 1.4, #MID_Z - #TABLE_Z, -57.0, 0.0, 0.0, 0.0, 1.4, 0.0, 6, 1, 0.55, 0.42, 0.36, 0)
+  Panel(#TABLE_X, #TABLE_Y - 1.4, #MID_Z - #TABLE_Z, 0.0, 0.0, 2.0 * #TABLE_Z, 0.0, 1.4, 0.0, 4, 1, 0.55, 0.42, 0.36, 0)
+  Panel(#TABLE_X + 57.0, #TABLE_Y - 1.4, #MID_Z + #TABLE_Z, 0.0, 0.0, -2.0 * #TABLE_Z, 0.0, 1.4, 0.0, 4, 1, 0.55, 0.42, 0.36, 0)
+  table = MeshDone()
+EndProcedure
+
+; The bowl, turned from one piece of wood, on its foot. Its wood is where the marbles' edges stop, not their middles.
+Procedure MakeBowl()
+  Protected k.i, a.d, b.d, most.d, nx.d, ny.d, in.d = #BOWL_R - #BOWL_HALF + 1.0, out.d = #BOWL_R + #BOWL_HALF - 1.0, o.d, p.d, hx.d, hy.d, w.d
+  LpmT3dSinCos(LpmT3dRad(#BOWL_LEAN)) : nx = lpm_t3d_sin : ny = lpm_t3d_cos
+  most = LpmT3dAtan2(LpmT3dSqrt(#BOWL_R * #BOWL_R - #BOWL_RIM * #BOWL_RIM), #BOWL_RIM)
+  MeshStart()
+  For k = 0 To 4
+    a = most * k / 5.0 : b = most * (k + 1) / 5.0
+    o = 0.50 + 0.10 * k : p = o + 0.10
+    Band(#BOWL_X, #BOWL_Y, #MID_Z, nx, ny, -in * LpmT3dCos(a), in * LpmT3dSin(a) + Bool(k = 0) * 0.01, -LpmT3dSin(a), LpmT3dCos(a), -in * LpmT3dCos(b), in * LpmT3dSin(b), -LpmT3dSin(b), LpmT3dCos(b), 18, 1, 1.0, 0.86, 0.72, o, p, k * 14.0, (k + 1) * 14.0)
+    Band(#BOWL_X, #BOWL_Y, #MID_Z, nx, ny, -out * LpmT3dCos(a), out * LpmT3dSin(a) + Bool(k = 0) * 0.01, LpmT3dSin(a), -LpmT3dCos(a), -out * LpmT3dCos(b), out * LpmT3dSin(b), LpmT3dSin(b), -LpmT3dCos(b), 18, 0, 1.0, 0.80, 0.62, 1.0, 1.0, k * 14.0, (k + 1) * 14.0)
+  Next
+  ; the round edge: from the inner side over the top to the outer one, a little over both, so that no hairline shows between them
+  hx = -#BOWL_RIM : w = LpmT3dSqrt(#BOWL_R * #BOWL_R - #BOWL_RIM * #BOWL_RIM)
+  For k = 0 To 1
+    Band(#BOWL_X, #BOWL_Y, #MID_Z, nx, ny, hx + 0.35 * RimA(k, most) - Bool(k = 0) * 0.3 * LpmT3dSin(most), w + 0.35 * RimR(k, most) - Bool(k = 0) * 0.3 * LpmT3dCos(most), RimR(k, most), RimA(k, most), hx + 0.35 * RimA(k + 1, most) - k * 0.3 * LpmT3dSin(most), w + 0.35 * RimR(k + 1, most) - k * 0.3 * LpmT3dCos(most), RimR(k + 1, most), RimA(k + 1, most), 18, 1, 1.0, 0.90, 0.76, 1.0, 1.0, k * 4.0, k * 4.0 + 4.0)
+  Next
+  Band(#BOWL_X, 0.0, #MID_Z, 0.0, 1.0, #TABLE_Y, 4.2, 0.7, 0.7, 3.8, 3.9, 0.3, 0.95, 14, 0, 0.90, 0.62, 0.44, 0.9, 1.0, 0.0, 8.0)
+  Band(#BOWL_X, 0.0, #MID_Z, 0.0, 1.0, 3.8, 3.9, 0.3, 0.95, 5.4, 1.9, 0.8, 0.6, 14, 0, 0.90, 0.62, 0.44, 1.0, 0.75, 8.0, 24.0)
+  Band(#BOWL_X, 0.0, #MID_Z, 0.0, 1.0, 5.4, 1.9, 1.0, 0.0, 12.3, 3.2, 0.9, -0.4, 14, 0, 0.90, 0.62, 0.44, 0.75, 0.45, 24.0, 60.0)
+  bowl = MeshDone()
+EndProcedure
+
+; The bowl's edge in three directions, k 0 to 2: against the sphere's radius, away along the wall, with the radius; the part outwards
+; from the axis and the part along it. most: the angle at which the wall ends.
+Procedure.d RimR(k.i, most.d)
+  If k = 0 : ProcedureReturn -LpmT3dSin(most) : ElseIf k = 1 : ProcedureReturn LpmT3dCos(most) : EndIf
+  ProcedureReturn LpmT3dSin(most)
+EndProcedure
+Procedure.d RimA(k.i, most.d)
+  If k = 0 : ProcedureReturn LpmT3dCos(most) : ElseIf k = 1 : ProcedureReturn LpmT3dSin(most) : EndIf
+  ProcedureReturn -LpmT3dCos(most)
+EndProcedure
+
+; The landing and four steps, each a little lower at its far end, between two low boards; the wall at the end.
+Procedure MakeStairs()
+  Protected i.i, x0.d, x1.d, y0.d, y1.d, next_.d, z0.d = #MID_Z - #STEP_Z, z1.d = #MID_Z + #STEP_Z, w.d = 2.0 * #STEP_Z, l.d
+  MeshStart()
+  Panel(#LANDING_X, #TABLE_Y, z0 - 0.5, 0.0, 0.0, w + 1.0, 0.0, #STEP_Y + #STEP_H - #TABLE_Y, 0.0, 3, 2, 0.80, 0.56, 0.40, 0)
+  For i = -1 To 3
+    x0 = #STEP_X + i * #STEP_L : x1 = x0 + #STEP_L : If i < 0 : x0 = #LANDING_X : EndIf : If i = 3 : x1 = #END_X : EndIf
+    l = x1 - x0
+    y0 = #STEP_Y - i * #STEP_H - (x0 - #STEP_X - i * #STEP_L) * #SLOPE : y1 = y0 - l * #SLOPE
+    next_ = #STEP_Y - (i + 1) * #STEP_H : If i = 3 : next_ = #TABLE_Y : EndIf
+    Panel(x0, y0, z1, l, y1 - y0, 0.0, 0.0, 0.0, -w, 1 + Bool(i = 3), 3, 1.0, 0.78, 0.58, 0)
+    Panel(x1, next_, z1, 0.0, 0.0, -w, 0.0, y1 - next_, 0.0, 3, 1, 0.86, 0.62, 0.44, 0)
+    Panel(x0, y0, z0, l, y1 - y0, 0.0, 0.0, 1.3, 0.0, 1, 1, 0.90, 0.66, 0.48, 0)               ; the boards: inside, top, outside
+    Panel(x1, y1, z1, -l, y0 - y1, 0.0, 0.0, 1.3, 0.0, 1, 1, 0.90, 0.66, 0.48, 0)
+    Panel(x0, y0 + 1.3, z0, l, y1 - y0, 0.0, 0.0, 0.0, -0.5, 1, 1, 1.0, 0.76, 0.56, 0)
+    Panel(x0, y0 + 1.3, z1 + 0.5, l, y1 - y0, 0.0, 0.0, 0.0, -0.5, 1, 1, 1.0, 0.76, 0.56, 0)
+    Panel(x0, y0 + 1.3, z0 - 0.5, l + 0.05, y1 - y0, 0.0, 0.0, #TABLE_Y - y0 - 1.3, 0.0, 1, 1, 0.80, 0.56, 0.40, 0)
+    Panel(x1 + 0.05, y1 + 1.3, z1 + 0.5, -l - 0.05, y0 - y1, 0.0, 0.0, #TABLE_Y - y0 - 1.3, 0.0, 1, 1, 0.80, 0.56, 0.40, 0)
+  Next
+  Box(#WALL_X, #TABLE_Y, z0 - 0.5, #WALL_X + 0.7, 9.0, z1 + 0.5, 0.90, 0.66, 0.48)
+  stairs = MeshDone()
+EndProcedure
+
+; The brass pipe the marbles come from, its mouth and its inside.
+Procedure MakeBrass()
+  Protected c.d = 0.70710678
+  shiny = 1
+  MeshStart()
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, -16.0, 4.3, 1.0, 0.0, 2.2, 4.3, 1.0, 0.0, 14, 0, 0.80, 0.56, 0.20, 1.0, 1.0, 0.0, 0.0)
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, 2.2, 4.7, 0.6, -0.8, 2.6, 4.8, 0.95, 0.3, 14, 0, 0.90, 0.66, 0.28, 1.0, 1.0, 0.0, 0.0)            ; the ring round its mouth
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, 2.6, 4.8, 0.95, 0.3, 3.0, 4.6, 0.5, 0.86, 14, 0, 0.90, 0.66, 0.28, 1.0, 1.0, 0.0, 0.0)
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, 2.2, 4.2, -0.1, -1.0, 2.2, 4.7, -0.1, -1.0, 14, 0, 0.60, 0.42, 0.16, 1.0, 1.0, 0.0, 0.0)
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, 3.0, 4.6, 0.0, 1.0, 3.0, 3.8, -0.3, 0.95, 14, 0, 0.90, 0.66, 0.28, 1.0, 1.0, 0.0, 0.0)
+  Band(#PIPE_X, #PIPE_Y, #MID_Z, c, -c, 3.0, 3.8, -1.0, 0.0, -3.0, 3.8, -1.0, 0.0, 14, 0, 0.42, 0.28, 0.10, 1.0, 0.2, 0.0, 0.0)
+  shiny = 0
+  brass = MeshDone()
+  MeshStart()                                        ; the frame the ball hangs from
+  Box(#PIVOT_X - 0.8, #TABLE_Y - 23.0, #MID_Z - 20.6, #PIVOT_X + 0.8, 34.4, #MID_Z - 19.0, 0.86, 0.60, 0.42)     ; one post, behind, and an arm
+  Box(#PIVOT_X - 0.8, 34.4, #MID_Z - 20.6, #PIVOT_X + 0.8, 35.8, #MID_Z + 1.4, 0.96, 0.68, 0.48)
+  Panel(#PIVOT_X - 0.8, 34.4, #MID_Z - 20.6, 1.6, 0.0, 0.0, 0.0, 0.0, 22.0, 1, 4, 0.5, 0.36, 0.26, 0)
+  posts = MeshDone()
+EndProcedure
+
+; The iron ball about its own middle, with normals; its rod upwards from there.
+Procedure MakeBall()
+  Protected i.i, j.i, k.i, a.d, b.d, x.d, y.d, z.d
+  MeshStart()
+  For j = 0 To 8
+    For i = 0 To 15
+      a = i * 0.41887902 : b = (j - 4) * 0.39269908
+      LpmT3dSinCos(b) : y = lpm_t3d_sin : z = lpm_t3d_cos
+      LpmT3dSinCos(a) : x = lpm_t3d_sin * z : z = lpm_t3d_cos * z
+      LpmMeshVertex(World(x * #BALL_R), World(y * #BALL_R), World(z * #BALL_R), LpmT3dTrunc(x * 32767.0), LpmT3dTrunc(y * 32767.0), LpmT3dTrunc(z * 32767.0), $7C8490, 0, 0)
+    Next
+  Next
+  For j = 0 To 7
+    For i = 0 To 14
+      k = j * 16 + i
+      If j > 0 : LpmMeshTriangle(k, k + 1, k + 17) : EndIf
+      If j < 7 : LpmMeshTriangle(k, k + 17, k + 16) : EndIf
+    Next
+  Next
+  ball = MeshDone()
+  MeshStart()
+  Box(-0.18, #BALL_R - 0.2, -0.18, 0.18, #ROD + 0.4, 0.18, 0.62, 0.64, 0.70)
+  rod = MeshDone()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE MARBLES
+; ----------------------------------------------------------------------
+Procedure H4(at.i, a.i, b.i, c.i, d.i)               ; four numbers of 16 bits
+  PokeW(at, a) : PokeW(at + 2, b) : PokeW(at + 4, c) : PokeW(at + 6, d)
+EndProcedure
+
+; The step command's numbers (mb_ids.pmi lists them): the shapes are the scenery's, and a marble's radius away from it.
+Procedure Shapes()
+  Protected u.i, nx.d, ny.d, w.d, a.d, b.d
+  LpmT3dSinCos(LpmT3dRad(#BOWL_LEAN)) : nx = lpm_t3d_sin : ny = lpm_t3d_cos
+  w = LpmT3dSqrt(#BOWL_R * #BOWL_R - #BOWL_RIM * #BOWL_RIM)
+  a = #BOWL_R * 2000.0 / 32768.0 : a = a * a : b = w * 2000.0 / 32768.0 : b = b * b
+  u = #STEP_NUMBERS
+  H4(u + #MB_U_PUSH, 28, Q15(0.3175), Q15(-0.2746), 32767) : H4(u + #MB_U_PUSH + 8, Q15(0.35), 15312, $7F00, 1024)
+  H4(u + #MB_U_BOWL, World(#BOWL_X), World(#BOWL_Y), World(#MID_Z), Q15(nx)) : H4(u + #MB_U_BOWL + 8, Q15(ny), World(-#BOWL_RIM), Q15(#BOWL_HALF / #BOWL_R), 24576)
+  H4(u + #MB_U_RIM, Q15(a), Q15(0.5 / a), Q15(b), Q15(0.5 / b)) : H4(u + #MB_U_RIM + 8, 5, 42, World(#WALL_X - 1.0), 8192)
+  H4(u + #MB_U_BALL, -32768, -32768, -32768, 11) : H4(u + #MB_U_BALL + 8, World(#STEP_X), World(#MID_Z), 32, 3)
+  H4(u + #MB_U_STEPS, 2048, World(#STEP_H), World(#STEP_Y + 1.0), Q15(#SLOPE)) : H4(u + #MB_U_STEPS + 8, World(#LANDING_X), World(#STEP_Z), World(#END_X), World(#STEP_Z - 1.0))
+  H4(u + #MB_U_MORE, 56, World(#TABLE_Y + 1.0), Q15(0.15), World(#TABLE_Z)) : H4(u + #MB_U_MORE + 8, World(#TABLE_X), #MB_R, 450, World(#STEP_H - #STEP_L * #SLOPE - 1.0))
+  H4(u + #MB_U_LAST, -1, World(1.0 - #STEP_Z), 0, 0) : H4(u + #MB_U_LAST + 8, 0, 0, 0, 0)
+  H4(u + #MB_U_MOVE, Q15(0.998), Q15(0.93), -8, 0) : H4(u + #MB_U_MOVE + 8, 0, 256, 0, 0)
+  H4(u + #MB_U_FAR, -32768, -32768, -32768, 0) : H4(u + #MB_U_FAR + 8, 0, 0, 0, 0)
+  H4(u + #MB_U_FAST, 360, 160, 360, 0) : H4(u + #MB_U_FAST + 8, 360, 160, 360, 0)
+  H4(u + #MB_U_FAST + 16, -360, -360, -360, 0) : H4(u + #MB_U_FAST + 24, -360, -360, -360, 0)
+EndProcedure
+
+Procedure.i PosAt(k.i)                               ; the places of set k, and the places before
+  ProcedureReturn #MARBLES + k * #MARBLES_ROOM
+EndProcedure
+Procedure.i OldAt(k.i)
+  ProcedureReturn #MARBLES + (2 + k) * #MARBLES_ROOM
+EndProcedure
+
+; Every fourth picture up to seven marbles begin in the pipe, one in the middle and six round it, on their way out. Written past the cache: the RSP's memory.
+Procedure Pour()
+  Protected k.i, n.i, p.i, o.i, a.d, w.d, x.i, y.i, z.i
+  If now & 3 Or now < 6 Or count >= allowed : ProcedureReturn : EndIf
+  n = allowed - count : If n > 7 : n = 7 : EndIf
+  p = (PosAt(cur) | $20000000) + count * 8 : o = (OldAt(cur) | $20000000) + count * 8
+  For k = 0 To n - 1
+    a = now * 0.6 + k * 1.04719755 : w = 2.15 : If k = 6 : w = 0.0 : EndIf
+    LpmT3dSinCos(a)
+    x = World(#PIPE_X + lpm_t3d_cos * w * 0.70710678) + (named * 7) % 23 : y = World(#PIPE_Y + lpm_t3d_cos * w * 0.70710678) + (named * 5) % 19
+    z = World(#MID_Z + lpm_t3d_sin * w) + (named * 11) % 29
+    H4(o + k * 8, x, y, z, ((named * 5) & 7) << 8)
+    H4(p + k * 8, x + 90, y - 90, z, 0)
+    PokeW((#MEASURES | $20000000) + (count + k) * 8 + 6, 0)          ; (no column yet: the view of the grid shows it as empty)
+    named = named + 1
+  Next
+  count = count + n : t_poured = t_poured + n
+EndProcedure
+
+; The ball for this picture: a pendulum, moved two steps; push: the hand's. Both of the picture's steps see it in the new place.
+Procedure SwingBall()
+  Protected k.i, u.i
+  For k = 0 To 1
+    If ballHeld = 0
+      speed = (speed - 0.0015748 * LpmT3dSin(angle) + push) * 0.9985          ; gravity / the rod: 8 / 5,080
+      angle = angle + speed
+      If angle > 1.40 : angle = 1.40 : speed = 0.0 : EndIf
+      If angle < -1.40 : angle = -1.40 : speed = 0.0 : EndIf
+    EndIf
+  Next
+  u = #STEP_NUMBERS + #MB_U_BALL
+  PokeW(u, World(#PIVOT_X)) : PokeW(u + 2, World(#PIVOT_Y - #ROD * LpmT3dCos(angle))) : PokeW(u + 4, World(#MID_Z + #ROD * LpmT3dSin(angle)))
+EndProcedure
+
+; The marbles' commands: numbers for the drawing, then the RSP's command, with everything before it handed to the RDP first.
+Procedure DrawMarbles()
+  Protected v.i = #DRAW_NUMBERS, k.i, h.i, fx.d, fy.d, fz.d, l.d, measures.i = PosAt(cur), art.i = #ART + #ART_COLOURS
+  Protected c.d, a.i, co.i
+  ; empty places behind the last one: at the eye, where nothing is drawn
+  For k = count To ((count + 7) & ~7) - 1
+    H4((OldAt(cur) | $20000000) + k * 8, World(ex), World(ey), World(ez), 0)
+  Next
+  H4(v, World(ex), World(ey), World(ez), 64)
+  H4(v + 8, LpmT3dTrunc(LpmT3dM(#V, 0, 0) * 32767.0), LpmT3dTrunc(LpmT3dM(#V, 0, 1) * 32767.0), LpmT3dTrunc(LpmT3dM(#V, 0, 2) * 32767.0), 16)
+  ; drawn 427 in radius: the glass is 30 texels across of 32
+  H4(v + 16, -LpmT3dTrunc(LpmT3dM(#V, 1, 0) * 32767.0), -LpmT3dTrunc(LpmT3dM(#V, 1, 1) * 32767.0), -LpmT3dTrunc(LpmT3dM(#V, 1, 2) * 32767.0), 427)
+  H4(v + 24, -LpmT3dTrunc(LpmT3dM(#V, 2, 0) * 32767.0), -LpmT3dTrunc(LpmT3dM(#V, 2, 1) * 32767.0), -LpmT3dTrunc(LpmT3dM(#V, 2, 2) * 32767.0), 4194400 / 427)
+  c = -16383.5 * 2.0 * #FAR * #NEAR / (#FAR - #NEAR) / 32768.0                          ; the depth's change with q = 32,768 / away
+  a = LpmT3dTrunc(c * 65536.0)
+  H4(v + 32, 160 * 32, 120 * 32, 1, 4)
+  H4(v + 40, (a >> 16) & $FFFF, a & $FFFF, 2, LpmT3dTrunc((16384.0 + 16383.5 * (#FAR + #NEAR) / (#FAR - #NEAR)) * 0.5))
+  H4(v + 48, 31, 2048, 32, 16) : H4(v + 56, 320, 240, $4000, 1024)
+  H4(v + 64, $0600, $2400, 40000, $003C) : H4(v + 72, 63, $00FF, $0700, 0)
+  If view = 1
+    PokeW(v + 68, 1024) : PokeW(v + 74, $0F00) : measures = #MEASURES
+  ElseIf view = 2
+    PokeW(v + 68, 512) : PokeW(v + 74, $7F00)
+  EndIf
+  If view : art = #ART + #ART_CLEAR : EndIf
+  For k = 0 To 15 : PokeL(v + #MB_V_TINT + k * 4, tint[view * 16 + k]) : Next
+
+  LpmRdpModeOneCycle(0)
+  LpmRdpTmemReset()
+  If LpmRdpLoadPalette(art, 0, 128) = 0 : drawErrs = drawErrs + 1 : EndIf
+  h = LpmRdpLoadTexture(#ART + #ART_GLASS, 32, 128, #LPM_TEX_CI4)
+  If h = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpUseTexture(h)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpAlphaCompare(128)
+  LpmRdpBlender(0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpPrimDepth(0)                                 ; the RSP sends a depth with every marble
+  LpmRdpOtherModes(lpm_rdp_om_hi | #LPM_RDP_TLUT, lpm_rdp_om_lo)       ; the texture's numbers go through the palette: a one-cycle mode does not say so itself
+  LpmRdpSyncPipe()
+  LpmRdpCmd($28000000, 0)                            ; SYNC_TILE, then eight tiles on the one texture: SET_TILE, SET_TILE_SIZE, a palette each
+  For k = 0 To 7
+    LpmRdpCmd($35000000 | (2 << 21) | (2 << 9), (k << 24) | (k << 20) | (1 << 19) | (1 << 9))
+    LpmRdpCmd($32000000, (k << 24) | ((31 << 2) << 12) | (127 << 2))
+  Next
+  LpmRspqRdpFlush(rq)
+  LpmRspqCmd7(rq, #MB_CMD_DRAW, OldAt(cur) & $7FFFFF, measures & $7FFFFF, v & $7FFFFF, #COMMANDS & $7FFFFF, (count + 7) >> 3, (#REPORTS + 32) & $7FFFFF, 0)
+  LpmRdpSyncPipe()
+  LpmRdpForget()                                     ; the RSP has set the primitive colour, and the tiles are not the library's
+  LpmRdpTmemReset()
+  LpmRdpPrimDepth(-1)
+  LpmRdpAlphaCompare(0)
+EndProcedure
+
+; Beside the drawing: the marbles in their new order with their lists, and the command for the two steps.
+Procedure Grid()
+  Protected t.i = LpmCpuCount(), other.i = cur ! 1, n.i = count
+  PokeL(#GRID + #MB_G_POS, PosAt(cur)) : PokeL(#GRID + #MB_G_OLD, OldAt(cur))
+  PokeL(#GRID + #MB_G_NEWPOS, PosAt(other)) : PokeL(#GRID + #MB_G_NEWOLD, OldAt(other))
+  PokeL(#GRID + #MB_G_N, count) : PokeL(#GRID + #MB_G_COLUMNS, #COLUMNS) : PokeL(#GRID + #MB_G_LISTS, #NEAR_LISTS)
+  PokeL(#GRID + #MB_G_RING, ring) : PokeL(#GRID + #MB_G_SQUARES, (#ART + #ART_SQUARES) & ~$20000000) : PokeL(#GRID + #MB_G_FLOOR, 200)
+  count = GridStep(#GRID)
+  t_gone = t_gone + n - count
+  pairs = PeekL(#GRID + #MB_G_PAIRS)
+  cur = other
+  LpmRspqCmd7(rq, #MB_CMD_STEP, PosAt(cur) & $7FFFFF, OldAt(cur) & $7FFFFF, #NEAR_LISTS & $7FFFFF, #STEP_NUMBERS & $7FFFFF, (((count + 7) >> 3) << 16) | (#STEPS << 8) | #PASSES, #REPORTS & $7FFFFF, 0)
+  gridUs = Us(LpmCpuCount() - t)
+EndProcedure
+
+; Where the RSP's scratch memory is, from a step without marbles.
+Procedure.i FindRing()
+  Protected k.i
+  For k = 0 To 60 Step 4 : PokeL(#REPORTS + k, 0) : Next
+  LpmRspqCmd7(rq, #MB_CMD_STEP, 0, 0, 0, #STEP_NUMBERS & $7FFFFF, (1 << 8) | 1, #REPORTS & $7FFFFF, 0)
+  LpmRspqWait(LpmRspqFence())
+  ring = PeekL(#REPORTS + 8)
+  ProcedureReturn Bool(ring > 0 And ring < 4096 - 2560 And ring & 15 = 0)
+EndProcedure
+
+Procedure Tints()
+  Protected k.i, r.i, g.i, b.i
+  For k = 0 To 15
+    r = 255 - k * 13                                 ; the finished picture: what lies under others is darker
+    tint[k] = (r << 24) | ((r - k) << 16) | ((r + (255 - r) / 5) << 8) | 255
+    If k < 8 : r = 30 + k * 16 : g = 90 + k * 20 : b = 255 - k * 24 : Else : r = 160 + (k - 8) * 13 : g = 230 - (k - 8) * 26 : b = 70 - (k - 8) * 6 : EndIf      ; blue, green, yellow, red
+    tint[16 + k] = (r << 24) | (g << 16) | (b << 8) | 255
+    tint[32 + k] = tint[16 + k]
+    mapColour[k] = LpmRgb16(r, g, b)
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE TOUR AND THE CONTROLLER
+; ----------------------------------------------------------------------
+
+; A stop of the camera, one every five seconds: its angle round the point (x y z) it looks at, its distance from it, its height.
+Procedure StopAt(a.d, away.d, high.d, x.d, y.d, z.d)
+  Protected k.i = stops * 6
+  stop[k] = a : stop[k + 1] = away : stop[k + 2] = high : stop[k + 3] = x : stop[k + 4] = y : stop[k + 5] = z
+  stops = stops + 1
+EndProcedure
+
+Procedure MakeTour()
+  StopAt(-16.0, 32.0, 30.0, 14.0, 23.0, 16.0)
+  StopAt(10.0, 26.5, 31.0, 14.0, 20.0, 16.0)
+  StopAt(32.0, 26.0, 29.5, 16.5, 17.5, 16.0)
+  StopAt(48.0, 25.0, 24.0, 25.0, 14.0, 16.0)
+  StopAt(24.0, 29.0, 27.0, 28.0, 12.0, 16.0)
+  StopAt(-4.0, 27.0, 33.0, 18.0, 17.0, 16.0)
+  StopAt(-14.0, 29.0, 36.0, 17.0, 19.0, 16.0)
+  StopAt(-22.0, 29.0, 37.0, 17.0, 19.0, 16.0)
+  StopAt(-12.0, 30.0, 34.0, 18.0, 18.0, 16.0)
+  StopAt(8.0, 38.0, 27.0, 25.0, 14.0, 16.0)
+  StopAt(30.0, 40.0, 30.0, 27.0, 14.0, 16.0)
+  StopAt(36.0, 38.0, 31.0, 26.0, 15.0, 16.0)
+EndProcedure
+
+Procedure Place(a.d, away.d, high.d)                 ; the camera round the point it looks at
+  LpmT3dSinCos(LpmT3dRad(a))
+  ex = lookX + away * lpm_t3d_sin : ey = high : ez = lookZ + away * lpm_t3d_cos
+EndProcedure
+
+; The camera between the tour's stops, on a curve through them; what happens when.
+Procedure Tour()
+  Protected k.i, a.i, b.i, c.i, d.i, i.i, f.d, p.d, q.d, v.d, w.d
+  Protected Dim at.d[6]
+  f = now : f = f * (stops - 1) / #TOUR
+  i = LpmT3dTrunc(f) : If i > stops - 2 : i = stops - 2 : EndIf
+  f = f - i
+  b = i : c = b + 1 : a = b - 1 : d = c + 1
+  If i = 0 : a = b : EndIf
+  If i >= stops - 2 : d = c : EndIf
+  For k = 0 To 5
+    p = stop[a * 6 + k] : q = stop[b * 6 + k] : v = stop[c * 6 + k] : w = stop[d * 6 + k]
+    at[k] = 0.5 * (2.0 * q + f * (v - p + f * (2.0 * p - 5.0 * q + 4.0 * v - w + f * (3.0 * q - p - 3.0 * v + w))))
+  Next
+  lookX = at[3] : lookY = at[4] : lookZ = at[5]
+  Place(at[0], at[1], at[2])
+  view = 0
+  If now >= 600 And now < 760 : view = 1 : EndIf
+  If now >= 1040 And now < 1210 : view = 2 : EndIf
+  ballHeld = Bool(now < #BALL_GOES)
+  push = 0.0
+EndProcedure
+
+; Everything from the start: no marble, the ball held to one side.
+Procedure SceneStart()
+  now = 0 : count = 0 : pairs = 0 : angle = -1.25 : speed = 0.0 : push = 0.0 : ballHeld = 1 : fresh = 0
+  If byHand = 0 : view = 0 : EndIf
+EndProcedure
+
+Procedure TourAgain()
+  byHand = 0 : idle = 0 : asked = #MOST_ASKED : fresh = 1
+EndProcedure
+
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, dx.d, dz.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  push = 0.0
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  If byHand = 0                                      ; the camera stays where the tour had it
+    byHand = 1
+    dx = ex - lookX : dz = ez - lookZ
+    camA = LpmT3dAtan2(dx, dz) * 57.2957795 : camR = LpmT3dSqrt(dx * dx + dz * dz) : camH = ey
+  EndIf
+  idle = 0
+  If x <> 0 Or y <> 0                                ; the ball swings towards the eye and away, or across, as the camera stands
+    ballHeld = 0
+    LpmT3dSinCos(LpmT3dRad(camA))
+    push = (-x * lpm_t3d_sin - y * lpm_t3d_cos) * 0.000022
+  EndIf
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 2 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : asked = asked + 40 : If asked > 800 : asked = 800 : EndIf : EndIf
+  If p & #LPM_PAD_L : asked = asked - 40 : If asked < #LEAST : asked = #LEAST : EndIf : EndIf
+  If p & #LPM_PAD_B : fresh = 1 : EndIf
+  If b & #LPM_PAD_C_RIGHT : camA = camA + 1.6 : EndIf
+  If b & #LPM_PAD_C_LEFT : camA = camA - 1.6 : EndIf
+  If b & #LPM_PAD_C_UP : camH = camH + 0.35 : EndIf
+  If b & #LPM_PAD_C_DOWN : camH = camH - 0.35 : EndIf
+  If camH < 8.0 : camH = 8.0 : EndIf : If camH > 44.0 : camH = 44.0 : EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; A picture of mb_assets.py with its palette behind it becomes the texture; the commands so far go to the RDP.
+Procedure Texture(at.i, w.i, h.i)
+  Protected t.i
+  If LpmRdpLoadPalette(at + w * h / 2, 0, 16) = 0 : drawErrs = drawErrs + 1 : EndIf
+  t = LpmRdpLoadTexture(at, w, h, #LPM_TEX_CI4 | #LPM_TEX_WRAP)
+  If t = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dTexture(t) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+Procedure Draw(frame.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAMES + frame * $300, #OBJECTS + ob * $80, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; The frame blocks from the camera, and an empty buffer for the picture's triangles: a pair of another size is another pair, and a new
+; pair is begun at its start.
+Procedure Look()
+  buffer = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (picture & 1) * 2048)
+  If buffer = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dLookAt(#V, ex * #UNIT, ey * #UNIT, ez * #UNIT, lookX * #UNIT, lookY * #UNIT, lookZ * #UNIT, 0.0, 1.0, 0.0)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK) : LpmT3dFrame(#FRAMES, #P, #V)
+  LpmT3dAmbient(0.34, 0.36, 0.42)
+  LpmT3dLights(2)
+  LpmT3dLightDir(0, sunX, sunY, sunZ, 0.90, 0.86, 0.80, 1.0, 0.95, 0.85)
+  LpmT3dLightDir(1, -sunX, -0.2, -sunZ, 0.20, 0.24, 0.34, 0.2, 0.25, 0.35)
+  LpmT3dShininess(24)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_SPEC | #T3D_F_CULL_BACK) : LpmT3dFrame(#FRAMES + #F_LAMP * $300, #P, #V)
+  LpmT3dIdentity(#M) : LpmT3dObject(#OBJECTS, #M)
+  LpmT3dTranslate(#M, #PIVOT_X * #UNIT, (#PIVOT_Y - #ROD * LpmT3dCos(angle)) * #UNIT, (#MID_Z + #ROD * LpmT3dSin(angle)) * #UNIT)
+  LpmT3dRotate(#M, -angle * 57.2957795, 1.0, 0.0, 0.0)
+  LpmT3dObject(#OBJECTS + $80, #M)
+EndProcedure
+
+; What is in front first: a pixel that something nearer has already is only compared, which takes the RDP half the time.
+Procedure DrawMetal()
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  Draw(#F_LAMP, 1, ball)
+  Draw(#F_PLAIN, 1, rod)
+  Draw(#F_LAMP, 0, brass)
+EndProcedure
+
+; ... then, after the marbles, the wood.
+Procedure DrawWood()
+  Texture(#ART + #ART_WOOD, 64, 64)
+  Draw(#F_PLAIN, 0, stairs)
+  Draw(#F_PLAIN, 0, bowl)
+  Draw(#F_PLAIN, 0, posts)
+  Draw(#F_PLAIN, 0, table)
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure.i RspUs(at.i)                              ; one command's time on the RSP in microseconds, from its two clocks
+  ProcedureReturn ((PeekL(at + 4) - PeekL(at)) & $FFFFFF) * 2 / 125
+EndProcedure
+
+; The round's sums, the picture that has just ended.
+Procedure CountPicture()
+  Protected overstay.i, slow.i
+  t_n = t_n + 1
+  overstay = Bool(t_n > 1 And LpmDisplayDeltaFields() > #PACE) : slow = Bool(wholeUs > #LATE_US)
+  t_over = t_over + overstay : t_slow = t_slow + slow : late = late + Bool(overstay Or slow) : t_long = t_long + Bool(wholeUs > 30000)
+  If t_n > 1 : t_fields = t_fields + LpmDisplayDeltaFields() : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_grid = t_grid + gridUs : If gridUs > t_gridMost : t_gridMost = gridUs : EndIf
+  t_step = t_step + stepUs : If stepUs > t_stepMost : t_stepMost = stepUs : EndIf
+  t_list = t_list + listUs : If listUs > t_listMost : t_listMost = listUs : EndIf
+  t_count = t_count + s_count : If s_count > t_countMost : t_countMost = s_count : EndIf
+  t_pairs = t_pairs + pairs : If pairs > t_pairsMost : t_pairsMost = pairs : EndIf
+  t_whole = t_whole + wholeUs
+  If wholeUs > t_wholeMost
+    t_wholeMost = wholeUs
+    longest[0] = t_n : longest[1] = s_view : longest[2] = cpuUs : longest[3] = gridUs : longest[4] = stepUs : longest[5] = drawUs : longest[6] = s_count
+  EndIf
+  t_far = t_far + PeekL(#GRID + #MB_G_FAR) : t_full = t_full + PeekL(#GRID + #MB_G_FULL)
+  If PeekL(#GRID + #MB_G_MOSTIN) > t_column : t_column = PeekL(#GRID + #MB_G_MOSTIN) : EndIf
+  If allowed < t_fewest : t_fewest = allowed : EndIf
+  t_views = t_views | (1 << s_view)
+  t_design = t_design + Bool(allowed >= #MOST_ASKED)
+  If t_n & 31 = 0 : Result(0) : EndIf
+EndProcedure
+
+; The picture before has ended: its times, how far it filled the 3D pipeline's buffer, and the load controller.
+Procedure Ended()
+  Protected n.i, k.i
+  cpuUs = Us(cpuDone - startAt)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = cpuUs : If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  If s_first : ProcedureReturn : EndIf               ; (that was the dark one between two rounds)
+  stepUs = RspUs(#REPORTS)
+  listUs = RspUs(#REPORTS + 32)
+  For k = 0 To 1                                     ; before the marbles, and after everything
+    n = (PeekL(#REPORTS + 32 + k * 16 + 12) & $FFFFFF) - (#LISTS & $FFFFFF)
+    If n > 0 And n < 2 * buffer
+      If n > t_bytes : t_bytes = n : EndIf
+      If n > buffer - 2048 : t_filled = t_filled + 1 : EndIf
+    EndIf
+  Next
+  If wholeUs > #HIGH_US
+    easy = 0
+    If allowed > count : allowed = count : EndIf
+    allowed = allowed - 16 : If allowed < #LEAST : allowed = #LEAST : EndIf
+  ElseIf wholeUs < #LOW_US
+    easy = easy + 1
+    If easy > 8 : easy = 0 : allowed = allowed + 16 : EndIf
+  EndIf
+  If allowed > asked : allowed = asked : EndIf
+  If s_round : CountPicture() : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp(squares.i)
+  Protected v.s = "The marbles"
+  If view = 1
+    v = "The grid: how full"
+    LpmRdpModeFlat(0, 0, 0, 150)
+    LpmRdpFillRect(172, 12, 307, 83)
+    If squares : LpmRdpFillRects(@rects[0], squares) : EndIf
+  ElseIf view = 2
+    v = "The pushes"
+  EndIf
+  LpmRdpModeFlat(0, 0, 0, 150)
+  LpmRdpFillRect(0, 191, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  LpmTextPrint(small, 20, 191, "^1" + v + "^0   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(late))
+  LpmTextPrint(small, 20, 204, Str(s_count) + " marbles   " + Str(s_pairs) + " pairs   " + Str(#STEPS) + " steps x " + Str(#PASSES) + " passes")
+  LpmTextPrint(small, 20, 217, "CPU grid " + Tenth(gridUs / 100) + "   RSP steps " + Tenth(stepUs / 100) + "   picture " + Tenth(wholeUs / 100) + " ms")
+EndProcedure
+
+; How dark the picture is, 0 to 255: the scene comes out of the dark and goes into it.
+Procedure.i Dark()
+  Protected k.i = #FADE, left.i = 1000
+  If now < k : k = now : EndIf
+  If byHand = 0 : left = #TOUR - now : EndIf
+  If left < k : k = left : EndIf
+  If k < 0 : k = 0 : EndIf
+  ProcedureReturn 255 - k * 255 / #FADE
+EndProcedure
+
+Procedure DrawPicture()
+  Protected fb.i, k.i, squares.i
+  fb = NextBuffer()
+  LpmRspqWait(LpmRspqFence())                        ; nobody reads the blocks, and the marbles stand still
+  If picture : Ended() : EndIf
+  startAt = LpmCpuCount()
+  Hand()
+  If byHand = 0 And now >= #TOUR And fresh = 0
+    fresh = 1
+    If t_done = 0 : t_done = 1 : Result(1) : EndIf
+  EndIf
+  s_first = fresh
+  If fresh                                           ; one dark picture
+    SceneStart()
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, 0, 320, 240)
+  Else
+    now = now + 1
+    If byHand : Place(camA, camR, camH) : Else : Tour() : EndIf
+    Look()
+    Pour()
+    s_view = view : s_count = count : s_pairs = pairs : s_round = Bool(byHand = 0 And t_done = 0)
+    LpmRdpAttach(fb)
+    LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+    DrawRoom()
+    LpmRspqRdpFlush(rq)
+    LpmRspqFlush()                                   ; the RDP begins
+    If view = 1 : squares = GridMap(#COLUMNS, #MEASURES, @rects[0], @mapColour[0], 176, 16) : EndIf
+    DrawMetal()
+    DrawMarbles()
+    LpmRspqFlush()
+    ; THE STEPS GO HERE, before the wood: the RSP may not begin the triangles' list again until the RDP has read the marbles', and
+    ; makes the steps in that time. At the picture's end they would hold up its last commands instead
+    SwingBall()
+    Grid()
+    DrawWood()
+    LpmRspqFlush()
+    LpmRdpDepth(#LPM_Z_OFF)
+    k = Dark()
+    If k : LpmRdpModeFlat(0, 0, 0, k) : LpmRdpFillRect(0, 0, 320, 240) : EndIf
+    HeadUp(squares)
+    LpmRspqRdpFlush(rq)
+    ; the last word on how far the triangles' buffer was filled: a step command without marbles only reports
+    LpmRspqCmd7(rq, #MB_CMD_STEP, 0, 0, 0, #STEP_NUMBERS & $7FFFFF, (1 << 8) | 1, (#REPORTS + 48) & $7FFFFF, 0)
+    LpmRspqFlush()
+  EndIf
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The result words, every 32 pictures of the tour's first round; last 1, at its end or when the setting up failed: the word that says so too.
+Procedure Result(last.i)
+  Protected n.i = t_n, k.i
+  If n = 0 : n = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, t_n) : PokeL(#OUT + $24, late) : PokeL(#OUT + $28, t_slow) : PokeL(#OUT + $2C, t_over) : PokeL(#OUT + $30, t_long)
+  PokeL(#OUT + $34, t_far) : PokeL(#OUT + $38, t_full) : PokeL(#OUT + $3C, t_bytes) : PokeL(#OUT + $40, t_filled)
+  PokeL(#OUT + $44, t_cpu / n) : PokeL(#OUT + $48, t_cpuMost) : PokeL(#OUT + $4C, t_draw / n) : PokeL(#OUT + $50, t_drawMost)
+  PokeL(#OUT + $54, t_whole / n) : PokeL(#OUT + $58, t_wholeMost) : PokeL(#OUT + $5C, t_grid / n) : PokeL(#OUT + $60, t_gridMost)
+  PokeL(#OUT + $64, t_step / n) : PokeL(#OUT + $68, t_stepMost) : PokeL(#OUT + $6C, t_list / n) : PokeL(#OUT + $70, t_listMost)
+  PokeL(#OUT + $74, t_count / n) : PokeL(#OUT + $78, t_countMost) : PokeL(#OUT + $7C, t_pairs / n) : PokeL(#OUT + $80, t_pairsMost)
+  For k = 0 To 6 : PokeL(#OUT + $84 + k * 4, longest[k]) : Next
+  PokeL(#OUT + $A0, t_column) : PokeL(#OUT + $A4, t_poured) : PokeL(#OUT + $A8, t_gone) : PokeL(#OUT + $AC, t_fewest)
+  PokeL(#OUT + $B0, t_fields) : PokeL(#OUT + $B4, picture) : PokeL(#OUT + $B8, sceneTop) : PokeL(#OUT + $BC, t_design) : PokeL(#OUT + $C0, t_views)
+  If last = 0 : ProcedureReturn : EndIf
+  If steps = #ALL_STEPS : PokeL(#OUT, $4D52424C) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("MARBLES DONE")
+EndProcedure
+
+; The title card: two pages, any button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: marbles")
+        LpmTextDraw(@cardA[0], 16, 40)
+      Else
+        LpmTextPrint(title, 160, 13, "The controller")
+        LpmTextDraw(@cardB[0], 16, 40)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, $A0400000, $A0600000)            ; the pictures
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(3, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Ran(3, LoadFile(2, #ART, #ART_ROOM))
+  sunX = -0.4297 : sunY = 0.7520 : sunZ = 0.5000
+  Tints()
+  MakeRoom() : MakeTable() : MakeBowl() : MakeStairs() : MakeBrass() : MakeBall()
+  Ran(4, Bool(meshErrs = 0))
+  MakeTour()
+  Shapes()
+  ; (mb_assets.py lays these two out as the build checks them: the same words stand there)
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "Glass marbles pour into a bowl and down steps; an iron ball swings through. Every marble collides with its neighbours." + nl + "The CPU finds the pairs that may touch in a grid; the RSP's vector unit pushes them apart, eight at a time." + nl + "Position based dynamics as in Mueller, Heidelberger, Hennix and Ratcliff, " + q + "Position Based Dynamics" + q + ", 2007, and Jakobsen, " + q + "Advanced Character Physics" + q + ", 2001." + nl + "Many balls on the N64 came before: Ball Sandbox N64 by jaw201106, 2026; particles on the RSP: sand64 by hermespertti, 2026.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1Stick^0: swings the ball" + nl + "^1B^0: pours again" + nl + "^1A^0 or ^1Z^0: the marbles, the grid, the pushes" + nl + "^1L^0, ^1R^0: fewer or more marbles" + nl + "^1C left, right, up, down^0: the camera" + nl + "^1Start^0: the tour from its beginning" + nl + nl + "The camera makes its tour until a hand is on the controller, and again after ten seconds without one." + nl + nl + "The font: Lato.")
+  Ran(6, Bool(n <> 0 And k <> 0))
+  If rq : Ran(5, FindRing()) : EndIf
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS : Result(1) : Repeat : ForEver : EndIf
+  LpmPadScan()
+  TitleCard()
+  LpmRdpKick()                                       ; the first picture's list begins in an empty region
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+Main()

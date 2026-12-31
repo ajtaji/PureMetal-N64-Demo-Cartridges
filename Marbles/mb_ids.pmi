@@ -1,0 +1,65 @@
+; ======================================================================
+;  mb_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#MB_CMD_STEP = 32                 ; mb_step.n64rsp: the marbles pushed apart, out of the shapes, and moved on
+#MB_CMD_DRAW = 33                 ; mb_draw.n64rsp: the marbles as rectangles for the RDP
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#MB_SEG_STEP = 1
+#MB_SEG_DRAW = 2
+; ----------------------------------------------------------------------
+;  LENGTHS. A marble's radius is 400; a place is three numbers of 16 bits, 0 to 32,767, so the world is 82 radii long each way.
+;  A column of the grid is 1,024 wide: a marble and more than a quarter.
+; ----------------------------------------------------------------------
+#MB_R = 400
+#MB_MOST = 1000                   ; marbles, at most
+#MB_REACH = 120                   ; how far apart in the sorted list two marbles that touch may be (mb_step's ring holds 256)
+#MB_LIST = 32                     ; bytes of one marble's list of neighbours: up to 16 addresses in the ring; of the first of eight
+                                  ;   marbles up to 15, behind the rows of the longest list among the eight (an even number)
+; ----------------------------------------------------------------------
+;  THE STEP'S NUMBERS, #MB_U_BYTES bytes, eight of 16 bits a line. Those without a remark are lengths. Q: 32,768 is 1.
+; ----------------------------------------------------------------------
+#MB_U_PUSH = 0                    ; the scale that makes 800 (two radii) into sqrt(15,312 x 32,768); Q C1, C2, C3 of the push;
+                                  ;   Q half of what of it is applied; 15,312; $7F00; 1,024
+#MB_U_BOWL = 16                   ; the bowl's middle x y z; Q its axis x y; its rim's height along the axis; Q half its thickness and a radius,
+                                  ;   of its own radius; Q 0.75
+#MB_U_RIM = 32                    ; Q (bowl radius x 5 / 32,768)^2; Q half of 1 / that; the same two for the rim's circle; 5; 42; the far wall; Q 0.25
+#MB_U_BALL = 48                   ; the ball's middle x y z; its scale; the first riser's x; the stairs' middle z; 65,536 / a step's length; 3
+#MB_U_STEPS = 64                  ; a step's length; its height; the landing's height + R; Q the slope; the landing's x; the stairs' half width;
+                                  ;   the last step's end; the half width less R
+#MB_U_MORE = 80                   ; 56; the table's height + R; Q its slope; its half width; its edge; R; 450; an edge's height over the next step's
+#MB_U_LAST = 96                   ; -1; -(the half width less R); 0 ...
+#MB_U_MOVE = 112                  ; Q what is left of the speed in the air; the same in a heap; gravity; 0; 0; 256; 0; 0
+#MB_U_FAR = 128                   ; -32,768 three times, 0: the marble that is nowhere, for the lists' empty places
+#MB_U_FAST = 144                  ; the greatest speed for x y z, 0, the same again; then the smallest, below 0
+#MB_U_BYTES = 176
+; What the step command reports, 16 bytes: l the clock at its start; l at its end; l the scratch memory's address; l DPC_END
+; ----------------------------------------------------------------------
+;  THE DRAWING'S NUMBERS, #MB_V_BYTES bytes, eight of 16 bits a line. Q: 32,768 is 1
+; ----------------------------------------------------------------------
+#MB_V_EYE = 0                     ; the eye x y z; 64; Q the way right x y z; 16
+#MB_V_DOWN = 16                   ; Q the way down x y z; the radius drawn; Q the way it looks x y z; 4,194,400 / that radius
+#MB_V_DEPTH = 32                  ; 160 x 32; 120 x 32; 1; 4; the depth's change with q, whole and 65,536ths; 2; half the depth of the far end
+#MB_V_PIXEL = 48                  ; 31; 2,048; 32; 16; 320; 240; $4000; 1,024
+#MB_V_GLASS = 64                  ; $600; $2400; the measure's scale; $3C; 63, the most of a tint's place; which bits of the measure; $700; 0
+#MB_V_TINT = 80                   ; 16 colours of 32 bits
+#MB_V_BYTES = 160
+; ----------------------------------------------------------------------
+;  THE GRID'S NUMBERS (mb_grid.n64), 32 bits each: addresses are cached ones, multiples of 16
+; ----------------------------------------------------------------------
+#MB_G_POS = 0                     ; the places and the places before, as the RSP left them
+#MB_G_OLD = 4
+#MB_G_NEWPOS = 8                  ; where they go in the new order (room for #MB_MOST + 136 each)
+#MB_G_NEWOLD = 12
+#MB_G_N = 16                      ; how many
+#MB_G_COLUMNS = 20                ; 2,176 bytes: the columns' ends from + 64 on
+#MB_G_LISTS = 24                  ; the lists of neighbours
+#MB_G_RING = 28                   ; the RSP's scratch memory: where in DMEM marble 0 of the ring is
+#MB_G_SQUARES = 32                ; 256 numbers of 16 bits: the square of 8 x n + 4 - 1,024, over 32
+#MB_G_FLOOR = 36                  ; a marble lower than this is taken out
+#MB_G_KEPT = 40                   ; out: how many are left
+#MB_G_PAIRS = 44                  ; out: pairs
+#MB_G_FAR = 48                    ; out: pairs left out because they are more than #MB_REACH apart in the list
+#MB_G_FULL = 52                   ; out: places in a list that were not there any more
+#MB_G_MOSTIN = 56                 ; out: the most marbles in one column
+#MB_G_BYTES = 64
