@@ -1,0 +1,31 @@
+; ======================================================================
+;  mb_prog.n64rsp - the RSP program of the motion blur demo: the 3D pipeline and the blur
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and
+;  loads one SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this
+;  program adds three (mb_blur.n64rsp): 1 the paths, 2 the small picture, 3 the blur. A picture uses each once, and 1 for its stamps.
+;  MEMORY. It lies on the cartridge as a file and is copied once into RDRAM (motion_blur.n64, its memory map).
+;  PARTS OF THE PIPELINE. Textured triangles and the clipper; skinned meshes and draw lists are left out.
+; ======================================================================
+XIncludeFile "mb_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #MB_SEG_PATH) | (1 << #MB_SEG_SMALL) | (1 << #MB_SEG_BLUR)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "mb_blur.n64rsp"
+
+Procedure RspqCommand(id.l)
+  Select id
+    Case #T3D_DRAW
+      T3dDraw()
+    Case #MB_CMD_PATH, #MB_CMD_STAMP
+      If RspqSegment(#MB_SEG_PATH) : MbPath() : EndIf
+    Case #MB_CMD_SMALL
+      If RspqSegment(#MB_SEG_SMALL) : MbSmall() : EndIf
+    Case #MB_CMD_BLUR
+      If RspqSegment(#MB_SEG_BLUR) : MbBlur() : EndIf
+  EndSelect
+EndProcedure
+
+LpmRspqKernel()

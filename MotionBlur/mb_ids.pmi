@@ -1,0 +1,12 @@
+; ======================================================================
+;  mb_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#MB_CMD_PATH = 32                 ; the Z buffer -> each small pixel's path
+#MB_CMD_SMALL = 33                ; the picture -> half its size
+#MB_CMD_BLUR = 34                 ; the small picture along the paths -> the blurred one, R G B and its share
+#MB_CMD_STAMP = 36                ; the RCP's clock and how far the RDP has been given commands
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13.
+#MB_SEG_PATH = 1                  ; #MB_CMD_PATH and #MB_CMD_STAMP
+#MB_SEG_SMALL = 2
+#MB_SEG_BLUR = 3

@@ -1,0 +1,937 @@
+; ======================================================================
+;  motion_blur.n64 - PureMetal tech demo: motion blur along each pixel's own path (Nintendo 64)
+; ======================================================================
+;  To blur a finished picture along the way each pixel has moved: Gilberto Rosado, "Motion Blur as a Post-Processing Effect"
+;  (GPU Gems 3, 2007); Morgan McGuire, Padraic Hennessy, Michael Bukowski and Brian Osman, "A Reconstruction Filter for Plausible
+;  Motion Blur" (2012).
+;
+;  WHAT IT IS. A race through a canyon and a tunnel of lights. The near walls streak past, the far ridge stays sharp, a turn
+;  smears the picture sideways. The RDP draws the scene as always; then the RSP reads the Z buffer it left, works out for every small
+;  pixel where that point stood on the screen in the picture before, and blurs the picture along that path, each pixel by its own.
+;  mb_blur.n64rsp is that part and explains itself.
+;
+;  HOW IT WORKS. A picture:
+;    1. NextBuffer waits until the RDP has finished the picture before and a buffer is free
+;    2. DrawPicture sends the scene, with the Z buffer
+;    3. inside it, while the RSP and the RDP draw, Prepare makes the next one: the camera, and the matrix from this picture's
+;       screen to the last one's (Paths)
+;    4. HeadUp writes the lines of text for the RDP
+;    5. Blur: when the RDP has finished the scene it draws the text below it, and at the same time the RSP takes its three steps
+;       and leaves a blurred picture of half the size, each pixel with the share it is to have; Mix: the RDP lays it over the scene
+;    6. the craft is drawn over the blurred picture, against the scene's Z buffer: it flies with the camera, so on the screen it stands
+;       still and has no blur
+;    7. the picture is handed over
+;  The scene is the upper 192 lines, the text the lower 48: so neither waits for the other, and what the text would cover is never
+;  drawn nor blurred.
+;
+;  THE MEMORY MAP (4 MB; $A addresses are the uncached view, $8 the cached one; no Expansion Pak needed):
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the RSP and the VI
+;    $A0271000  the Z buffer, 153,600 bytes                          written by the RDP, read by the RSP
+;    $A0297000  the paths, 160 x 96 x 2 bytes                        written and read by the RSP
+;    $A029E800  the small picture, 184 x 112 x 16                    written and read by the RSP
+;    $A02A8A00  the blurred picture, 160 x 96 x 32 bits              written by the RSP, read by the RDP
+;    $A02B9000  the RSP's table for two pictures, $200 each ($400 apart)                             written by the CPU, read by the RSP
+;    $A02B9800  the RSP's stamps, 2 x 64 bytes                       written by the RSP, read by the CPU
+;    $A02B9A00  two pictures' frame blocks, 768 bytes each           written by the CPU, read by the RSP
+;    $A02BA000  the object blocks, 96 bytes each ($80 apart): what stands, and for two pictures the sky and the craft
+;    $A02BA400  the textures, 4,160 bytes                            written by the PI, read by the RDP
+;    $A02BC000  THE RESULT WORDS, 512 bytes                          written by the CPU
+;    $A02BD000  the RSP program as it came from the cartridge, below $A02CC000
+;    $802CC000  the meshes, to $80350000                             built by the CPU, read by the RSP
+;    $A0350000  the 3D pipeline's two RDP lists, 448 KB              written by the RSP, read by the RDP
+;    $A03B0000  while loading only: the scene's file, a part at a time, 64 KB      written by the PI, read by the CPU
+;    $A03C0000  the library's own memory, to $A0400000: its last 4 KB are left alone
+;
+;  THE RESULT WORDS at $A02BC000, 32 bits each, over the first round of the tour and the first #MORE pictures of the second, written
+;  when these are over (times in microseconds):
+;    +00 "MBLR" when every step ran, "FAIL" when one was refused   +04 the steps that ran   +08 LpmRdpErrors   +0C LpmRdpDropped
+;    +10 LpmT3dError   +14 LpmMeshError   +18 LpmFontError   +1C draws refused   +20 the pictures
+;    +24 late pictures: either of the next two   +28 made in more than three fields   +2C shown for more than three
+;    +30 made in more than 40 ms   +34 pictures that filled the 3D pipeline's buffer   +38 that buffer's bytes
+;    +3C the views that were shown, a bit each   +40 numbers of the paths' matrix that did not fit   +44 fields they took
+;    +48 the least of the fetches a picture was allowed: 0 four, 1 eight, 2 sixteen   +4C pictures allowed fewer than sixteen
+;    +50 the meshes' bytes   +54 of +4C, those the guess before the picture chose   +58 of +4C, those the net behind it did   +5C allowed only four
+;    average and most:  +60 the paths   +68 the small picture   +70 the blur   +78 the mix and the craft   +80 the whole picture
+;    +88 the CPU   +90 the scene until the RDP has finished it   +98 the triangles sent   +A0 until the RSP had sent the scene
+;    +A8 bytes in the buffer
+;    THE LONGEST PICTURE:  +B0 its number   +B4 its view   +B8 its time   +BC until the RSP had sent the scene   +C0 until it was drawn
+;    +C4 the paths   +C8 the small picture   +CC the blur   +D0 the mix and the craft   +D4 the CPU   +D8 its triangles   +DC the fetches
+;    +E0 bytes   +E4 where on the course (a picture later)
+;    +E8 the pictures of the first round   +EC the field the tour began at   +F0 the number of the picture with the most bytes
+;    +F4 the guessed blur's time: the most it was under the real one   +F8 and over it
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "mb_ids.pmi"
+
+ASM
+  .rspfile "mb_prog.n64rsp"               ; cartridge file 0
+  .cartfile "mb_small.pmft"               ; 1: Lato 11
+  .cartfile "mb_title.pmft"               ; 2: Lato 14
+  .cartfile "mb_scene.bin"                ; 3: the course and its meshes
+  .cartfile "mb_tex.bin"                  ; 4: the two textures and their palettes
+EndASM
+
+#PICTURES = $A0200000
+#ZBUFFER = $A0271000
+#PATHS = $A0297000
+#SMALL = $A029E800
+#BLURRED = $A02A8A00
+#TABLES = $A02B9000                       ; $400 a picture
+#STAMPS = $A02B9800                       ; $40 a picture
+#FRAMES = $A02B9A00                       ; $300 a picture
+#OBJECTS = $A02BA000                      ; $80 an object
+#STILL = #OBJECTS                         ; what is modelled in its place
+#SKY = #OBJECTS + $80                     ; $100 a picture: the sky, the craft
+#CRAFT = #OBJECTS + $100
+#ROCK = $A02BA400                         ; 64 x 64 of 4 bits, the plates the same, the two palettes
+#PLATES = #ROCK + 2048
+#PALETTES = #ROCK + 4096
+#OUT = $A02BC000
+#PROG = $A02BD000
+#MESHES = $802CC000 : #MESHES_END = $80350000
+#LISTS = $A0350000 : #LISTS_ROOM = $70000
+#CART = $A03B0000 : #CART_ROOM = $10000
+#HEAD = 24576                             ; the scene's file before its meshes
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 2
+#UNIT = 32.0                              ; a unit in the meshes' numbers; everything below is in units
+#LINES = 192                              ; the scene's lines (mb_blur.n64rsp is written for them); below it the text
+#FOV = 48.4555                            ; up and down: the tangent of half of it is 0.45, across 0.75
+#G = 0.009375                             ; the way through a small pixel grows by this from one to the next, across and down
+#NEAR = 1.0
+#FAR = 400.0
+#KN = 16425.0627                          ; q (mb_blur.n64rsp) = this x (1 / distance - 1 / #FAR)
+#PACE = 3                                 ; fields every picture stays: 20 pictures a second, steady
+#AIM = 36000                              ; microseconds of the 50,050 a picture is planned for: its fetches are chosen before it (Guess)
+#TIME_HIGH = 38000                        ; the net behind the plan: above it the next pictures take fewer, below #TIME_LOW more again
+#TIME_LOW = 35000
+#MOST = 2                                 ; at most 16 fetches a pixel: 0 is 4, 1 is 8
+#MORE = 120                               ; pictures of the second round that the result words cover
+#AHEAD = 6.0                              ; the craft before the eye
+#FAR_PIECE = 80.0                         ; from so far away a piece is drawn by its coarse mesh
+#GROUND_R = 93 : #GROUND_G = 52 : #GROUND_B = 89      ; the near ridge's colour at its foot
+#TURNS = 18                               ; how often the craft rises and falls in a round
+#ROLL = 6.44                              ; the bank a round begins with: the one it ends with
+#ALL_STEPS = 63
+#CARD = 120                               ; pictures a page of the title card stays
+#MOST_MESHES = 260
+#MOST_PIECES = 100
+#SHOWN = 96                               ; meshes a picture draws at most: twice 32 pieces and the mesas are fewer
+#ALONE = 200                              ; pictures without a hand on the controller until the tour goes on
+#PI2 = 6.283185307
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]
+Global Dim fence.i[2]
+Global Dim mesh.i[#MOST_MESHES], Dim meshTris.i[#MOST_MESHES]
+Global meshes.i, pieces.i, points.i, mesas.i, firstMesa.i, skyMesh.i, craftMesh.i, meshBytes.i, drawErrs.i
+Global Dim rec.b[#MOST_PIECES * 48]                 ; the pieces as mb_assets.py wrote them
+Global Dim course.d[3072]                           ; the floor's middle: x y z of each point
+Global length.d
+Global Dim show.i[2 * #SHOWN], Dim shows.i[2]              ; for each of two pictures: the meshes to draw, their kind above 16 bits
+Global Dim frustum.q[24]
+; the flight
+Global s.d, speed.d = 1.0, wantSpeed.d = 1.3, side.d, high.d, turn.d, roll.d
+Global swingAt.d, swingBy.d, event.i, hold.i
+Global px.d, py.d, pz.d                             ; Place's answer
+Global roomX.d, roomY.d, roomF.d, roomZ.d, roomH.d, roomIn.i   ; the box round the eye: its middle, the way on (x, z), the eye over the floor, in the tunnel
+Global ex.d, ey.d, ez.d                             ; the eye
+Global Dim now.d[12], Dim before.d[12]              ; the camera: right, up, back, the eye; and the picture's before
+Global had.i                                        ; there is a picture before
+Global frozen.i                                     ; time stands
+Global view.i                                       ; 0 the blur  1 without it  2 the paths  3 half and half
+Global shutter.d = 1.0
+Global byHand.i, idle.i, held.i, stopped.i
+Global most.i = #MOST, calm.i                       ; the net's: 4 << most fetches at most
+Global want.i = #MOST, guess.i, blurRate.d = 1.18   ; the plan's: the fetches, the blur's time for them, what the blur really took to it
+; the next picture (n_) and the one being drawn (s_)
+Global n_view.i, n_tris.i, n_round.i, n_most.i, n_guess.i, n_rate.d, n_plan.i, n_speed.d, n_shutter.d, n_frozen.i
+Global s_view.i = 1, s_tris.i, s_round.i, s_most.i, s_guess.i, s_rate.d, s_plan.i, s_speed.d, s_shutter.d, s_frozen.i
+Global timed.i = -1                                 ; the view the times on the screen belong to
+Global made.i, picture.i, sent.i, threeFields.i
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i, sceneUs.i, pathUs.i, smallUs.i, blurUs.i, blurredAt.i, mixUs.i, cpuUs.i, wholeUs.i, geoUs.i
+Global geoFence.i, bufferBytes.i
+; the first round of the tour
+Global late.i, slow.i, overstay.i, held15.i
+Global Dim sum.i[10], Dim top.i[10], Dim counted.i[10] ; paths, small, blur, mix, whole, CPU, scene, triangles, the RSP's part of the scene, bytes
+Global Dim longest.i[14]
+Global t_wrap.i, t_end.i, t_done.i, t_guessed.i, t_net.i, t_four.i, t_most.i, t_under.i, t_over_.i, t_pictures.i, t_fields.i, t_views.i, t_least.i = #MOST, t_short.i, t_over40.i, t_over.i
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; The course and its meshes from mb_scene.bin (mb_assets.py says how it is laid out), the meshes one after the other from #MESHES.
+; 1 when all are there.
+Procedure.i LoadScene()
+  Protected k.i, i.i, p.i, r.i, nv.i, nt.i, at.i = #MESHES, data_.i = #CART + #HEAD, file.i = LpmCartFile(3), bytes.i
+  If LpmCartFileLen(3) < #HEAD : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(file, #CART, #HEAD))
+  meshes = PeekL(#CART) : pieces = PeekL(#CART + 4) : points = PeekL(#CART + 8) : mesas = PeekL(#CART + 12)
+  firstMesa = PeekL(#CART + 16) : skyMesh = PeekL(#CART + 20) : craftMesh = PeekL(#CART + 24) : length = PeekL(#CART + 28) / 256.0
+  If meshes < 5 Or meshes > #MOST_MESHES Or pieces < 8 Or pieces > #MOST_PIECES Or points <> 1024 Or mesas > 16 : ProcedureReturn 0 : EndIf
+  For k = 0 To meshes - 1
+    r = #CART + 32 + k * 16
+    nv = PeekL(r + 4) : nt = PeekL(r + 8)
+    bytes = (nv * 20 + nt * 6 + 7) & ~7
+    If bytes > #CART_ROOM - #HEAD : ProcedureReturn 0 : EndIf
+    LpmPiWait(LpmPiRead(file + PeekL(r), data_, bytes))
+    p = data_
+    If LpmMeshBegin(at, #MESHES_END - at, PeekL(r + 12)) = 0 : ProcedureReturn 0 : EndIf
+    For i = 1 To nv
+      If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), PeekL(p + 12), PeekW(p + 16), PeekW(p + 18)) < 0 : ProcedureReturn 0 : EndIf
+      p = p + 20
+    Next
+    For i = 1 To nt
+      If LpmMeshTriangle(PeekW(p) & $FFFF, PeekW(p + 2) & $FFFF, PeekW(p + 4) & $FFFF) = 0 : ProcedureReturn 0 : EndIf
+      p = p + 6
+    Next
+    mesh[k] = LpmMeshEnd() : meshTris[k] = nt
+    If mesh[k] = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  meshBytes = at - #MESHES
+  r = #CART + 32 + meshes * 16
+  For k = 0 To pieces * 48 - 1 : PokeB(@rec[0] + k, PeekB(r + k)) : Next
+  r = r + pieces * 48
+  For k = 0 To points * 3 - 1 : course[k] = PeekL(r + k * 4) / 256.0 : Next
+  LpmT3dIdentity(#M)
+  LpmT3dObject(#STILL, #M)
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PATHS' MATRIX AND THE BLUR
+; ----------------------------------------------------------------------
+
+Procedure Halves(at.i, a.i, b.i, c.i, d.i, e.i, f.i, g.i, h.i)
+  PokeW(at, a) : PokeW(at + 2, b) : PokeW(at + 4, c) : PokeW(at + 6, d) : PokeW(at + 8, e) : PokeW(at + 10, f) : PokeW(at + 12, g) : PokeW(at + 14, h)
+EndProcedure
+
+; What stays the same in the tables: mb_blur.n64rsp says at each load what an element is.
+;   +0 MbPath, 128 bytes   +128 MbSmall, 64   +192 MbBlur, 160
+Procedure Tables()
+  Protected k.i, t.i, i.i, n.i
+  For k = 0 To 1
+    t = #TABLES + k * $400
+    Halves(t, $1FFC, $4000, $1000, $8000, 2, 8192, 2048, 128)
+    For i = 0 To 7 : PokeW(t + 32 + i * 2, (2 * i - 159) * 128) : PokeW(t + 64 + i * 2, -95 * 128) : PokeW(t + 80 + i * 2, 1472) : Next
+    Halves(t + 48, 16384, 25122, 1472, 1, 256, 2048, 0, 0)
+    PokeL(t + 108, 0) : PokeL(t + 124, 0)
+    t = t + 128
+    Halves(t, $F83E, $07C0, $7C1F, 16384, 512, $03E0, 2, 0)
+    Halves(t + 16, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192)
+    Halves(t + 32, 0, 0, 2050, 2050, 0, 0, 2050, 2050)
+    Halves(t + 48, 3075, 3075, 1025, 1025, 3075, 3075, 1025, 1025)
+    t = t + 64
+    Halves(t, $FE00, 10240, 256, $07C0, $003E, 2048, 32, 512)
+    Halves(t + 16, 8192, 12288, 256, 18, $7F80, 2, 512, 3)
+    For i = 0 To 7 : PokeW(t + 32 + i * 2, (12 + i) * 512 + 256) : PokeW(t + 48 + i * 2, (20 + i) * 512 + 256) : PokeW(t + 80 + i * 2, 8 * 512 + 256) : Next
+    Halves(t + 64, 0, 0, 0, 0, 0, 0, 0, 0)            ; where between two fetches each pixel begins: Starts
+    Halves(t + 96, 0, 0, 16, 512, 0, 0, 0, 0)        ; one fetch
+    For i = 0 To 2                                   ; 4, 8, 16
+      n = 4 << i
+      Halves(t + 112 + i * 16, 32768 / n - 32768, 65536 / n, 16 / n, 512 / n, 0, 0, 0, 0)
+    Next
+  Next
+EndProcedure
+
+; Where between two fetches the pixels of a line begin (the next line's stand on the other side). Sixteen fetches lie so close that
+; every pixel may begin at the same place; with fewer, neighbours begin apart, and the gaps between the fetches do not show.
+Procedure Starts(k.i, few.i)
+  Protected t.i = #TABLES + k * $400 + 256
+  If few : Halves(t, -8192, 2730, -8192, 2730, -8192, 2730, -8192, 2730) : Else : Halves(t, 0, 0, 0, 0, 0, 0, 0, 0) : EndIf
+EndProcedure
+
+; A number of 32,768ths in 16 bits, held to what fits (and counted: a camera faster than the numbers can say).
+Procedure.i Q15(v.d)
+  v = v * 32768.0
+  If v > 32767.0 : v = 32767.0 : held15 = held15 + 1 : EndIf
+  If v < -32767.0 : v = -32767.0 : held15 = held15 + 1 : EndIf
+  ProcedureReturn LpmT3dTrunc(v)
+EndProcedure
+
+; The place x, y, q of a small pixel now to its place in the picture before: what that is more than x, y, 1. The camera's
+; numbers are right, up, back and the eye. With A the turn from this camera to the one before and t its move, a point at the
+; distance w on the way (g x, - g y, -1) stands before that one at w x (A (g x, - g y, -1) + t / w), and 1 / w = q / #KN + 1 / #FAR.
+; Everything is a sum of x, y, q and a constant: twelve numbers.
+Procedure Paths(k.i)
+  Protected t.i = #TABLES + k * $400, i.i, j.i
+  Protected Dim a.d[9], Dim m.d[3]
+  If had = 0 Or frozen : For i = 0 To 11 : before[i] = now[i] : Next : EndIf
+  For i = 0 To 2
+    For j = 0 To 2
+      a[i * 3 + j] = before[i * 3] * now[j * 3] + before[i * 3 + 1] * now[j * 3 + 1] + before[i * 3 + 2] * now[j * 3 + 2]
+    Next
+    m[i] = before[i * 3] * (now[9] - before[9]) + before[i * 3 + 1] * (now[10] - before[10]) + before[i * 3 + 2] * (now[11] - before[11])
+  Next
+  If had = 0 Or frozen                               ; exactly nothing, not nearly
+    For i = 0 To 8 : a[i] = 0.0 : Next
+    a[0] = 1.0 : a[4] = 1.0 : a[8] = 1.0
+  EndIf
+  ; dX in 64ths of a small pixel, dY too, dW in 8192ths; the pixel's x stands times 256, q negative
+  PokeW(t + 16, Q15((a[0] - 1.0) * 0.25)) : PokeW(t + 18, Q15(-m[0] * 64.0 / (#G * #KN)))
+  Constant(t + 96, -a[1] * 64.0, (m[0] / #FAR - a[2]) * 64.0 / #G)
+  PokeW(t + 20, Q15(-a[3] * 0.25)) : PokeW(t + 22, Q15(m[1] * 64.0 / (#G * #KN)))
+  Constant(t + 100, (a[4] - 1.0) * 64.0, (a[5] - m[1] / #FAR) * 64.0 / #G)
+  PokeW(t + 24, Q15(-a[6] * #G * 32.0)) : PokeW(t + 26, Q15(m[2] * 8192.0 / #KN))
+  Constant(t + 104, a[7] * #G * 8192.0, (a[8] - 1.0 - m[2] / #FAR) * 8192.0)
+  PokeW(t + 28, LpmT3dTrunc(shutter * 16384.0)) : PokeW(t + 30, 8)
+  Plan(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], m[0], m[1], m[2])
+  Starts(k, Bool(n_most < #MOST))
+  For i = 0 To 11 : before[i] = now[i] : Next
+  had = 1
+EndProcedure
+
+; HOW MANY FETCHES, before the picture is made. The two cameras say how far a point on the screen moves when its distance is known;
+; the Z buffer, which has the distances, is not there yet, but the course is: a floor, two walls and, in the tunnel, a ceiling. So
+; for 8 x 6 places on the screen the point's path is worked out on that plain box, and its length says how many fetches the blur's tiles
+; there will ask for, and so how long the blur will take. When the picture would come out longer than #AIM, its pixels
+; take at most 8 or 4. (a turns this camera into the last one, m is its move: Paths.)
+Procedure Plan(a0.d, a1.d, a2.d, a3.d, a4.d, a5.d, a6.d, a7.d, a8.d, m0.d, m1.d, m2.d)
+  Protected r.i, c.i, k.i, d.i, x.d, y.d, u.d, v.d, w.d, t.d, q.d, lat.d, wide.d, h.d, top.d, scale.d = shutter * 0.5 / #G, rest.i
+  Protected Dim n.i[4]
+  lat = roomF * (now[11] - roomY) - roomZ * (now[9] - roomX)       ; the eye to the right of the middle (Look has laid the box out)
+  wide = 9.5 : h = roomH : If h < 1.0 : h = 1.0 : EndIf
+  top = 11.0 - h : If roomIn : wide = 5.2 : top = 9.2 - h : EndIf
+  For k = 0 To 3 : n[k] = 0 : Next
+  For r = 0 To 5
+    y = (40 - r * 16) * #G
+    For c = 0 To 7
+      x = (c * 20 - 70) * #G
+      u = now[0] * x + now[3] * y - now[6] : v = now[1] * x + now[4] * y - now[7] : w = now[2] * x + now[5] * y - now[8]
+      t = #FAR
+      If v < -0.001 : t = -h / v : EndIf
+      q = w * roomF - u * roomZ                      ; how fast this way goes to the right
+      If q > 0.001 : q = (wide - lat) / q : ElseIf q < -0.001 : q = (-wide - lat) / q : Else : q = #FAR : EndIf
+      If q < t
+        t = q
+        If v * q > top : t = #FAR : If roomIn : t = top / v : EndIf : EndIf
+      EndIf
+      If t < 1.0 : t = 1.0 : EndIf
+      If t > #FAR : t = #FAR : EndIf
+      t = 1.0 / t
+      w = a8 - a6 * x - a7 * y - m2 * t : If w < 0.25 : w = 0.25 : EndIf
+      w = 1.0 / w
+      u = x - (a0 * x + a1 * y - a2 + m0 * t) * w : If u < 0.0 : u = -u : EndIf
+      v = y - (a3 * x + a4 * y - a5 + m1 * t) * w : If v < 0.0 : v = -v : EndIf
+      If v > u : u = v : EndIf
+      u = u * scale : k = 3
+      If u < 0.25 : k = 0 : ElseIf u < 2.0 : k = 1 : ElseIf u < 5.0 : k = 2 : EndIf
+      n[k] = n[k] + 5
+    Next
+  Next
+  rest = sceneUs + pathUs + smallUs + mixUs           ; the picture before's: it looked much like this one
+  want = #MOST + 1
+  Repeat
+    want = want - 1
+    guess = n[0] * 14 + n[1] * 21 + n[2] * 31 + n[3] * 50          ; a tile's microseconds with 1, 4, 8 and 16 fetches
+    If rest + guess * blurRate < #AIM Or want = 0 : Break : EndIf
+    n[want] = n[want] + n[want + 1] : n[want + 1] = 0
+  ForEver
+  n_most = want : If most < want : n_most = most : EndIf
+EndProcedure
+
+; A constant that grows by b a line, at the first line, 47.5 above the middle, with a half for the rounding: 16.16. b lies 16 further.
+Procedure Constant(at.i, b.d, d.d)
+  PokeL(at, LpmT3dTrunc((d - b * 47.5) * 65536.0) + 32768)
+  PokeL(at + 16, LpmT3dTrunc(b * 65536.0))
+EndProcedure
+
+; The blurred picture over the scene, by the RDP: stretched to twice its size between its texels (they lie a quarter of a texel beside the
+; pixels: the 8 of 32), each pixel by its own share; where that is nothing the scene's pixel is left as it is. The RDP's texture
+; memory holds 6 lines of 160 texels of 32 bits: 24 strips, each with the line the next begins with.
+Procedure Mix(x0.i)
+  Protected k.i, y.i, n.i, a.i, b.i
+  LpmRdpScissor(0, 0, 320, #LINES)
+  LpmRdpTmemReset()                                  ; (it may still hold the last picture's under this address)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(1)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpAlphaCompare(8)
+  For k = 0 To 23
+    y = k * 4 : n = 5 : a = k * 8 + 1 : b = a + 8
+    If k = 0 : n = 6 : a = 0 : EndIf
+    If k = 23 : n = 4 : b = #LINES : EndIf
+    If LpmRdpLoadTextureSub(#BLURRED, 160, 0, y, 160, n, #LPM_TEX_RGBA32) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x0, a, 320, b, x0 * 16 - 8, a * 16 - 8, 512, 512)
+  Next
+EndProcedure
+
+; What stands over the blurred picture: the line between the halves, the craft. Then the picture's end.
+Procedure Above(k.i, fb.i)
+  LpmRdpScissor(0, 0, 320, #LINES)
+  If s_view = 3
+    LpmRdpModeFill(LpmRgb16(255, 208, 64)) : LpmRdpFillRect(160, 0, 161, #LINES)
+  EndIf
+  LpmRdpZBuffer(#ZBUFFER)
+  Solid()
+  Draw(k, #CRAFT + k * $100, craftMesh)
+  LpmRspqCmd(rq, #MB_CMD_STAMP, (#STAMPS + k * $40 + 8) & $1FFFFFFF, 0, 0)
+  LpmRspqRdpDetachShow(rq, fb)
+EndProcedure
+
+; The RSP's part over the scene in fb, which target (LpmRdpDetachTarget's answer) says when it is finished. It waits for each
+; step, because the picture shows what each takes; the CPU's own work for the next picture is done before. Then the RDP mixes.
+Procedure Blur(target.i, fb.i, i.i)
+  Protected t.i = LpmCpuCount(), a.i, b.i, f.i, table.i = (#TABLES + i * $400) & $1FFFFFFF
+  LpmRspqWait(geoFence)
+  geoUs = Us(LpmCpuCount() - startAt)
+  LpmRdpTargetDone(target)
+  a = LpmCpuCount() : sceneUs = Us(a - startAt)
+  LpmRspqRdpFlush(rq)                                ; the lines of text: the RDP writes them below the scene meanwhile
+  LpmRspqCmd(rq, #MB_CMD_PATH, #ZBUFFER & $1FFFFFFF, #PATHS & $1FFFFFFF, table)
+  LpmRspqSync()
+  b = LpmCpuCount() : pathUs = Us(b - a) : a = b
+  LpmRspqCmd(rq, #MB_CMD_SMALL, fb & $1FFFFFFF, #SMALL & $1FFFFFFF, table + 128)
+  LpmRspqSync()
+  b = LpmCpuCount() : smallUs = Us(b - a) : a = b
+  LpmRspqCmd7(rq, #MB_CMD_BLUR, #SMALL & $1FFFFFFF, #PATHS & $1FFFFFFF, #BLURRED & $1FFFFFFF, table + 192, s_most, Bool(s_view = 2), 0)
+  f = LpmRspqFence()
+  waited = waited + ((b - t) & $FFFFFFFF)
+  Mix(Bool(s_view = 3) * 160)                        ; while the RSP blurs, the RDP's commands behind it in the queue
+  Above(i, fb)
+  b = LpmCpuCount()
+  LpmRspqWait(f)
+  blurredAt = LpmCpuCount() : blurUs = Us(blurredAt - a)
+  waited = waited + ((blurredAt - b) & $FFFFFFFF)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE FLIGHT
+; ----------------------------------------------------------------------
+
+; The floor's middle u units from the start: px py pz. A smooth line through the points (Catmull and Rom), so that the camera's
+; way has no corners that the blur would show.
+Procedure Place(u.d)
+  Protected i.i, k.i, a.i, b.i, c.i, d.i, t.d, p.d, q.d, r.d, w.d
+  Protected Dim o.d[3]
+  While u < 0.0 : u = u + length : Wend
+  While u >= length : u = u - length : Wend
+  u = u * points / length
+  i = LpmT3dTrunc(u) : t = u - i
+  a = ((i + points - 1) & (points - 1)) * 3 : b = (i & (points - 1)) * 3 : c = ((i + 1) & (points - 1)) * 3 : d = ((i + 2) & (points - 1)) * 3
+  For k = 0 To 2
+    p = course[a + k] : q = course[b + k] : r = course[c + k] : w = course[d + k]
+    o[k] = 0.5 * (2.0 * q + (r - p) * t + (2.0 * p - 5.0 * q + 4.0 * r - w) * t * t + (3.0 * q - p - 3.0 * r + w) * t * t * t)
+  Next
+  px = o[0] : py = o[1] : pz = o[2]
+EndProcedure
+
+; EVERYTHING the tour carries from place to place, as a round begins: so each round is the one before again. (Where the course is, s, and
+; the camera of the picture before go on; the net and the plan belong to the machine, not to the place.)
+Procedure Start()
+  event = 0 : hold = 0 : frozen = 0 : view = 0 : shutter = 1.0 : swingAt = 0.0 : swingBy = 0.0 : turn = 0.0
+  speed = 1.3 : wantSpeed = 1.3 : side = 0.0 : high = 0.0 : roll = #ROLL
+EndProcedure
+
+; The tour: the flight goes on by itself; what else happens stands at its place on the course in the list below. 1 when the round
+; is over.
+Procedure.i Tour()
+  Protected a.i, k.i, v.i, x.d
+  If hold > 0
+    hold = hold - 1 : frozen = 1
+    ProcedureReturn 0
+  EndIf
+  frozen = 0
+  If s >= length : s = s - length : Start() : ProcedureReturn 1 : EndIf
+  Repeat
+    a = ?events + event * 12 : x = PeekL(a)
+    If x > s : Break : EndIf
+    k = PeekL(a + 4) : v = PeekL(a + 8) : event = event + 1
+    Select k
+      Case 0 : view = v
+      Case 1 : wantSpeed = v * 0.01
+      Case 2 : hold = v
+      Case 3 : swingAt = x : swingBy = v
+      Case 4 : shutter = v * 0.01
+    EndSelect
+  ForEver
+  side = side * 0.9 : high = high * 0.9
+  turn = 0.0
+  If swingBy <> 0.0 And s < swingAt + 64.0 : turn = swingBy * 0.5 * (1.0 - LpmT3dCos(#PI2 * (s - swingAt) / 64.0)) : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  Start()
+  s = 0.0 : byHand = 0 : idle = 0 : stopped = 0 : had = 0
+EndProcedure
+
+; The controller: any use of it takes the flight out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE                               ; the tour goes on from here
+        byHand = 0 : idle = 0 : stopped = 0 : event = 0 : view = 0 : shutter = 1.0 : swingBy = 0.0 : wantSpeed = 1.3
+        While PeekL(?events + event * 12) <= s : event = event + 1 : Wend
+      EndIf
+    EndIf
+  Else
+    If byHand = 0 : byHand = 1 : hold = 0 : EndIf
+    idle = 0
+  EndIf
+  If byHand = 0 : ProcedureReturn : EndIf
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = (view + 1) & 3 : EndIf
+  If p & #LPM_PAD_B : stopped = 1 - stopped : EndIf
+  If b & #LPM_PAD_R : shutter = shutter + 0.02 : If shutter > 1.0 : shutter = 1.0 : EndIf : EndIf
+  If b & #LPM_PAD_L : shutter = shutter - 0.02 : If shutter < 0.0 : shutter = 0.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_UP : wantSpeed = wantSpeed + 0.03 : If wantSpeed > 1.8 : wantSpeed = 1.8 : EndIf : EndIf
+  If b & #LPM_PAD_C_DOWN : wantSpeed = wantSpeed - 0.03 : If wantSpeed < 0.0 : wantSpeed = 0.0 : EndIf : EndIf
+  If b & #LPM_PAD_C_RIGHT : turn = turn + 5.0 : EndIf
+  If b & #LPM_PAD_C_LEFT : turn = turn - 5.0 : EndIf
+  If b & (#LPM_PAD_C_LEFT | #LPM_PAD_C_RIGHT) = 0 : turn = turn * 0.85 : EndIf
+  If turn > 180.0 : turn = turn - 360.0 : EndIf
+  If turn < -180.0 : turn = turn + 360.0 : EndIf
+  frozen = stopped
+  If stopped : ProcedureReturn : EndIf
+  side = side + x * 0.0035 : high = high + y * 0.0025
+  If s >= length : s = s - length : EndIf
+EndProcedure
+
+; THE NET behind Plan, on the whole picture's time as it was: the most fetches of a pixel. And the plan's own measure: how long the blur took to
+; what was guessed, slowly followed.
+; While the blur is off its time is not there, and nothing is changed.
+Procedure Load()
+  Protected r.d
+  If s_view = 1 Or wholeUs = 0 Or s_frozen : ProcedureReturn : EndIf
+  If s_view <> 2 And s_guess > 0 And s_most = s_plan
+    r = blurUs : r = r / s_guess
+    If r > 0.7 And r < 2.0 : blurRate = blurRate + (r - blurRate) * 0.1 : EndIf
+  EndIf
+  If wholeUs > #TIME_HIGH
+    calm = 0
+    If most > 0 : most = most - 1 : EndIf
+  ElseIf wholeUs < #TIME_LOW
+    calm = calm + 1
+    If calm > 20 And most < #MOST : most = most + 1 : calm = 0 : EndIf
+  EndIf
+EndProcedure
+
+; The next picture's camera, blocks and meshes. k is 0 or 1.
+Procedure Look(k.i)
+  Protected ax.d, ay.d, az.d, bx.d, by.d, bz.d, fx.d, fy.d, fz.d, rx.d, rz.d, ux.d, uy.d, uz.d, n.d, c.d, sn.d, wide.d, limit.d
+  Protected cx.d, cy.d, cz.d, dx.d, dz.d, floor_.d, i.i, j.i, g.i, p.i, r.i, m.i, q.i, tunnel.i, ob.i, h.d
+  p = LpmT3dTrunc((s + 1.0) * pieces / length) : If p >= pieces : p = p - pieces : EndIf
+  tunnel = PeekB(@rec[0] + ((p + 1) % pieces) * 48) | PeekB(@rec[0] + p * 48)
+  limit = 3.4 : If tunnel : limit = 1.8 : EndIf
+  If side > limit : side = side * 0.8 + limit * 0.2 : EndIf
+  If side < -limit : side = side * 0.8 - limit * 0.2 : EndIf
+  If high > limit : high = high * 0.8 + limit * 0.2 : EndIf
+  If high < -0.6 : high = -0.6 : EndIf
+  Place(s) : ax = px : ay = py : az = pz
+  floor_ = py : roomX = px : roomY = pz : roomIn = PeekB(@rec[0] + p * 48)
+  Place(s + 14.0) : bx = px - ax : by = py - ay : bz = pz - az
+  Place(s + #AHEAD)
+  n = 1.0 / LpmT3dSqrt(bx * bx + bz * bz)
+  fx = bx * n : fz = bz * n : fy = by * n            ; the way on; to the right of it is (-fz, fx)
+  roomF = fx : roomZ = fz
+  cx = px - fz * side : cz = pz + fx * side : cy = py + 1.75 + high + 0.06 * LpmT3dSin(s * #TURNS * #PI2 / length)
+  ; how fast the course turns, for the bank
+  Place(s + 20.0) : ax = px : az = pz
+  Place(s + #AHEAD) : ax = ax - px : az = az - pz
+  n = 1.0 / LpmT3dSqrt(ax * ax + az * az)
+  wide = (fx * az * n - fz * ax * n)                 ; the sine of the turn over the next stretch, to the right positive
+  If frozen = 0 : roll = roll + (wide * 55.0 - roll) * 0.12 : EndIf
+  ; the craft: nose along the way, banked more than the camera
+  LpmT3dSinCos(LpmT3dRad(roll * 1.9)) : c = lpm_t3d_cos : sn = lpm_t3d_sin
+  h = 1.0 / LpmT3dSqrt(1.0 + fy * fy)
+  ux = -fx * fy * h : uy = h : uz = -fz * fy * h     ; its up before the bank
+  LpmT3dObjectM(#CRAFT + k * $100, -fz * c - ux * sn, ux * c - fz * sn, -fx * h, cx * #UNIT, -uy * sn, uy * c, -fy * h, cy * #UNIT, fx * c - uz * sn, uz * c + fx * sn, -fz * h, cz * #UNIT)
+  ; the camera behind it, on a circle round it when the tour or the hand swings it
+  LpmT3dSinCos(LpmT3dRad(turn)) : c = lpm_t3d_cos : sn = lpm_t3d_sin
+  ax = fx * c - fz * sn : az = fz * c + fx * sn
+  ay = fy * c - 0.16
+  n = 1.0 / LpmT3dSqrt(ax * ax + ay * ay + az * az)
+  ax = ax * n : ay = ay * n : az = az * n
+  ex = cx - ax * #AHEAD : ey = cy - ay * #AHEAD + 1.1 : ez = cz - az * #AHEAD
+  n = 1.0 / LpmT3dSqrt(ax * ax + az * az)
+  rx = -az * n : rz = ax * n                         ; right, then up, before the bank
+  ux = -rz * ay : uy = rz * ax - rx * az : uz = rx * ay
+  LpmT3dSinCos(LpmT3dRad(roll)) : c = lpm_t3d_cos : sn = lpm_t3d_sin
+  now[0] = rx * c - ux * sn : now[1] = -uy * sn : now[2] = rz * c - uz * sn
+  now[3] = ux * c + rx * sn : now[4] = uy * c : now[5] = uz * c + rz * sn
+  now[6] = -ax : now[7] = -ay : now[8] = -az
+  now[9] = ex : now[10] = ey : now[11] = ez
+  LpmT3dLookAt(#V, ex * #UNIT, ey * #UNIT, ez * #UNIT, (ex + ax) * #UNIT, (ey + ay) * #UNIT, (ez + az) * #UNIT, now[3], now[4], now[5])
+  roomH = ey - floor_
+  Paths(k)
+  LpmT3dObjectM(#SKY + k * $100, 1.0, 0.0, 0.0, ex * #UNIT, 0.0, 1.0, 0.0, ey * #UNIT, 0.0, 0.0, 1.0, ez * #UNIT)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+  ; what can be seen: the pieces the list of this one names, near ones first
+  r = @rec[0] + p * 48 : q = 0 : j = k * #SHOWN
+  n_tris = meshTris[skyMesh] + meshTris[craftMesh]
+  For i = 0 To (PeekB(r + 3) & 255) - 1
+    g = PeekB(r + 4 + i) & 255
+    ob = @rec[0] + g * 48
+    m = ((g * 2 + 1) * points / (pieces * 2)) * 3    ; the piece's middle
+    dx = course[m] - ex : dz = course[m + 2] - ez
+    g = (PeekB(ob + 1) & 255) + Bool(dx * dx + dz * dz > #FAR_PIECE * #FAR_PIECE)
+    If LpmT3dVisible(@frustum[0], #STILL, mesh[g])
+      show[j + q] = g | (PeekB(ob) << 16) : q = q + 1 : n_tris = n_tris + meshTris[g]
+      g = PeekB(ob + 2) & 255
+      If g < 255 : show[j + q] = g | $20000 : q = q + 1 : n_tris = n_tris + meshTris[g] : EndIf
+    EndIf
+  Next
+  For i = 0 To mesas - 1
+    If tunnel = 0 And LpmT3dVisible(@frustum[0], #STILL, mesh[firstMesa + i]) : show[j + q] = firstMesa + i : q = q + 1 : n_tris = n_tris + meshTris[firstMesa + i] : EndIf
+  Next
+  shows[k] = q
+EndProcedure
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set of blocks
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  Hand()
+  n_round = 0
+  If byHand = 0
+    If Tour()
+      If t_wrap = 0 : t_wrap = made : EndIf          ; the pictures before this one were the first round
+      Tour()
+    EndIf
+    If t_wrap And made = t_wrap + #MORE : t_end = made : EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  If frozen = 0
+    speed = speed + (wantSpeed - speed) * 0.08
+    s = s + speed
+  EndIf
+  Load()
+  Look(k)                                            ; (and in it Plan: n_most)
+  n_view = view : n_guess = guess : n_rate = blurRate : n_plan = want : n_speed = speed : n_shutter = shutter : n_frozen = frozen
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+Procedure Result()
+  Protected k.i, n.i
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, LpmMeshError()) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs) : PokeL(#OUT + $20, t_pictures)
+  PokeL(#OUT + $24, late) : PokeL(#OUT + $28, slow) : PokeL(#OUT + $2C, overstay) : PokeL(#OUT + $30, t_over40) : PokeL(#OUT + $34, t_over)
+  PokeL(#OUT + $38, bufferBytes) : PokeL(#OUT + $3C, t_views) : PokeL(#OUT + $40, held15) : PokeL(#OUT + $44, LpmDisplayFrames() - t_fields)
+  PokeL(#OUT + $48, t_least) : PokeL(#OUT + $4C, t_short) : PokeL(#OUT + $50, meshBytes)
+  PokeL(#OUT + $54, t_guessed) : PokeL(#OUT + $58, t_net) : PokeL(#OUT + $5C, t_four) : PokeL(#OUT + $E8, t_wrap) : PokeL(#OUT + $EC, t_fields) : PokeL(#OUT + $F0, t_most)
+  PokeL(#OUT + $F4, t_under) : PokeL(#OUT + $F8, t_over_)
+  For k = 0 To 9
+    n = counted[k] : If n = 0 : n = 1 : EndIf
+    PokeL(#OUT + $60 + k * 8, sum[k] / n) : PokeL(#OUT + $64 + k * 8, top[k])
+  Next
+  For k = 0 To 13 : PokeL(#OUT + $B0 + k * 4, longest[k]) : Next
+  If steps = #ALL_STEPS : PokeL(#OUT, $4D424C52) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("MOTIONBLUR DONE")
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+Procedure Note(k.i, v.i)
+  counted[k] = counted[k] + 1 : sum[k] = sum[k] + v
+  If v > top[k] : top[k] = v : EndIf
+EndProcedure
+
+; The picture before has ended: its times.
+;   cpuUs    what the CPU did for it, its waits for the RSP and the RDP left out
+;   wholeUs  from the start of its sending until the CPU and the RDP were both done: what must fit in #PACE fields
+Procedure Ended()
+  Protected t.i, n.i, b.i, a.i = #STAMPS + ((picture - 1) & 1) * $40
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt) : t = Us(drawnAt - startAt)
+  If t > wholeUs : wholeUs = t : EndIf
+  timed = s_view
+  If s_view <> 1 : mixUs = Us(drawnAt - blurredAt) : EndIf
+  If s_round
+    ; Late: made in more than its three fields, or shown for more. Three picture buffers forgive a slow one: the screen has
+    ; another ready. So what the screen did is not enough to go by
+    n = Bool(t_pictures > 0 And LpmDisplayDeltaFields() > #PACE)
+    slow = slow + Bool(wholeUs > threeFields) : overstay = overstay + n
+    late = late + Bool(n Or wholeUs > threeFields)
+    t_over40 = t_over40 + Bool(wholeUs > 40000)
+    b = (PeekL(a + 12) & $FFFFFF) - (#LISTS & $FFFFFF)    ; how far the picture filled the 3D pipeline's buffer
+    If b > bufferBytes - 2048 Or b < 0 : t_over = t_over + 1 : EndIf
+    If b > top[9] : t_most = t_pictures : EndIf
+    If (s_view = 0 Or s_view = 3) And s_most = s_plan
+      n = blurUs - s_guess * s_rate
+      If n > t_under : t_under = n : EndIf
+      If -n > t_over_ : t_over_ = -n : EndIf
+    EndIf
+    If s_view <> 1 : Note(0, pathUs) : Note(1, smallUs) : Note(2, blurUs) : Note(3, mixUs) : EndIf
+    If wholeUs > top[4]
+      longest[0] = t_pictures : longest[1] = s_view : longest[2] = wholeUs : longest[3] = geoUs : longest[4] = sceneUs : longest[5] = pathUs
+      longest[6] = smallUs : longest[7] = blurUs : longest[8] = mixUs : longest[9] = cpuUs : longest[10] = s_tris : longest[11] = s_most
+      longest[12] = b : longest[13] = LpmT3dTrunc(s)
+    EndIf
+    Note(4, wholeUs) : Note(5, cpuUs) : Note(6, sceneUs) : Note(7, s_tris) : Note(8, geoUs) : Note(9, b)
+    t_pictures = t_pictures + 1
+    If s_most < #MOST
+      t_short = t_short + 1 : If s_most = 0 : t_four = t_four + 1 : EndIf
+      If s_plan < #MOST : t_guessed = t_guessed + 1 : Else : t_net = t_net + 1 : EndIf
+    EndIf
+    If s_most < t_least : t_least = s_most : EndIf
+    t_views = t_views | (1 << s_view)
+  EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result() : t_done = 1 : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The lines of text, below the scene; the times in them are the picture's before, and are left out when that one had another view.
+Procedure HeadUp()
+  Protected a.s, shown.i = late
+  If shown > 9999 : shown = 9999 : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeFill(LpmRgb16(20, 14, 40))
+  LpmRdpFillRect(0, #LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1Motion blur^0" : ElseIf s_view = 1 : a = "^1Without it^0" : ElseIf s_view = 2 : a = "^1The paths^0" : Else : a = "^1Without | with^0" : EndIf
+  If s_frozen : a = a + "   time stands still" : Else : a = a + "   speed " + Str(LpmT3dTrunc(s_speed * 288.0)) + " km/h" : EndIf
+  LpmTextPrint(small, 20, 193, a + "   shutter " + Str(LpmT3dTrunc(s_shutter * 100.0 + 0.5)) + "%")
+  If s_view = 1
+    a = "the blur is off"
+  ElseIf timed <> s_view
+    a = ""
+  Else
+    a = "paths " + Tenth(pathUs / 100) + "   blur " + Tenth((smallUs + blurUs) / 100) + "   mix " + Tenth(mixUs / 100)
+  EndIf
+  If timed = s_view : a = a + "   picture " + Tenth(wholeUs / 100) + " ms" : EndIf
+  If a <> "" : LpmTextPrint(small, 20, 206, a) : EndIf
+  a = Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(shown)
+  If timed = s_view : a = a + "   CPU " + Tenth(cpuUs / 100) + " ms" : EndIf
+  LpmTextPrint(small, 20, 219, a + "   triangles " + Str(s_tris))
+EndProcedure
+
+Procedure Draw(k.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAMES + k * $300, ob, mesh[m]) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+Procedure DrawKind(k.i, kind.i)
+  Protected i.i
+  For i = k * #SHOWN To k * #SHOWN + shows[k] - 1
+    If show[i] >> 16 = kind : Draw(k, #STILL, show[i] & $FFFF) : EndIf
+  Next
+EndProcedure
+
+; A texture for what follows: 0 the rock, 1 the tunnel's plates.
+Procedure Texture(t.i)
+  Protected h.i
+  If LpmRdpLoadPalette(#PALETTES + t * 32, 0, 16) = 0 : drawErrs = drawErrs + 1 : EndIf
+  h = LpmRdpLoadTexture(#ROCK + t * 2048, 64, 64, #LPM_TEX_CI4 | #LPM_TEX_WRAP)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+EndProcedure
+
+; The scene. The sky and the ridge are behind everything and have no depth of their own: they stay at the Z buffer's far value. They reach
+; only a little below the horizon; under them lies the ridge's own colour, filled in four pixels at a time.
+Procedure Scene(k.i)
+  Protected i.i, plates.i
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeFill(LpmRgb16(#GROUND_R, #GROUND_G, #GROUND_B)) : LpmRdpFillRect(0, 0, 320, #LINES)
+  LpmRdpMode3D(0, 0, 0)
+  LpmT3dTexture(0)
+  LpmT3dRdpFlush(rq)
+  Draw(k, #SKY + k * $100, skyMesh)
+  Texture(0)
+  DrawKind(k, 0)
+  For i = k * #SHOWN To k * #SHOWN + shows[k] - 1
+    If show[i] >> 16 = 1 : plates = 1 : EndIf
+  Next
+  If plates : Texture(1) : DrawKind(k, 1) : EndIf
+  Solid()
+  DrawKind(k, 2)
+EndProcedure
+
+; What has only its own colours, with depth.
+Procedure Solid()
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+EndProcedure
+
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, target.i, t.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_view = n_view : s_tris = n_tris : s_round = n_round : s_most = n_most : s_guess = n_guess : s_rate = n_rate : s_plan = n_plan : s_speed = n_speed : s_shutter = n_shutter : s_frozen = n_frozen
+  startAt = LpmCpuCount() : waited = 0
+  ; two sizes in turn: so each picture's triangles begin at the start of an empty buffer
+  bufferBytes = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - k * 2048)
+  If bufferBytes = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(#FRAMES + k * $300, #P, #V)
+  LpmRdpAttach(fb)
+  LpmRdpAttachTarget(fb, 320, #LINES, 16, 320)       ; the scene's part of it, with an end of its own: the blur reads it
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  Scene(k)
+  LpmRspqCmd(rq, #MB_CMD_STAMP, (#STAMPS + k * $40) & $1FFFFFFF, 0, 0)       ; how much the triangles wrote
+  geoFence = LpmRspqFence()
+  target = LpmRdpDetachTarget()
+  sent = sent + 1                                    ; the target's end counts as one more SYNC_FULL
+  Prepare()
+  HeadUp()
+  If s_view <> 1
+    Blur(target, fb, k)
+  Else                                               ; the text cannot go to the RDP before the scene has ended: no work of the CPU's
+    t = LpmCpuCount()
+    LpmRspqWait(geoFence) : geoUs = Us(LpmCpuCount() - startAt)
+    LpmRdpTargetDone(target) : sceneUs = Us(LpmCpuCount() - startAt)
+    waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+    Above(k, fb)
+  EndIf
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card: two pages, #CARD pictures each; a button goes on.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i, on.i
+  For page = 0 To 1
+    on = 0
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: motion blur")
+        LpmTextDraw(@cardA[0], 16, 40)
+      Else
+        LpmTextPrint(title, 160, 13, "Where it comes from")
+        LpmTextDraw(@cardB[0], 16, 48)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : on = 1 : EndIf
+      If on : Break : EndIf
+    Next
+  Next
+  held = 1
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, q.s = Chr(34), nl.s = Chr(10)
+  LpmHwRequire()
+  For k = 0 To 127 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #ZBUFFER, $A0600000, $A07FF000)     ; (the second pool is never used at this picture size)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  threeFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8)
+  If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8)
+  If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - 4096)       ; (each picture states its own: DrawPicture)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, #LINES)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 192.0, #NEAR * #UNIT, #FAR * #UNIT)
+  Ran(3, LoadScene())
+  Tables()
+  Ran(4, LoadFile(4, #ROCK, $1800))
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "^1The flight^0: near walls streak past, the far ridge stays sharp, a turn smears the picture sideways." + nl + "^1The path^0: from the Z buffer and the camera's last matrix the RSP works out where each pixel stood in the picture before." + nl + "^1The blur^0: it averages 4 to 16 places along that path, for a picture of half the size, and mixes it into the sharp one by the path's length." + nl + "^1By hand^0: stick: steer. C up, down: speed. C left, right: swing round. L, R: the shutter. B: stop the time. A or Z: the view.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "Gilberto Rosado, " + q + "Motion Blur as a Post-Processing Effect" + q + ", GPU Gems 3, 2007." + nl + "Morgan McGuire, Padraic Hennessy, Michael Bukowski, Brian Osman, " + q + "A Reconstruction Filter for Plausible Motion Blur" + q + ", 2012." + nl + nl + "Motion blur on the N64 came before as whole pictures mixed over time; here each pixel is blurred along its own path." + nl + nl + "^1The font^0: Lato, under the SIL Open Font License.")
+  Ran(5, Bool(n <> 0 And k <> 0))
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  If steps <> #ALL_STEPS
+    Result()
+    LpmDebugPrint("MOTIONBLUR: steps " + Str(steps) + ", font " + Str(LpmFontError()) + ", mesh " + Str(LpmMeshError()) + ", t3d " + Str(LpmT3dError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  TitleCard()
+  t_fields = LpmDisplayFrames()
+  TourAgain()
+  Prepare()
+  LpmRdpKick()                                       ; the first picture's lists begin in an empty region
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; What happens on the course, by its place in units from the start (it is 1,422 long): 0 the view, 1 the speed in hundredths of a
+; unit a picture, 2 the time stands for so many pictures, 3 the camera swings round the craft and back over 64 units, by so many
+; degrees, 4 the shutter in percent. A number past the end stops it.
+events:
+  Data.l 0, 0, 0,  0, 1, 130,  0, 4, 100
+  Data.l 150, 0, 1,  230, 0, 3,  330, 0, 0,  380, 1, 165,  470, 1, 130
+  Data.l 500, 0, 2,  575, 0, 0,  585, 1, 185,  830, 1, 130
+  Data.l 870, 2, 40,  960, 3, 130,  1090, 4, 40,  1180, 4, 100,  1240, 3, -120
+  Data.l $7FFFFFFF, 0, 0
+EndDataSection
+
+Main()
