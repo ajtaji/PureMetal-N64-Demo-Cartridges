@@ -1,0 +1,698 @@
+; ======================================================================
+;  wd_grass.n64rsp - wind over grass, segment 10: the blades
+; ======================================================================
+;  WdGrass: one command, #WD_CMD_GRASS. It writes the RDP's commands for every blade of a run of patches: a patch is one cell of the
+;  wind's field, 1 x 1 unit of ground, with up to 48 blades in groups of eight. A blade is ONE shaded triangle: its foot on the ground
+;  is the lower side, its tip the point. The CPU names the patches in rows, farthest first (wind.n64, GrassRows): the blades cover each
+;  other in that order, no depth is read or written.
+;    RspqArg(0) the block, 2,432 bytes (below)    (1) how many rows    (2) the rows: 8 bytes each, z, the first x, how many, the step
+;    1 or -1
+;    (4) the list's state, 16 bytes: where the list goes on, its end, the groups written, 1 when it was full
+;    (5) the ground: 8 bytes a cell    (6) the lean B across; B down lies $1200 on
+;  THE BLOCK goes to the same places in DMEM: 0 and 768 two groups of eight commands with the words that never change (the command,
+;  alpha); 1536 the pattern, 6 groups of 112 bytes: across, down, length, lean across and down, flutter, light; 2208 the parameters:
+;    +0 +16 +32 the world's x, y, z in the eye's directions (right, down, away; 32,767 is 1)
+;    +48 1, 4, 64, $FFFC, $3FFF, 8, 1024, 29     +64 the focal length x 2, the middle's x and y, half a blade's width x 64, the least
+;    depth, the last line in quarters, how far off the middle a root may be, how much of the height the lean takes
+;    +80 the flutter, 160 in 64ths, -1, the light of a pressed blade, 2, where the haze begins, its slope, -1024
+;    +96 the colours of tip and root, 64ths   +112 the haze's less these   +128 what a blade's light does to red, green, blue
+;    +136 one half    +144 the eye x, y, z, 1,024ths of a unit; the time
+;    +160 a byte for every quarter of a unit of depth: blades of a patch, in groups of eight x 16
+;  A CELL OF THE GROUND: the height of its corner, how it rises across and down (1,024ths), the most blades, its own light.
+;  THE HAND-OVER: a group of 768 bytes goes to the list in RDRAM while the next one is worked out; as soon as it has landed, the RDP may
+;  draw it. The RSP needs less time for a blade than the RDP.
+;  DMEM, offsets into the scratch: the block; 2432 the four cells round the patch; 2496 the ground; 2504 a row; 2512 the state; 2528 the lean's mixture.
+; ======================================================================
+#RSP_SEGMENT_WdGrass = #WD_SEG_GRASS
+ProcedureNaked WdGrass()
+  ASM
+    addiu sp, sp, -40
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    sw s4, 16(sp)
+    sw s5, 20(sp)
+    sw s6, 24(sp)
+    sw s7, 28(sp)
+    sw ra, 32(sp)
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    addiu t8, zero, global_rspq_scratch+0
+    addu k0, t8, zero
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in_async
+    addiu v0, zero, 2431
+    addiu k0, t8, 2512
+    lw k1, global_rspqarg+16(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 15
+    addiu t0, t8, 2208
+    lqv $v20[0], 0(t0)
+    lqv $v21[0], 16(t0)
+    lqv $v22[0], 32(t0)
+    lqv $v31[0], 48(t0)
+    lqv $v30[0], 64(t0)
+    lqv $v28[0], 80(t0)
+    vxor $v29, $v29, $v29
+    vor $v27, $v29, $v31[0]                     ; 1 in every element
+    lw s1, global_rspqarg+4(zero)               ; s1: rows
+    lw s0, global_rspqarg+8(zero)               ; s0: the row in RDRAM
+    lw s5, 2512(t8)                             ; s5: where the next group goes
+    addu s2, s5, zero                           ; s2: what has landed
+    addu s6, s5, zero                           ; s6: what the RDP has been given
+    addu v1, s5, zero                           ; v1: where the last group sent begins
+    addu s7, t8, zero                           ; s7: the place in DMEM
+    addu a7, zero, zero                         ; a7: groups written
+wdg_row:
+    beq s1, zero, wdg_end
+    addiu s1, s1, -1
+    addiu k0, t8, 2504
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 7
+    addiu s0, s0, 8
+    lbu t9, 2504(t8)                            ; t9: z
+    lbu s3, 2505(t8)                            ; s3: x
+    lbu s4, 2506(t8)                            ; s4: patches left, never 0 to begin with
+    lb a6, 2507(t8)                             ; a6: the step
+wdg_patch:
+    sll t0, t9, 5
+    sll t1, t9, 4
+    addu t0, t0, t1
+    addu t0, t0, s3                             ; the cell's number
+    sll t1, t0, 3
+    lw k1, global_rspqarg+20(zero)
+    addu k1, k1, t1
+    addiu k0, t8, 2496
+    jal rspqk_dma_in_async
+    addiu v0, zero, 7
+    sll t1, t0, 1
+    andi a3, t1, 7                              ; a3: the cell inside the 16 bytes
+    subu t1, t1, a3
+    lw k1, global_rspqarg+24(zero)
+    addu k1, k1, t1
+    addiu k0, t8, 2432
+    lui v0, 0x0500                              ; two rows of 16 bytes, 96 apart
+    jal rspqk_dma_in_async
+    ori v0, v0, 0x100F
+    addiu k1, k1, 0x1200
+    addiu k0, t8, 2464
+    lui v0, 0x0500
+    jal rspqk_dma_in
+    ori v0, v0, 0x100F
+    ; where the patch is, seen from the eye
+    lw t0, 2352(t8)
+    sll t1, s3, 10
+    subu t0, t1, t0
+    mtc2 t0, $v1[0]
+    lh t1, 2496(t8)
+    lw t0, 2356(t8)
+    subu t0, t1, t0
+    mtc2 t0, $v2[0]
+    lw t0, 2360(t8)
+    sll t1, t9, 10
+    subu t0, t1, t0
+    mtc2 t0, $v3[0]
+    addiu t0, t8, 2496
+    ldv $v10[0], 0(t0)
+    lbu a5, 2502(t8)                            ; the most blades
+    beq a5, zero, wdg_next
+    vmulf $v4, $v20, $v1[0]                     ; $v4: its corner, right, down, away
+    vmacf $v4, $v21, $v2[0]
+    vmacf $v4, $v22, $v3[0]
+    vmulf $v5, $v20, $v31[6]                    ; $v5: one unit across, up or down with the ground
+    vmacf $v5, $v21, $v10[1]
+    vmulf $v6, $v22, $v31[6]                    ; $v6: one unit down the field
+    vmacf $v6, $v21, $v10[2]
+    vmulf $v11, $v1, $v10[1]                    ; how high the eye is over the patch's plane, 32nds
+    vmacf $v11, $v3, $v10[2]
+    vmacf $v11, $v2, $v28[7]
+    addiu t0, t8, 2336
+    lqv $v14[0], 0(t0)                          ; what light does to the colours; one half
+    vadd $v12, $v5, $v6
+    vmulf $v12, $v12, $v14[4]
+    vadd $v12, $v12, $v4                        ; its middle
+    mfc2 t0, $v11[0]
+    mfc2 t1, $v12[4]
+    slti t0, t0, -11
+    bne t0, zero, wdg_next                      ; turned away from the eye, behind the hill
+    srl t2, t1, 8
+    blez t1, wdg_next
+    slti t0, t2, 64
+    beq t0, zero, wdg_next                      ; too far
+    addu t2, t2, t8
+    lbu t2, 2368(t2)                            ; how many blades at this depth
+    slt t0, t2, a5
+    beq t0, zero, wdg_fewer
+    nop
+    addu a5, t2, zero
+wdg_fewer:
+    slti t0, a5, 4
+    bne t0, zero, wdg_next
+    ; the haze: $v13[2], 0 to 32,767
+    vsub $v13, $v12, $v28[5]
+    vge $v13, $v13, $v29
+    vmulf $v13, $v13, $v28[6]
+    addiu t0, t8, 2304
+    lqv $v15[0], 0(t0)
+    lqv $v16[0], 16(t0)
+    vmudh $v7, $v15, $v31[0]                    ; $v7: the colours of tips and roots here
+    vmacf $v7, $v16, $v13[2]
+    vmulf $v15, $v14, $v13[2]
+    vsub $v8, $v14, $v15                        ; $v8: what light does here; then the patch's own numbers:
+    lw t0, 2364(t8)
+    sll t1, s3, 12
+    subu t0, t0, t1
+    sll t1, t9, 11
+    subu t0, t0, t1
+    mtc2 t0, $v8[6]                             ; 3: the time, a little later down the wind
+    andi t0, s3, 1
+    subu t0, zero, t0
+    mtc2 t0, $v8[10]                            ; 5, 6: turned round or not
+    andi t0, t9, 1
+    subu t0, zero, t0
+    mtc2 t0, $v8[12]
+    lb t0, 2503(t8)
+    sll t0, t0, 7
+    mtc2 t0, $v8[14]                            ; 7: its light
+    ; the lean's mixture: a, b - a, c - a, a - b - c + d of the four cells, across, then down
+    addiu a0, t8, 2432
+    addu a0, a0, a3
+    addiu a1, t8, 2528
+    addiu a2, t8, 2544
+wdg_four:
+    lh t0, 0(a0)
+    lh t1, 2(a0)
+    lh t2, 16(a0)
+    lh t3, 18(a0)
+    sra t0, t0, 1
+    sra t1, t1, 1
+    sra t2, t2, 1
+    sra t3, t3, 1
+    subu t1, t1, t0
+    subu t3, t3, t2
+    subu t3, t3, t1
+    subu t2, t2, t0
+    sh t0, 0(a1)
+    sh t1, 2(a1)
+    sh t2, 4(a1)
+    sh t3, 6(a1)
+    addiu a1, a1, 8
+    bne a1, a2, wdg_four
+    addiu a0, a0, 32
+    lqv $v9[0], -16(a2)
+    sll a4, t9, 1
+    addu a4, a4, s3
+    andi a4, a4, 3                              ; a4: the pattern's group to begin with
+wdg_group:
+    slti t0, a5, 16
+    beq t0, zero, wdg_whole
+    addiu t1, zero, 0x7FFF
+    slti t0, a5, 4
+    bne t0, zero, wdg_next
+    sll t1, a5, 11                              ; the last group grows out of the ground, so that no blade comes at once
+wdg_whole:
+    mtc2 t1, $v8[8]
+    lw t0, 2516(t8)                             ; the end of the list's room: never written past
+    addiu t1, s5, 792
+    sltu t0, t0, t1
+    bne t0, zero, wdg_full
+    sll t0, a4, 7
+    sll t1, a4, 4
+    subu t0, t0, t1
+    addu a0, t8, t0
+    addiu a0, a0, 1536                          ; a0: the group
+    addiu a4, a4, 1
+    slti t0, a4, 6
+    bne t0, zero, wdg_blades
+    addiu a5, a5, -16
+    addu a4, zero, zero
+wdg_blades:
+    ; EIGHT BLADES AT A TIME. Two parts, each in the order in which the two units wait least; a comment goes with its line. The first:
+    ;   the root: the patch's corner + across x $v5 + down x $v6, in the eye's directions: $v13 right, $v14 down, $v15 away
+    ;   the wind's lean there, mixed from the four cells: $v17 across, $v18 down the field, halves
+    ;   the flutter, a wave made of two parabolas, s (1 - |s|): it makes the wind's lean a little more and less; the blade's own lean
+    ;   the tip: the root, up by what is left of the height, across by the lean: $v16, $v17, $v18
+    ;   2^31 / depth x the focal length: pixels a 1,024th of a unit, 65,536ths: the root's $v10, the tip's $v11
+    ;   in the picture: the root's x in 64ths, y in quarters ($v13, $v14); the tip's x as 16.16 ($v23, $v24) and in 64ths ($v16), its y
+    ;     on a whole line ($v17); half the width at the root ($v2), never under 29 64ths of a pixel
+    ;   the slopes of the left side ($v10, $v11) and the right one ($v25, $v26): 2^28 / the height in quarter lines x how far each goes
+    ;   which are drawn: in front of the eye, a line high or more, some of it in the picture. The others get no line at all: YL = YH
+    lqv $v1[0], 16(a0)                          ; .. and down
+    lqv $v0[0], 0(a0)                           ; where in the patch, across ..
+    vxor $v1, $v1, $v8[6]
+    vxor $v0, $v0, $v8[5]                       ; turned round in every second patch
+    lqv $v11[0], 80(a0)                         ; where its flutter stands
+    vmudn $v14, $v0, $v5[1]
+    lqv $v3[0], 48(a0)                          ; how it leans without wind
+    vmadn $v14, $v1, $v6[1]
+    lqv $v10[0], 64(a0)
+    vmadh $v14, $v27, $v4[1]
+    lqv $v2[0], 32(a0)                          ; how long
+    lqv $v12[0], 96(a0)                         ; its own light
+    vmudn $v15, $v0, $v5[2]
+    vmadn $v15, $v1, $v6[2]
+    vmadh $v15, $v27, $v4[2]
+    vmudn $v19, $v11, $v27
+    vmadn $v19, $v27, $v8[3]
+    vmudn $v13, $v0, $v5[0]
+    vmadn $v13, $v1, $v6[0]
+    vmadh $v13, $v27, $v4[0]
+    vabs $v23, $v19, $v19
+    vmudl $v16, $v0, $v1
+    vmudn $v18, $v0, $v9[5]
+    vmadn $v18, $v1, $v9[6]
+    vmadn $v18, $v16, $v9[7]
+    vmadh $v18, $v27, $v9[4]
+    vmudn $v17, $v0, $v9[1]
+    vmadn $v17, $v1, $v9[2]
+    vmadn $v17, $v16, $v9[3]
+    vmadh $v17, $v27, $v9[0]
+    vmulf $v23, $v19, $v23
+    vrcp $v1, $v0, $v15[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v15[1]
+    vsub $v19, $v19, $v23
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v15[2]
+    vrcph $v0, $v2, $v29[0]
+    vadd $v19, $v19, $v19
+    vrcp $v1, $v3, $v15[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v15[4]
+    vmulf $v19, $v19, $v28[0]
+    vmudh $v23, $v17, $v28[4]
+    vmacf $v23, $v17, $v19
+    vmadh $v23, $v3, $v27                       ; the whole lean, 32,768 is the blade's length
+    vmudh $v24, $v18, $v28[4]
+    vmacf $v24, $v18, $v19
+    vmadh $v24, $v10, $v27
+    vrcph $v0, $v4, $v29[0]
+    vmulf $v25, $v23, $v23
+    vmacf $v25, $v24, $v24                      ; squared: how far it is pressed down
+    vrcp $v1, $v5, $v15[5]
+    vmulf $v2, $v2, $v8[4]
+    vmulf $v26, $v25, $v30[7]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v15[6]
+    vmulf $v23, $v2, $v23
+    vmulf $v26, $v2, $v26
+    vrcph $v0, $v6, $v29[0]
+    vsub $v26, $v2, $v26
+    vrcp $v1, $v7, $v15[7]
+    vrcph $v0, $v7, $v29[0]
+    vmulf $v24, $v2, $v24
+    vmudh $v18, $v15, $v31[0]
+    vmacf $v18, $v26, $v21[2]
+    vmacf $v18, $v23, $v20[2]
+    vmacf $v18, $v24, $v22[2]
+    vmudl $v10, $v1, $v30[0]
+    vmadn $v10, $v0, $v30[0]
+    vrcp $v1, $v0, $v18[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v18[1]
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v18[2]
+    vrcph $v0, $v2, $v29[0]
+    vrcp $v1, $v3, $v18[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v18[4]
+    vrcph $v0, $v4, $v29[0]
+    vrcp $v1, $v5, $v18[5]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v18[6]
+    vrcph $v0, $v6, $v29[0]
+    vrcp $v1, $v7, $v18[7]
+    vrcph $v0, $v7, $v29[0]
+    vmudh $v16, $v13, $v31[0]
+    vmacf $v16, $v26, $v21[0]
+    vmacf $v16, $v23, $v20[0]
+    vmacf $v16, $v24, $v22[0]
+    vmudl $v11, $v1, $v30[0]
+    vmadn $v11, $v0, $v30[0]
+    vmudh $v0, $v27, $v30[1]
+    vmadm $v0, $v13, $v10
+    vsar $v1, $v1, 10
+    vmudh $v17, $v14, $v31[0]
+    vmacf $v17, $v26, $v21[1]
+    vmacf $v17, $v23, $v20[1]
+    vmacf $v17, $v24, $v22[1]
+    vmudn $v3, $v1, $v31[2]
+    vmadh $v13, $v0, $v31[2]
+    vmudh $v0, $v27, $v30[2]
+    vmadm $v0, $v14, $v10
+    vsar $v1, $v1, 10
+    vmudh $v23, $v27, $v30[1]
+    vmadm $v23, $v16, $v11
+    vsar $v24, $v24, 10
+    vmudn $v3, $v1, $v31[1]
+    vmadh $v14, $v0, $v31[1]
+    vmudh $v0, $v27, $v30[2]
+    vmadm $v0, $v17, $v11
+    vsar $v1, $v1, 10
+    vmudn $v3, $v24, $v31[2]
+    vmadh $v16, $v23, $v31[2]
+    vmudn $v3, $v1, $v31[1]
+    vmadh $v17, $v0, $v31[1]
+    vand $v17, $v17, $v31[3]
+    vsub $v19, $v14, $v17
+    vmudh $v3, $v19, $v31[5]
+    vmudn $v2, $v10, $v30[3]
+    vsar $v2, $v2, 9
+    vrcp $v1, $v0, $v3[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v3[1]
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v3[2]
+    vrcph $v0, $v2, $v29[0]
+    vrcp $v1, $v3, $v3[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v3[4]
+    vrcph $v0, $v4, $v29[0]
+    vrcp $v1, $v5, $v3[5]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v3[6]
+    vrcph $v0, $v6, $v29[0]
+    vge $v2, $v2, $v31[7]
+    vsub $v26, $v13, $v16
+    vrcp $v1, $v7, $v3[7]
+    vrcph $v0, $v7, $v29[0]
+    vsub $v3, $v26, $v2
+    vadd $v26, $v26, $v2
+    vmudm $v2, $v3, $v1
+    vmadh $v2, $v3, $v0
+    vsar $v10, $v10, 8
+    vsar $v11, $v11, 9
+    vsub $v3, $v19, $v31[1]
+    vmudh $v12, $v12, $v31[0]
+    vmacf $v12, $v25, $v28[3]
+    vmadh $v12, $v27, $v8[7]
+    vmudm $v2, $v26, $v1
+    vmadh $v2, $v26, $v0
+    vsar $v25, $v25, 8
+    vsar $v26, $v26, 9
+    vlt $v2, $v15, $v18
+    vsub $v15, $v13, $v28[1]
+    vsub $v2, $v2, $v30[4]
+    vabs $v15, $v15, $v15
+    vlt $v2, $v2, $v3
+    vsub $v15, $v15, $v30[6]
+    vsub $v3, $v17, $v30[5]
+    vlt $v2, $v2, $v14
+    vge $v3, $v3, $v15
+    vnor $v3, $v3, $v29
+    vlt $v2, $v2, $v3
+    vge $v2, $v2, $v29
+    vmrg $v14, $v14, $v17
+    cfc2 t0, $1
+    vand $v17, $v17, $v31[4]
+    vand $v14, $v14, $v31[4]
+    andi t0, t0, 0xFF
+    beq t0, zero, wdg_group                     ; none of the eight
+wdg_place:
+    mfc0 t0, $5                                 ; (slot) a transfer still waits: the place is not free yet
+    bne t0, zero, wdg_place
+    nop
+    addu s2, v1, zero                           ; all before the last group sent has landed
+    ; The second part: the colours at the tips and what they change by a line, and everything into the eight commands, 96 bytes apart
+    vmudh $v2, $v27, $v7[0]                    ; red at the tip, 64ths: the patch's own ..
+    addiu t1, s7, 288
+    vmacf $v2, $v12, $v8[0]                    ; .. and the blade's light
+    ssv $v14[6], 4(t1)
+    addiu t3, s7, 672
+    vmudh $v13, $v27, $v7[4]                   ; the root's less the tip's
+    vmadh $v13, $v2, $v28[2]
+    addiu t2, s7, 480
+    vmudm $v15, $v2, $v31[6]
+    ssv $v14[14], 2(t3)
+    ssv $v14[12], -92(t3)
+    vmudm $v2, $v13, $v1                        ; a line
+    vmadh $v2, $v13, $v0
+    ssv $v14[10], 4(t2)
+    vsar $v16, $v16, 8
+    addiu t0, s7, 96
+    ssv $v14[12], -94(t3)
+    vsar $v18, $v18, 9
+    ssv $v14[14], 4(t3)
+    vmudh $v2, $v27, $v7[1]                    ; green at the tip, 64ths: the patch's own ..
+    ssv $v14[10], 2(t2)
+    vmacf $v2, $v12, $v8[1]                    ; .. and the blade's light
+    ssv $v14[4], -94(t1)
+    vmudh $v13, $v27, $v7[5]                   ; the root's less the tip's
+    ssv $v14[6], 2(t1)
+    vmadh $v13, $v2, $v28[2]
+    ssv $v14[8], -92(t2)
+    ssv $v14[0], -92(t0)                         ; YM: the same, so the third side is never used
+    ssv $v14[0], -94(t0)                         ; YL: the root
+    ssv $v14[2], 4(t0)
+    ssv $v14[4], -92(t1)
+    ssv $v14[2], 2(t0)
+    ssv $v14[8], -94(t2)
+    vmudm $v14, $v2, $v31[6]
+    ssv $v17[8], -90(t2)
+    ssv $v17[2], 6(t0)
+    ssv $v17[10], 6(t2)
+    ssv $v17[4], -90(t1)
+    ssv $v17[12], -90(t3)
+    ssv $v17[14], 6(t3)
+    ssv $v17[0], -90(t0)                         ; YH: the tip
+    ssv $v17[6], 6(t1)
+    ssv $v23[14], 16(t3)
+    ssv $v23[6], 24(t1)
+    ssv $v10[4], -76(t1)
+    ssv $v10[8], -76(t2)
+    ssv $v23[2], 24(t0)
+    ssv $v10[10], 20(t2)
+    ssv $v23[8], -80(t2)
+    ssv $v10[12], -76(t3)
+    ssv $v23[0], -80(t0)                         ; both sides start at the tip's x
+    ssv $v23[4], -80(t1)
+    ssv $v23[4], -72(t1)
+    ssv $v10[2], 20(t0)
+    ssv $v23[8], -72(t2)
+    ssv $v23[0], -72(t0)
+    ssv $v23[2], 16(t0)
+    ssv $v24[14], 18(t3)
+    ssv $v10[14], 20(t3)
+    ssv $v23[14], 24(t3)
+    ssv $v24[12], -70(t3)
+    ssv $v10[0], -76(t0)                         ; the left side's slope
+    ssv $v24[2], 26(t0)
+    ssv $v23[12], -72(t3)
+    ssv $v11[10], 22(t2)
+    ssv $v23[6], 16(t1)
+    ssv $v23[10], 16(t2)
+    ssv $v10[6], 20(t1)
+    ssv $v24[10], 18(t2)
+    ssv $v24[4], -78(t1)
+    ssv $v11[2], 22(t0)
+    ssv $v23[10], 24(t2)
+    ssv $v11[8], -74(t2)
+    ssv $v24[2], 18(t0)
+    ssv $v11[12], -74(t3)
+    ssv $v11[4], -74(t1)
+    ssv $v24[12], -78(t3)
+    ssv $v11[0], -74(t0)
+    ssv $v24[10], 26(t2)
+    ssv $v23[12], -80(t3)
+    ssv $v24[0], -70(t0)
+    ssv $v11[6], 22(t1)
+    ssv $v24[6], 18(t1)
+    ssv $v11[14], 22(t3)
+    ssv $v24[8], -70(t2)
+    vmudm $v2, $v13, $v1                        ; a line
+    vmadh $v2, $v13, $v0
+    ssv $v24[14], 26(t3)
+    ssv $v24[8], -78(t2)
+    vsar $v10, $v10, 8
+    vsar $v11, $v11, 9
+    ssv $v24[4], -70(t1)
+    vmudh $v2, $v27, $v7[2]                    ; blue at the tip, 64ths: the patch's own ..
+    ssv $v16[12], -32(t3)
+    ssv $v25[0], -68(t0)                         ; the right side's
+    vmacf $v2, $v12, $v8[2]                    ; .. and the blade's light
+    vmudh $v13, $v27, $v7[6]                   ; the root's less the tip's
+    ssv $v24[6], 26(t1)
+    vmadh $v13, $v2, $v28[2]
+    ssv $v25[2], 28(t0)
+    vmudm $v17, $v2, $v31[6]
+    ssv $v18[12], -16(t3)
+    ssv $v11[8], -14(t2)
+    ssv $v11[6], 82(t1)
+    ssv $v15[2], 32(t0)
+    ssv $v25[6], 28(t1)
+    ssv $v24[0], -78(t0)
+    vmudm $v2, $v13, $v1                        ; a line
+    ssv $v11[10], 82(t2)
+    vmadh $v2, $v13, $v0
+    ssv $v15[14], 32(t3)
+    ssv $v10[6], 66(t1)
+    vsar $v23, $v23, 8
+    vsar $v24, $v24, 9
+    ssv $v26[10], 30(t2)
+    ssv $v17[6], 36(t1)
+    ssv $v10[8], -30(t2)
+    ssv $v14[4], -62(t1)
+    ssv $v17[12], -60(t3)
+    ssv $v26[6], 30(t1)
+    ssv $v11[12], -14(t3)
+    ssv $v11[2], 82(t0)
+    ssv $v10[14], 66(t3)
+    ssv $v24[4], -12(t1)
+    ssv $v23[4], -28(t1)
+    ssv $v18[10], 80(t2)
+    ssv $v25[10], 28(t2)
+    ssv $v23[10], 68(t2)
+    ssv $v15[0], -64(t0)                         ; red at the tip ..
+    ssv $v26[4], -66(t1)
+    ssv $v17[10], 36(t2)
+    ssv $v17[14], 36(t3)
+    ssv $v11[4], -14(t1)
+    ssv $v24[12], -12(t3)
+    ssv $v14[2], 34(t0)
+    ssv $v10[4], -30(t1)
+    ssv $v16[4], -32(t1)
+    ssv $v25[12], -68(t3)
+    ssv $v17[8], -60(t2)
+    ssv $v18[2], 80(t0)
+    ssv $v15[8], -64(t2)
+    ssv $v26[0], -66(t0)
+    ssv $v23[12], -28(t3)
+    ssv $v14[8], -62(t2)
+    ssv $v26[8], -66(t2)
+    ssv $v18[8], -16(t2)
+    ssv $v14[12], -62(t3)
+    ssv $v23[8], -28(t2)
+    ssv $v25[14], 28(t3)
+    ssv $v23[2], 68(t0)
+    ssv $v18[0], -16(t0)
+    ssv $v16[8], -32(t2)
+    ssv $v25[8], -68(t2)
+    ssv $v16[0], -32(t0)                         ; .. and a line
+    ssv $v17[0], -60(t0)                         ; blue
+    ssv $v24[8], -12(t2)
+    ssv $v16[10], 64(t2)
+    ssv $v26[12], -66(t3)
+    ssv $v15[12], -64(t3)
+    ssv $v18[4], -16(t1)
+    ssv $v16[14], 64(t3)
+    ssv $v16[6], 64(t1)
+    ssv $v10[0], -30(t0)
+    ssv $v26[2], 30(t0)
+    ssv $v24[0], -12(t0)
+    ssv $v14[14], 34(t3)
+    ssv $v14[0], -62(t0)                         ; green
+    ssv $v24[2], 84(t0)
+    ssv $v24[6], 84(t1)
+    ssv $v15[4], -64(t1)
+    ssv $v23[0], -28(t0)
+    ssv $v23[6], 68(t1)
+    ssv $v26[14], 30(t3)
+    ssv $v16[2], 64(t0)
+    ssv $v25[4], -68(t1)
+    ssv $v18[6], 80(t1)
+    ssv $v14[6], 34(t1)
+    ssv $v15[10], 32(t2)
+    ssv $v24[10], 84(t2)
+    ssv $v10[10], 66(t2)
+    ssv $v14[10], 34(t2)
+    ssv $v10[2], 66(t0)
+    ssv $v11[0], -14(t0)
+    ssv $v15[6], 32(t1)
+    ssv $v17[4], -60(t1)
+    ssv $v24[14], 84(t3)
+    ssv $v11[14], 82(t3)
+    ssv $v10[12], -30(t3)
+    ssv $v17[2], 36(t0)
+    ssv $v18[14], 80(t3)
+    ssv $v23[14], 68(t3)
+    addu k0, s7, zero
+    addu k1, s5, zero
+    addu v1, s5, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 767
+    addiu s5, s5, 768
+    addiu a7, a7, 1
+    subu s7, s7, t8                             ; the other place
+    xori s7, s7, 768
+    jal wdg_hand
+    addu s7, s7, t8
+    j wdg_group
+    nop
+wdg_next:
+    addiu s4, s4, -1
+    bne s4, zero, wdg_patch
+    addu s3, s3, a6
+    j wdg_row
+    nop
+wdg_full:
+    addiu t0, zero, 1
+    sw t0, 2524(t8)
+wdg_end:
+    ; THE END OF THE LIST: SYNC_PIPE, SYNC_TILE, SYNC_LOAD, so that what the CPU draws next never meets a blade on its way
+    jal rspqk_dma_idle
+    nop
+    lui t0, 0x2700
+    lui t1, 0x2800
+    lui t2, 0x2600
+    addiu t3, t8, 2432
+    sw t0, 0(t3)
+    sw zero, 4(t3)
+    sw t1, 8(t3)
+    sw zero, 12(t3)
+    sw t2, 16(t3)
+    sw zero, 20(t3)
+    addu k0, t3, zero
+    addu k1, s5, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 23
+    addiu s2, s5, 24
+    sw s2, 2512(t8)
+    lw t0, 2520(t8)
+    addu t0, t0, a7
+    sw t0, 2520(t8)
+    addiu k0, t8, 2512
+    lw k1, global_rspqarg+16(zero)
+    jal rspqk_dma_out                           ; waited for: the list has landed too
+    addiu v0, zero, 15
+wdg_rest:
+    jal wdg_hand                                ; the rest to the RDP, as soon as it takes it
+    nop
+    bne s6, s2, wdg_rest
+    nop
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    lw s4, 16(sp)
+    lw s5, 20(sp)
+    lw s6, 24(sp)
+    lw s7, 28(sp)
+    lw ra, 32(sp)
+    jr ra
+    addiu sp, sp, 40
+    ; THE HAND-OVER of what has landed, s6 to s2: the library's RspqRdpHand (rspq_kernel.n64rsp) with its two rules: nothing is written
+    ; while a START or an END is pending, and a START only goes to an RDP that has fetched all it was given. When the list follows on
+    ; from the last part handed, END alone moves on. Refused: s6 stays, and the next call hands more at once. USES t0, t1
+wdg_hand:
+    beq s6, s2, wdg_hand9
+    mfc0 t0, $11                                ; DPC_STATUS
+    andi t0, t0, 0x600
+    bne t0, zero, wdg_hand9
+    nop
+    mfc0 t0, $9                                 ; DPC_END
+    beq t0, s6, wdg_hand5
+    mfc0 t1, $10                                ; DPC_CURRENT
+    bne t0, t1, wdg_hand9
+    nop
+    mtc0 s6, $8                                 ; DPC_START
+wdg_hand5:
+    sw zero, global_rspq_hdr+52(zero)
+    mtc0 s2, $9
+    addu s6, s2, zero
+wdg_hand9:
+    jr ra
+    nop
+  EndASM
+EndProcedure

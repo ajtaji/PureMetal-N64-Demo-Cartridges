@@ -1,0 +1,598 @@
+; ======================================================================
+;  wd_press.n64rsp - wind over grass, segment 3: the pressure
+; ======================================================================
+;  The method is Jos Stam's, "Stable Fluids", 1999: look back along the flow for what moves, then take the divergence out with a
+;  pressure. This is an independent implementation in PureMetal; the solver is the one of the demo FluidSmoke, without its ink,
+;  made smaller and opened at its edges.
+;
+;  WdPress: three commands. RspqArg(0) is the parameter block's address (wd_ids.pmi).
+;    #WD_CMD_DIFF   RspqArg(1) = 0: W = the curl of U1, V1; 1: S = the divergence of U0, V0
+;    #WD_CMD_RELAX  the pressure P made to fit S: twice as many Jacobi steps as the block's word "passes". Two steps go down the
+;                   grid together, the second a row behind the first, so P crosses the memory bus half as often. P starts from the
+;                   picture before's: the steps of one picture go on where those of the last one ended
+;    #WD_CMD_FLOW   U0, V0 less the slope of P: no air piles up, none goes into stone
+;  THE EDGE IS OPEN: the pressure is 0 beyond the field, and in its outermost cells it is what little the last step left, so air comes in and goes out as it likes.
+; ======================================================================
+#RSP_SEGMENT_WdPress = #WD_SEG_PRESS
+ProcedureNaked WdPress()
+  ASM
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu k0, zero, global_rspq_scratch+2224    ; the constants and, at + 160, the parameter block (wd_ids.pmi)
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 287
+    lw t0, global_rspq_id(zero)
+    addiu t1, zero, 36                          ; #WD_CMD_RELAX
+    beq t0, t1, wdp_jacobi
+    nop
+    addiu t1, zero, 37                          ; #WD_CMD_FLOW
+    beq t0, t1, wdp_grad
+    nop
+wdp_diff:
+    lw t0, global_rspqarg+4(zero)
+    addiu t1, zero, global_rspq_scratch+2368
+    lqv $v31[0], 0(t1)
+    bne t0, zero, wdp_d_div
+    vxor $v30, $v30, $v30
+    lw s4, global_rspq_scratch+2396(zero)       ; the curl: v across ..
+    lw s5, global_rspq_scratch+2392(zero)       ; .. less u down
+    lw s6, global_rspq_scratch+2400(zero)
+    vor $v29, $v30, $v31[2]                     ; -1
+    vor $v28, $v30, $v31[1]                     ; 1
+    j wdp_d_go
+    nop
+wdp_d_div:
+    lw s4, global_rspq_scratch+2384(zero)       ; the divergence: u across ..
+    lw s5, global_rspq_scratch+2388(zero)       ; .. and v down
+    lw s6, global_rspq_scratch+2404(zero)
+    vor $v29, $v30, $v31[1]                     ; 1
+    vor $v28, $v30, $v31[2]                     ; -1
+wdp_d_go:
+    lw s7, global_rspq_scratch+2412(zero)
+    addiu s7, s7, 144                           ; $FFFF in stone
+    addiu s1, zero, global_rspq_scratch+0       ; three rows of the field looked at downwards
+    addiu s2, zero, global_rspq_scratch+128
+    addiu s3, zero, global_rspq_scratch+256     ; eight cells of margin on both sides: a row is 128 bytes
+    addu k0, s1, zero
+    addiu k1, s5, -160
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addu k0, s2, zero
+    addiu k1, s5, -16
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu s0, zero, 48
+    addiu a5, zero, global_rspq_scratch+640     ; where a row's answer goes: two places by turns
+wdp_d_row:
+    addu k0, s3, zero
+    addiu k1, s5, 128
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+384
+    addiu k1, s4, -16
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+512
+    addu k1, s7, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 95
+    addiu t0, zero, global_rspq_scratch+398
+    addiu t1, zero, global_rspq_scratch+402
+    addiu t2, s1, 16
+    addiu t3, s3, 16
+    addu a0, a5, zero
+    addiu a1, zero, global_rspq_scratch+512
+    addiu a2, zero, 3
+wdp_d_cells:
+    lqv $v9[0], 16(t1)                          ; to the right
+    lqv $v1[0], 0(t1)                           ; to the right
+    lqv $v0[0], 0(t0)                           ; to the left
+    lrv $v9[0], 32(t1)
+    lrv $v1[0], 16(t1)
+    lrv $v0[0], 16(t0)
+    lqv $v8[0], 16(t0)                          ; to the left
+    lrv $v8[0], 32(t0)
+    lqv $v3[0], 0(t3)                           ; below
+    lqv $v2[0], 0(t2)                           ; above
+    vmudh $v5, $v1, $v31[1]
+    vmadh $v5, $v0, $v31[2]
+    lqv $v4[0], 0(a1)
+    lqv $v11[0], 16(t3)                         ; below
+    vmadh $v5, $v3, $v29
+    lqv $v12[0], 16(a1)
+    vmadh $v5, $v2, $v28
+    vnor $v4, $v4, $v30
+    lqv $v10[0], 16(t2)                         ; above
+    vmudh $v13, $v9, $v31[1]
+    addiu a1, a1, 32
+    vmadh $v13, $v8, $v31[2]
+    addiu a2, a2, -1
+    vmadh $v13, $v11, $v29
+    addiu t3, t3, 32
+    vmadh $v13, $v10, $v28
+    addiu t0, t0, 32
+    vand $v5, $v5, $v4                          ; 0 in stone
+    addiu t2, t2, 32
+    vnor $v12, $v12, $v30
+    addiu t1, t1, 32
+    sqv $v5[0], 0(a0)
+    vand $v13, $v13, $v12                       ; 0 in stone
+    sqv $v13[0], 16(a0)
+    bne a2, zero, wdp_d_cells
+    addiu a0, a0, 32
+    addu k0, a5, zero
+    addu k1, s6, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+    addiu t0, zero, global_rspq_scratch+640
+    addiu t1, zero, global_rspq_scratch+768
+    beq a5, t0, wdp_d_other
+    nop
+    addu t1, t0, zero
+wdp_d_other:
+    addu a5, t1, zero
+    addu t0, s1, zero
+    addu s1, s2, zero
+    addu s2, s3, zero
+    addu s3, t0, zero
+    addiu s4, s4, 144
+    addiu s5, s5, 144
+    addiu s6, s6, 144
+    addiu s0, s0, -1
+    bne s0, zero, wdp_d_row
+    addiu s7, s7, 256
+    j wdp_leave
+    nop
+wdp_jacobi:
+    addiu t1, zero, global_rspq_scratch+2368
+    lqv $v31[0], 0(t1)                          ; -2048, 1, -1, ..
+    vxor $v30, $v30, $v30
+    lw s3, global_rspq_scratch+2432(zero)       ; how many times two steps
+    lw s4, global_rspq_scratch+2408(zero)       ; P
+    lw s5, global_rspq_scratch+2404(zero)       ; the divergence
+    lw s6, global_rspq_scratch+2412(zero)       ; the mask
+wdp_j_pass:
+    ; rows 0 to 2 of P, each with its margin of eight cells, row 1 of the divergence and of the mask. Step one's rows start at 0:
+    ; so its row 0 and its margins are 0, the pressure at the field's edge
+    addiu k0, zero, global_rspq_scratch+0
+    addiu k1, s4, -16
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+128
+    addiu k1, s4, 128
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+256
+    addiu k1, s4, 272
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+1152
+    addiu k1, s5, 144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+1664
+    addiu k1, s6, 256
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu t0, zero, global_rspq_scratch+512
+    addiu t1, zero, global_rspq_scratch+1024
+wdp_j_clear:
+    sqv $v30[0], 0(t0)
+    sqv $v30[0], 16(t0)
+    sqv $v30[0], 32(t0)
+    addiu t0, t0, 64
+    bne t0, t1, wdp_j_clear
+    sqv $v30[0], -16(t0)
+    addiu s0, zero, 1                           ; s0: the row y
+    addiu s1, zero, 144
+    addiu s2, zero, 256
+wdp_j_row:
+    jal rspqk_dma_idle                          ; row y + 1 of P and row y of the rest are here
+    nop
+    ; what the next row needs, fetched while this one is worked on
+    addiu k0, s0, 2
+    andi k0, k0, 3
+    sll k0, k0, 7
+    addiu k0, k0, global_rspq_scratch+0
+    addu k1, s4, s1
+    addiu k1, k1, 272
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, s0, 1
+    andi k0, k0, 3
+    sll k0, k0, 7
+    addiu k0, k0, global_rspq_scratch+1024
+    addu k1, s5, s1
+    addiu k1, k1, 144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 95
+    addiu k0, s0, 1
+    andi k0, k0, 3
+    sll k0, k0, 7
+    addiu k0, k0, global_rspq_scratch+1536
+    addu k1, s6, s2
+    addiu k1, k1, 256
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    ; step one, row y
+    addiu a0, s0, -1
+    andi a0, a0, 3
+    sll a0, a0, 7
+    addiu a0, a0, global_rspq_scratch+16
+    addiu a1, s0, 0
+    andi a1, a1, 3
+    sll a1, a1, 7
+    addiu a1, a1, global_rspq_scratch+16
+    addiu a2, s0, 1
+    andi a2, a2, 3
+    sll a2, a2, 7
+    addiu a2, a2, global_rspq_scratch+16
+    addiu a3, s0, 0
+    andi a3, a3, 3
+    sll a3, a3, 7
+    addiu a3, a3, global_rspq_scratch+1024
+    addiu a4, s0, 0
+    andi a4, a4, 3
+    sll a4, a4, 7
+    addiu a4, a4, global_rspq_scratch+1536
+    addiu a5, s0, 0
+    andi a5, a5, 3
+    sll a5, a5, 7
+    addiu a5, a5, global_rspq_scratch+528
+    jal wdp_relax
+    addiu t9, zero, 3
+    addiu t0, zero, 1
+    beq s0, t0, wdp_j_next
+    nop
+    ; step two, row y - 1: its three rows of step one are there now
+    addiu a0, s0, -2
+    andi a0, a0, 3
+    sll a0, a0, 7
+    addiu a0, a0, global_rspq_scratch+528
+    addiu a1, s0, -1
+    andi a1, a1, 3
+    sll a1, a1, 7
+    addiu a1, a1, global_rspq_scratch+528
+    addiu a2, s0, 0
+    andi a2, a2, 3
+    sll a2, a2, 7
+    addiu a2, a2, global_rspq_scratch+528
+    addiu a3, s0, -1
+    andi a3, a3, 3
+    sll a3, a3, 7
+    addiu a3, a3, global_rspq_scratch+1024
+    addiu a4, s0, -1
+    andi a4, a4, 3
+    sll a4, a4, 7
+    addiu a4, a4, global_rspq_scratch+1536
+    andi a5, s0, 1
+    sll a5, a5, 7
+    addiu a5, a5, global_rspq_scratch+2048
+    addu s7, a5, zero
+    jal wdp_relax
+    addiu t9, zero, 3
+    addu k0, s7, zero
+    addu k1, s4, s1
+    addiu k1, k1, -144                          ; back into P: its old rows up to y + 2 have been read
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+wdp_j_next:
+    addiu s0, s0, 1
+    addiu s1, s1, 144
+    addiu t0, zero, 48
+    bne s0, t0, wdp_j_row
+    addiu s2, s2, 256
+    jal rspqk_dma_idle
+    addiu s3, s3, -1
+    bne s3, zero, wdp_j_pass
+    nop
+    j wdp_leave
+    nop
+    ; ONE ROW OF ONE STEP, 48 cells, 16 a turn. a0 the row above, a1 the row, a2 the row below, a3 the divergence, a4 the mask's
+    ; two weights, a5 the answer. P' = (left + right + above + below + walls x P) / 4 - divergence / 16, 0 in stone. P is 0 in
+    ; stone, so a stone neighbour adds nothing itself, and the weight walls / 4 puts the cell's own pressure in its place: no air
+    ; goes through. The six products are summed in the 48-bit accumulator and rounded once
+wdp_relax:
+    addiu t0, a1, -2
+    addiu t1, a1, 2
+wdp_r_cells:
+    luv $v7[0], 64(a4)                          ; 1/4, or 0 in stone
+    lqv $v0[0], 0(a0)                           ; above
+    lqv $v1[0], 0(a2)                           ; below
+    lqv $v2[0], 0(t0)                           ; left
+    lrv $v2[0], 16(t0)
+    lqv $v3[0], 0(t1)                           ; right
+    lrv $v3[0], 16(t1)
+    lqv $v4[0], 0(a1)                           ; the cell
+    vmulf $v0, $v0, $v7
+    luv $v6[0], 0(a4)                           ; its stone neighbours / 4
+    vmacf $v1, $v1, $v7
+    lqv $v5[0], 0(a3)                           ; the divergence
+    vmacf $v2, $v2, $v7
+    luv $v15[0], 72(a4)                         ; 1/4, or 0 in stone
+    vmacf $v3, $v3, $v7
+    lqv $v8[0], 16(a0)                          ; above
+    vmacf $v4, $v4, $v6
+    lqv $v9[0], 16(a2)                          ; below
+    vmacf $v5, $v5, $v31[0]
+    lqv $v10[0], 16(t0)                         ; left
+    lrv $v10[0], 32(t0)
+    vmulf $v8, $v8, $v15
+    lqv $v11[0], 16(t1)                         ; right
+    vmacf $v9, $v9, $v15
+    lrv $v11[0], 32(t1)
+    lqv $v12[0], 16(a1)                         ; the cell
+    vmacf $v10, $v10, $v15
+    luv $v14[0], 8(a4)                          ; its stone neighbours / 4
+    lqv $v13[0], 16(a3)                         ; the divergence
+    sqv $v5[0], 0(a5)
+    vmacf $v11, $v11, $v15
+    addiu t9, t9, -1
+    addiu a0, a0, 32
+    vmacf $v12, $v12, $v14
+    addiu a2, a2, 32
+    vmacf $v13, $v13, $v31[0]
+    addiu a1, a1, 32
+    addiu t0, t0, 32
+    addiu t1, t1, 32
+    addiu a3, a3, 32
+    addiu a4, a4, 16
+    sqv $v13[0], 16(a5)
+    bne t9, zero, wdp_r_cells
+    addiu a5, a5, 32
+    jr ra
+    nop
+wdp_grad:
+    addiu t1, zero, global_rspq_scratch+2464
+    lqv $v31[0], 0(t1)                          ; the fastest, the same below 0, what stays of the pressure, what is added to it
+    addiu t1, zero, global_rspq_scratch+2368
+    lqv $v29[0], 0(t1)
+    vxor $v30, $v30, $v30
+    lw s4, global_rspq_scratch+2408(zero)       ; P
+    lw s6, global_rspq_scratch+2412(zero)
+    addiu s6, s6, 128                           ; $FFFF in stone
+    lw s5, global_rspq_scratch+2384(zero)       ; U
+    lw s7, global_rspq_scratch+2388(zero)       ; V
+    ; rows -1, 0 and 1 of P and of the mask, row 0 of the velocity
+    addiu k0, zero, global_rspq_scratch+384
+    addiu k1, s4, -160
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+896
+    addiu k1, s6, -256
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+0
+    addiu k1, s4, -16
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+512
+    addiu k1, s6, 0
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+128
+    addiu k1, s4, 128
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+640
+    addiu k1, s6, 256
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, zero, global_rspq_scratch+1024
+    addu k1, s5, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 95
+    addiu k0, zero, global_rspq_scratch+1152
+    addu k1, s7, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 95
+    addu s0, zero, zero
+wdp_g_row:
+    jal rspqk_dma_idle
+    nop
+    addiu k0, s0, 2
+    andi k0, k0, 3
+    sll k0, k0, 7
+    addiu k0, k0, global_rspq_scratch+0
+    addiu k1, s4, 272
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    addiu k0, s0, 2
+    andi k0, k0, 3
+    sll k0, k0, 7
+    addiu k0, k0, global_rspq_scratch+512
+    addiu k1, s6, 512
+    jal rspqk_dma_in_async
+    addiu v0, zero, 127
+    andi s1, s0, 1
+    sll s1, s1, 8                               ; s1: 0 or 256: the velocity's two places by turns
+    xori s2, s1, 256
+    addiu k0, s2, global_rspq_scratch+1024
+    addiu k1, s5, 144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 95
+    addiu k0, s2, global_rspq_scratch+1152
+    addiu k1, s7, 144
+    jal rspqk_dma_in_async
+    addiu v0, zero, 95
+    addiu a0, s0, -1
+    andi a0, a0, 3
+    sll a0, a0, 7
+    addiu a0, a0, global_rspq_scratch+16
+    addiu a1, s0, 0
+    andi a1, a1, 3
+    sll a1, a1, 7
+    addiu a1, a1, global_rspq_scratch+16
+    addiu a2, s0, 1
+    andi a2, a2, 3
+    sll a2, a2, 7
+    addiu a2, a2, global_rspq_scratch+16
+    addiu a3, s0, -1
+    andi a3, a3, 3
+    sll a3, a3, 7
+    addiu a3, a3, global_rspq_scratch+528
+    addiu a4, s0, 0
+    andi a4, a4, 3
+    sll a4, a4, 7
+    addiu a4, a4, global_rspq_scratch+528
+    addiu a5, s0, 1
+    andi a5, a5, 3
+    sll a5, a5, 7
+    addiu a5, a5, global_rspq_scratch+528
+    addiu t0, a1, -2
+    addiu t1, a1, 2
+    addiu t2, a4, -2
+    addiu t3, a4, 2
+    addiu a6, s1, global_rspq_scratch+1024
+    srl s3, s1, 1
+    addiu s3, s3, global_rspq_scratch+1536
+    addu a7, s3, zero
+    addiu t9, zero, 3
+    ; 16 cells a turn. A neighbour in stone has the cell's own pressure
+wdp_g_cells:
+    lqv $v21[0], 16(t3)                         ; stone there?
+    lqv $v5[0], 0(t2)                           ; stone there?
+    lqv $v7[0], 0(t3)                           ; stone there?
+    lrv $v7[0], 16(t3)
+    lqv $v11[0], 0(a5)                          ; stone there?
+    lqv $v25[0], 16(a5)                         ; stone there?
+    lqv $v9[0], 0(a3)                           ; stone there?
+    lqv $v24[0], 16(a2)                         ; below
+    lqv $v0[0], 0(a1)                           ; the cell's pressure
+    lqv $v23[0], 16(a3)                         ; stone there?
+    lqv $v6[0], 0(t1)                           ; right
+    lqv $v14[0], 16(a1)                         ; the cell's pressure
+    vand $v11, $v11, $v0
+    lqv $v19[0], 16(t2)                         ; stone there?
+    vand $v9, $v9, $v0
+    lrv $v5[0], 16(t2)
+    vand $v7, $v7, $v0
+    lqv $v20[0], 16(t1)                         ; right
+    vand $v25, $v25, $v14
+    lrv $v20[0], 32(t1)
+    vand $v23, $v23, $v14
+    lrv $v21[0], 32(t3)
+    vand $v5, $v5, $v0
+    lqv $v10[0], 0(a2)                          ; below
+    vmulf $v0, $v0, $v31[2]                     ; the next picture starts from this pressure
+    lqv $v8[0], 0(a0)                           ; above
+    vor $v24, $v24, $v25
+    lqv $v22[0], 16(a0)                         ; above
+    vand $v21, $v21, $v14
+    lqv $v3[0], 128(a6)
+    vor $v10, $v10, $v11
+    lqv $v4[0], 0(t0)                           ; left
+    vor $v8, $v8, $v9
+    lrv $v6[0], 16(t1)
+    vadd $v0, $v0, $v31[3]                      ; its mean back towards 0
+    lrv $v19[0], 32(t2)
+    vor $v22, $v22, $v23
+    lqv $v18[0], 16(t0)                         ; left
+    vor $v20, $v20, $v21
+    lqv $v16[0], 16(a6)
+    vmudh $v3, $v3, $v29[1]
+    lqv $v17[0], 144(a6)
+    vmadh $v3, $v10, $v29[2]                    ; - the pressure below
+    lqv $v2[0], 0(a6)
+    vmadh $v3, $v8, $v29[1]                     ; + the pressure above
+    vand $v19, $v19, $v14
+    lrv $v4[0], 16(t0)
+    vor $v6, $v6, $v7
+    lrv $v18[0], 32(t0)
+    vmudh $v17, $v17, $v29[1]
+    lqv $v15[0], 16(a4)
+    vmadh $v17, $v24, $v29[2]                   ; - the pressure below
+    lqv $v1[0], 0(a4)
+    vmadh $v17, $v22, $v29[1]                   ; + the pressure above
+    addiu t1, t1, 32
+    vor $v18, $v18, $v19
+    addiu a1, a1, 32
+    vmudh $v16, $v16, $v29[1]
+    addiu t3, t3, 32
+    vmadh $v16, $v20, $v29[2]                   ; - the pressure right
+    addiu t2, t2, 32
+    addiu a2, a2, 32
+    vmadh $v16, $v18, $v29[1]                   ; + the pressure left
+    vor $v4, $v4, $v5
+    addiu a0, a0, 32
+    vmudh $v2, $v2, $v29[1]
+    addiu t9, t9, -1
+    vmadh $v2, $v6, $v29[2]                     ; - the pressure right
+    addiu a3, a3, 32
+    addiu a4, a4, 32
+    vmadh $v2, $v4, $v29[1]                     ; + the pressure left
+    vlt $v17, $v17, $v31[0]                     ; no faster than the advection may look back
+    addiu a5, a5, 32
+    vmulf $v14, $v14, $v31[2]                   ; the next picture starts from this pressure
+    addiu t0, t0, 32
+    vlt $v16, $v16, $v31[0]                     ; no faster than the advection may look back
+    vlt $v2, $v2, $v31[0]                       ; no faster than the advection may look back
+    vlt $v3, $v3, $v31[0]                       ; no faster than the advection may look back
+    vadd $v14, $v14, $v31[3]                    ; its mean back towards 0
+    vge $v16, $v16, $v31[1]
+    vnor $v15, $v15, $v30
+    vge $v3, $v3, $v31[1]
+    vnor $v1, $v1, $v30
+    vge $v17, $v17, $v31[1]
+    vge $v2, $v2, $v31[1]
+    vand $v14, $v14, $v15                       ; 0 in stone
+    vand $v3, $v3, $v1                          ; 0 in stone
+    vand $v17, $v17, $v15                       ; 0 in stone
+    vand $v0, $v0, $v1                          ; 0 in stone
+    sqv $v14[0], 16(a7)
+    vand $v16, $v16, $v15                       ; 0 in stone
+    sqv $v3[0], 128(a6)
+    sqv $v17[0], 144(a6)
+    vand $v2, $v2, $v1                          ; 0 in stone
+    sqv $v0[0], 0(a7)
+    sqv $v16[0], 16(a6)
+    sqv $v2[0], 0(a6)
+    addiu a6, a6, 32
+    bne t9, zero, wdp_g_cells
+    addiu a7, a7, 32
+    addiu k0, s1, global_rspq_scratch+1024
+    addu k1, s5, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+    addiu k0, s1, global_rspq_scratch+1152
+    addu k1, s7, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+    addu k0, s3, zero
+    addu k1, s4, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+    addiu s4, s4, 144
+    addiu s5, s5, 144
+    addiu s7, s7, 144
+    addiu s6, s6, 256
+    addiu s0, s0, 1
+    addiu t0, zero, 48
+    bne s0, t0, wdp_g_row
+    nop
+wdp_leave:
+    jal rspqk_dma_idle                          ; every row has landed
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure

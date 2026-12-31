@@ -1,0 +1,183 @@
+; ======================================================================
+;  wd_scene.n64 - wind over grass: what stands there, and the order in which the blades and the things are drawn
+; ======================================================================
+;  Written by wd_assets.py: wd_scene.bin (the meshes), wd_scene.pmi (where they stand).
+; ======================================================================
+
+#MESH_MOST = 64
+Global Dim mesh.i[#MESH_MOST], meshes.i, meshBase.i, meshAt.i, meshErrs.i
+Global Dim inView.i[#MESH_MOST]                     ; a piece of the ground can be seen
+Global Dim frustum.l[64]
+Global ex.d, ey.d, ez.d, ax.d, ay.d, az.d           ; the eye, the point looked at
+Global drawErrs.i
+
+; What stands on the ground: its place, its mesh; its object block is #OBJECTS + 128 x (its number + 2).
+#THINGS_MOST = 16
+Global things.i, Dim thingX.d[#THINGS_MOST], Dim thingZ.d[#THINGS_MOST], Dim thingMesh.i[#THINGS_MOST], Dim thingFar.i[#THINGS_MOST]
+Global Dim thingPart.i[#THINGS_MOST]                ; its second mesh, which moves: the tree's crown, the mill's sails; 0: none
+
+; THE PLAN of a picture's front: what is drawn after the ground, in this order. Each step is a run of rows of blades or a thing.
+#PLAN_MOST = 48
+Global Dim planThing.i[2 * #PLAN_MOST]              ; the thing's number, or -1: rows
+Global Dim planRow.i[2 * #PLAN_MOST], Dim planRows.i[2 * #PLAN_MOST]             ; the first row, how many
+Global Dim plans.i[2]
+Global Dim spanLo.i[48], Dim spanHi.i[48]           ; for every z: the first and the last x that can be seen; none: 1, 0
+Global rowAt.i, rowsUsed.i, planOf.i
+
+; Meshes from the cartridge's file, read into the blades' list, which is not in use yet.
+Procedure LoadMeshes(at.i)
+  Protected k.i, n.i, v.i, t.i, p.i, q.i, m.i = PeekL(at)
+  For k = 0 To m - 1
+    p = at + 16 + k * 16 : v = PeekL(p) : t = PeekL(p + 4) : p = at + PeekL(p + 8)
+    If meshAt + LpmMeshBytes(v, t) > meshBase + #MESH_ROOM Or meshes >= #MESH_MOST : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+    If LpmMeshBegin(meshAt, meshBase + #MESH_ROOM - meshAt, 8) = 0 : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+    For n = 0 To v - 1
+      LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), 0, 32767, 0, PeekL(p + 12), PeekW(p + 6), PeekW(p + 8))
+      p = p + 16
+    Next
+    For n = 0 To t - 1
+      LpmMeshTriangle(PeekW(p), PeekW(p + 2), PeekW(p + 4)) : p = p + 6
+    Next
+    q = LpmMeshEnd()
+    If q = 0 : meshErrs = meshErrs + 1 : ProcedureReturn : EndIf
+    mesh[meshes] = q : meshes = meshes + 1
+    meshAt = (meshAt + LpmMeshUsed() + 15) & ~15
+  Next
+EndProcedure
+
+; The height of the ground at a place inside the field: the ground's own table, straight between its corners.
+Procedure.d GroundAt(x.d, z.d)
+  Protected i.i, j.i, c.i, h.d, a.d, b.d
+  If x < 0.0 : x = 0.0 : EndIf : If x > 46.9 : x = 46.9 : EndIf
+  If z < 0.0 : z = 0.0 : EndIf : If z > 46.9 : z = 46.9 : EndIf
+  i = LpmT3dTrunc(x) : j = LpmT3dTrunc(z) : c = #CELLS + (j * 48 + i) * 8
+  h = PeekW(c) : a = PeekW(c + 2) : b = PeekW(c + 4)
+  ProcedureReturn (h + a * (x - i) + b * (z - j)) / 1024.0
+EndProcedure
+
+; Which patches of grass can be seen: the ground's triangle from a little behind the eye out to where the blades end. dx, dz: the
+; way the eye looks, across the ground, 1 long.
+Procedure Spans(dx.d, dz.d)
+  Protected z.i, i.i, j.i, a.i, b.i, c.d, x.d, lo.d, hi.d, w.d = (#REACH + 1.6) * #WIDE
+  Protected Dim px.d[4], Dim pz.d[4]
+  px[0] = ex - 0.5 - dx * 1.6 : pz[0] = ez - 0.5 - dz * 1.6
+  px[1] = ex - 0.5 + dx * #REACH - dz * w : pz[1] = ez - 0.5 + dz * #REACH + dx * w
+  px[2] = ex - 0.5 + dx * #REACH + dz * w : pz[2] = ez - 0.5 + dz * #REACH - dx * w
+  px[3] = px[0] : pz[3] = pz[0]
+  For z = 0 To 46
+    lo = 1000.0 : hi = -1000.0
+    For i = 0 To 2
+      x = pz[i] - z
+      If x >= -0.7 And x <= 0.7
+        If px[i] < lo : lo = px[i] : EndIf
+        If px[i] > hi : hi = px[i] : EndIf
+      EndIf
+      For j = 0 To 1
+        c = z : If j : c = c + 0.7 : Else : c = c - 0.7 : EndIf
+        If Bool(pz[i] < c) <> Bool(pz[i + 1] < c)
+          x = px[i] + (px[i + 1] - px[i]) * (c - pz[i]) / (pz[i + 1] - pz[i])
+          If x < lo : lo = x : EndIf
+          If x > hi : hi = x : EndIf
+        EndIf
+      Next
+    Next
+    a = 1 : b = 0
+    If hi >= 0.0 And lo <= 46.0
+      a = 0 : If lo > 0.0 : a = LpmT3dTrunc(lo) : EndIf
+      b = 46 : If hi < 46.0 : b = LpmT3dTrunc(hi) + 1 : EndIf
+    EndIf
+    spanLo[z] = a : spanHi[z] = b
+  Next
+EndProcedure
+
+; One row of patches: at z, from x on, n of them, to the right (1) or to the left (-1).
+Macro AddRow(z_, x_, n_, way_)
+  If rowsUsed < #ROWS_MOST
+    PokeL(rowAt, ((z_) << 24) | ((x_) << 16) | ((n_) << 8) | ((way_) & 255))
+    rowAt = rowAt + 8 : rowsUsed = rowsUsed + 1
+  EndIf
+EndMacro
+
+; The rows with z from a to b (b nearer to the eye), each from its two far ends to the eye's column.
+Procedure RowsAlongZ(a.i, b.i, ix.i)
+  Protected z.i = a, stp.i = 1, x.i, n.i
+  If a > b : stp = -1 : EndIf
+  Repeat
+    x = ix + 1 : If x < spanLo[z] : x = spanLo[z] : EndIf
+    n = spanHi[z] - x + 1 : If n > 0 : AddRow(z, spanHi[z], n, -1) : EndIf
+    x = ix : If x > spanHi[z] : x = spanHi[z] : EndIf
+    n = x - spanLo[z] + 1 : If n > 0 : AddRow(z, spanLo[z], n, 1) : EndIf
+    If z = b : Break : EndIf
+    z = z + stp
+  ForEver
+EndProcedure
+
+; The patches with x from a to b (b nearer to the eye), the far rows on both sides first.
+Procedure RowsAlongX(a.i, b.i, iz.i)
+  Protected z.i, s.i, p.i, q.i
+  For s = 0 To 1
+    z = 46 : If s : z = 0 : EndIf
+    Repeat
+      If s : If z > iz : Break : EndIf : ElseIf z <= iz : Break : EndIf
+      If a > b
+        p = a : If p > spanHi[z] : p = spanHi[z] : EndIf
+        q = b : If q < spanLo[z] : q = spanLo[z] : EndIf
+        If p >= q : AddRow(z, p, p - q + 1, -1) : EndIf
+      Else
+        p = a : If p < spanLo[z] : p = spanLo[z] : EndIf
+        q = b : If q > spanHi[z] : q = spanHi[z] : EndIf
+        If q >= p : AddRow(z, p, q - p + 1, 1) : EndIf
+      EndIf
+      If s : z = z + 1 : Else : z = z - 1 : EndIf
+    ForEver
+  Next
+EndProcedure
+
+Procedure PlanStep(k.i, thing.i, row.i, n.i)
+  Protected p.i = plans[k]
+  If p >= #PLAN_MOST : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf
+  planThing[k * #PLAN_MOST + p] = thing : planRow[k * #PLAN_MOST + p] = row : planRows[k * #PLAN_MOST + p] = n
+  plans[k] = p + 1
+EndProcedure
+
+; THE ORDER of the blades and the things in picture k. No blade has a depth, so everything is drawn from far to near. On a grid that
+; is simple: a patch can only be hidden by one that is nearer both across and down. The field is cut into slices across the way the eye
+; looks (the nearer of the two axes); a thing that stands in the grass ends a slice: first the slices behind it, then it, then the
+; next. dx, dz: the way the eye looks across the ground.
+Procedure Plan(k.i, dx.d, dz.d)
+  Protected alongX.i = Bool(dx * dx > dz * dz), side.i, e.i, o.i, n.i, i.i, best.i, first.i, a.i, b.i, last.i, c.d, d.d, m.d
+  Protected Dim done.i[#THINGS_MOST]
+  plans[k] = 0 : rowAt = #ROWS + k * #ROWS_BYTES : rowsUsed = 0
+  Spans(dx, dz)
+  If alongX : e = LpmT3dTrunc(ex) : o = LpmT3dTrunc(ez) : c = ex : Else : e = LpmT3dTrunc(ez) : o = LpmT3dTrunc(ex) : c = ez : EndIf
+  For side = 0 To 1                                  ; 0: beyond the eye's own row; 1: that row and before it
+    a = 46 : last = e + 1 : If side : a = 0 : last = e : EndIf
+    Repeat
+      best = -1 : m = -1.0                           ; the farthest thing on this side that is not drawn yet
+      For i = 0 To things - 1
+        If thingFar[i] = 0 And done[i] = 0
+          If alongX : d = thingX[i] - c : Else : d = thingZ[i] - c : EndIf
+          If side : d = 0.0 - d : EndIf
+          If d > m And (d > 0.0 Or side) : m = d : best = i : EndIf
+        EndIf
+      Next
+      b = last
+      If best >= 0
+        If alongX : d = thingX[best] : Else : d = thingZ[best] : EndIf
+        If side : b = LpmT3dTrunc(d + 0.5) - 1 : Else : b = LpmT3dTrunc(d + 0.5) : EndIf
+      EndIf
+      first = rowsUsed
+      If side
+        If b > last : b = last : EndIf
+        If a <= b : If alongX : RowsAlongX(a, b, o) : Else : RowsAlongZ(a, b, o) : EndIf : a = b + 1 : EndIf
+      Else
+        If b < last : b = last : EndIf
+        If a >= b : If alongX : RowsAlongX(a, b, o) : Else : RowsAlongZ(a, b, o) : EndIf : a = b - 1 : EndIf
+      EndIf
+      n = rowsUsed - first
+      If n : PlanStep(k, -1, first, n) : EndIf
+      If best < 0 : Break : EndIf
+      PlanStep(k, best, 0, 0) : done[best] = 1
+    ForEver
+  Next
+EndProcedure

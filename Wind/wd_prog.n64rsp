@@ -1,0 +1,41 @@
+; ======================================================================
+;  wd_prog.n64rsp - the RSP program of wind over grass: the 3D pipeline, the solver and the blades
+; ======================================================================
+;  ONE PROGRAM. The RSP has 4,096 bytes for instructions. The library's queue keeps the lower 1,536 for what stays and loads one
+;  SEGMENT of up to 2,560 bytes above it when a command needs it. The 3D pipeline has eight segments; this program adds five:
+;     1  the air carries its own speed along (wd_advect.n64rsp)
+;     2  the gusts, the forces, the bending of the grass (wd_force.n64rsp)
+;     3  the pressure (wd_press.n64rsp)
+;    10  the blades (wd_grass.n64rsp)
+;    12  the leaves (wd_leaves.n64rsp)
+; ======================================================================
+XIncludeFile "wd_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #WD_SEG_ADVECT) | (1 << #WD_SEG_FORCE) | (1 << #WD_SEG_PRESS) | (1 << #WD_SEG_GRASS) | (1 << #WD_SEG_LEAVES)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "wd_advect.n64rsp"
+XIncludeFile "wd_force.n64rsp"
+XIncludeFile "wd_press.n64rsp"
+XIncludeFile "wd_grass.n64rsp"
+XIncludeFile "wd_leaves.n64rsp"
+
+; (by comparisons of the numbers in wd_ids.pmi, not by a Select: this part stays in memory, and there is room for little)
+Procedure RspqCommand(id.l)
+  If id = #T3D_DRAW
+    T3dDraw()
+  ElseIf id = #WD_CMD_GRASS
+    If RspqSegment(#WD_SEG_GRASS) : WdGrass() : EndIf
+  ElseIf id = #WD_CMD_ADVECT
+    If RspqSegment(#WD_SEG_ADVECT) : WdAdvect() : EndIf
+  ElseIf id < #WD_CMD_DIFF Or id = #WD_CMD_BEND
+    If RspqSegment(#WD_SEG_FORCE) : WdForce() : EndIf
+  ElseIf id < #WD_CMD_LAST
+    If RspqSegment(#WD_SEG_PRESS) : WdPress() : EndIf
+  Else                                               ; #WD_CMD_LEAVES: the CPU sends no other number
+    If RspqSegment(#WD_SEG_LEAVES) : WdLeaves() : EndIf
+  EndIf
+EndProcedure
+
+LpmRspqKernel()

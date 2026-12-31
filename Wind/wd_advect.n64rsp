@@ -1,0 +1,232 @@
+; ======================================================================
+;  wd_advect.n64rsp - wind over grass, segment 1: the air carries its own speed along
+; ======================================================================
+;  The method is Jos Stam's, "Stable Fluids", 1999: look back along the flow for what moves, then take the divergence out with a
+;  pressure. This is an independent implementation in PureMetal; the solver is the one of the demo FluidSmoke, without its ink,
+;  made smaller and opened at its edges.
+;
+;  WdAdvect: #WD_CMD_ADVECT, U0, V0 -> U1, V1: 48 x 48 cells in 18 tiles of 16 x 8. RspqArg(0) is the parameter block (wd_ids.pmi).
+;  RspqArg(0) = 0: a STAMP instead: the RCP's clock and DPC_END, how far the RDP has been given commands, go to the 8 bytes at
+;  RspqArg(1).
+;  Every cell asks where its air was one picture ago, and takes the mixture of the four cells round that place. The place lies up
+;  to 3.9 cells away, so a tile needs a window with a margin of 4 cells round it: 24 x 16. What lies outside the field is the wind
+;  from outside, which the last command of a picture writes round it (wd_press.n64rsp).
+;  THE VECTOR UNIT works out eight places at once. It cannot fetch from eight places at once: the scalar unit loads the four
+;  neighbours element by element, while the vector unit mixes the group before. That is why the loop is turned: the first turn stores
+;  nothing of use, the last one loads nothing of use.
+;  THE ORDER of the instructions inside the loops is the pipeline's, not the reader's: the two units take one instruction each
+;  a cycle when neither waits for the other. A comment goes with its instruction.
+; ======================================================================
+#RSP_SEGMENT_WdAdvect = #WD_SEG_ADVECT
+ProcedureNaked WdAdvect()
+  ASM
+    lw v0, global_rspqarg+0(zero)
+    mfc0 t0, $12                                ; DPC_CLOCK
+    mfc0 t1, $9                                 ; DPC_END
+    bne v0, zero, wda_work
+    lw k1, global_rspqarg+4(zero)               ; (slot)
+    sw t0, global_rspqarg+0(zero)
+    sw t1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out                             ; it returns to our caller
+    addiu v0, zero, 7                           ; (slot)
+wda_work:
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu k0, zero, global_rspq_scratch+2224    ; the constants and, at + 160, the parameter block (wd_ids.pmi)
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 287
+    addiu t0, zero, global_rspq_scratch+2224
+    lqv $v31[0], 0(t0)                          ; 16, 48, 2, 1, 32, -384, 65535, -
+    vxor $v30, $v30, $v30                       ; 0
+    lqv $v26[0], 16(t0)                         ; eight times one half of 65,536
+    addiu t1, zero, global_rspq_scratch+208     ; a tile's first cell inside the window
+    lqv $v29[0], 32(t0)                         ; 0, 2 .. 14
+    mtc2 t1, $v28[0]
+    nop
+    vadd $v29, $v29, $v28[0]                    ; the addresses of a tile's first eight cells
+    addu s0, zero, zero                         ; s0: the tile's first cell, bytes from cell (0, 0)
+    addiu s3, zero, 6                           ; 6 rows of tiles
+wda_v_row:
+    addiu s2, zero, 3                           ; 3 tiles across
+wda_v_tile:
+    lw k1, global_rspq_scratch+2384(zero)       ; the window of U round the tile: 24 x 16 cells from 4 to the left and 4 above
+    addiu k0, zero, global_rspq_scratch+8
+    addu k1, k1, s0
+    addiu k1, k1, -584
+    lui v0, 0x0600
+    jal rspqk_dma_in_async
+    ori v0, v0, 0xF02F
+    lw k1, global_rspq_scratch+2388(zero)       ; the tile's own V, 16 x 8 cells
+    addiu k0, zero, global_rspq_scratch+1824
+    addu k1, k1, s0
+    lui v0, 0x0700
+    jal rspqk_dma_in
+    ori v0, v0, 0x701F
+    ; where each of the 128 cells' air came from: 16 cells a turn, 8 turns
+    addiu t0, zero, global_rspq_scratch+208     ; the tile's own U inside the window
+    addiu t1, zero, global_rspq_scratch+1824    ; V
+    addiu t2, zero, global_rspq_scratch+784     ; the addresses; the fractions 256 and 512 bytes on
+    addiu a4, zero, 8
+    vadd $v27, $v29, $v31[0]                    ; the next eight's
+wda_v_trace:
+    lqv $v11[0], 16(t1)
+    lqv $v1[0], 0(t1)                           ; v
+    lqv $v10[0], 16(t0)
+    lqv $v0[0], 0(t0)                           ; u
+    vsub $v11, $v30, $v11                       ; - v
+    vsub $v1, $v30, $v1                         ; - v
+    addiu t0, t0, 48
+    vsub $v10, $v30, $v10                       ; - u
+    addiu a4, a4, -1
+    addiu t1, t1, 32
+    vsub $v0, $v30, $v0                         ; - u
+    vmudm $v15, $v11, $v31[0]
+    vmudm $v13, $v10, $v31[0]                   ; whole cells across, rounded down
+    vmudm $v5, $v1, $v31[0]
+    vmudm $v3, $v0, $v31[0]                     ; whole cells across, rounded down
+    vmudh $v16, $v15, $v31[1]                   ; rows x 48
+    vmadh $v16, $v13, $v31[2]                   ; + cells x 2
+    vmadh $v16, $v27, $v31[3]                   ; + this cell's own address
+    vmudn $v14, $v11, $v31[0]
+    vmudh $v6, $v5, $v31[1]                     ; rows x 48
+    vmadh $v6, $v3, $v31[2]                     ; + cells x 2
+    sqv $v16[0], 16(t2)
+    sqv $v14[0], 528(t2)
+    vmadh $v6, $v29, $v31[3]                    ; + this cell's own address
+    vmudn $v4, $v1, $v31[0]
+    vmudn $v12, $v10, $v31[0]                   ; fx: the low 12 bits, as 16
+    vmudn $v2, $v0, $v31[0]                     ; fx: the low 12 bits, as 16
+    sqv $v6[0], 0(t2)
+    sqv $v4[0], 512(t2)
+    vadd $v27, $v27, $v31[1]
+    sqv $v12[0], 272(t2)
+    vadd $v29, $v29, $v31[1]                    ; a row on
+    sqv $v2[0], 256(t2)
+    bne a4, zero, wda_v_trace
+    addiu t2, t2, 32
+    vadd $v29, $v29, $v31[5]                    ; back to the first row, for the next tile
+    jal wda_gather_vel                          ; U's new values
+    addiu t3, zero, global_rspq_scratch+1552    ; (16 bytes early: the loop stores a turn late)
+    lw k1, global_rspq_scratch+2392(zero)
+    addiu k0, zero, global_rspq_scratch+1568
+    addu k1, k1, s0
+    lui v0, 0x0700
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x701F
+    lw k1, global_rspq_scratch+2388(zero)       ; the window of V
+    addiu k0, zero, global_rspq_scratch+8
+    addu k1, k1, s0
+    addiu k1, k1, -584
+    lui v0, 0x0600
+    jal rspqk_dma_in
+    ori v0, v0, 0xF02F
+    jal wda_gather_vel
+    addiu t3, zero, global_rspq_scratch+1808
+    lw k1, global_rspq_scratch+2396(zero)
+    addiu k0, zero, global_rspq_scratch+1824
+    addu k1, k1, s0
+    lui v0, 0x0700
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x701F
+    addiu s2, s2, -1
+    bne s2, zero, wda_v_tile
+    addiu s0, s0, 32
+    addiu s3, s3, -1
+    bne s3, zero, wda_v_row
+    addiu s0, s0, 1056                          ; 8 rows of 144 bytes less the 96 done
+    j wda_leave
+    nop
+    ; eight cells a turn: each the mixture of the four cells round the place it came from. In exact numbers
+    ; a + fx (b - a) + fy (c - a) + fx fy (a - b - c + d). The sum of one group is made while the next one's 32
+    ; cells are fetched, so there are 17 turns: the first stores nothing of use (16 bytes nobody reads), the last
+    ; fetches nothing of use
+wda_gather_vel:
+    addiu t2, zero, global_rspq_scratch+784
+    addiu t9, zero, 17
+wda_gv_loop:
+    vsub $v7, $v1, $v0                          ; b - a
+    lhu a0, 0(t2)                               ; the eight cells' addresses
+    vsub $v8, $v2, $v0                          ; c - a
+    lhu a1, 2(t2)
+    vsub $v9, $v3, $v2
+    lhu a2, 4(t2)
+    lsv $v1[0], 2(a0)
+    vmudl $v6, $v4, $v5                         ; fx fy
+    lsv $v2[0], 48(a0)
+    lsv $v3[0], 50(a0)
+    vsub $v9, $v9, $v7                          ; (d - c) - (b - a)
+    vmudl $v10, $v26, $v31[6]                   ; one half, so that the result is rounded
+    lsv $v1[2], 2(a1)
+    vmadh $v10, $v0, $v31[3]                    ; a
+    lsv $v0[0], 0(a0)                           ; a, b, c, d: the four cells round each
+    lsv $v0[2], 0(a1)
+    vmadm $v10, $v7, $v4                        ; + fx (b - a)
+    lsv $v2[2], 48(a1)
+    vmadm $v10, $v8, $v5                        ; + fy (c - a)
+    lsv $v3[2], 50(a1)
+    vmadm $v10, $v9, $v6                        ; + fx fy ((d - c) - (b - a))
+    lsv $v0[4], 0(a2)
+    lsv $v1[4], 2(a2)
+    lsv $v2[4], 48(a2)
+    lsv $v3[4], 50(a2)
+    lhu a3, 6(t2)
+    lhu a4, 8(t2)
+    lhu a5, 10(t2)
+    lsv $v0[6], 0(a3)
+    lsv $v1[6], 2(a3)
+    lsv $v2[6], 48(a3)
+    lsv $v3[6], 50(a3)
+    lsv $v0[8], 0(a4)
+    lsv $v1[8], 2(a4)
+    lsv $v2[8], 48(a4)
+    lsv $v3[8], 50(a4)
+    lsv $v0[10], 0(a5)
+    lsv $v1[10], 2(a5)
+    lsv $v2[10], 48(a5)
+    lsv $v3[10], 50(a5)
+    lhu a6, 12(t2)
+    lqv $v4[0], 256(t2)                         ; fx
+    lqv $v5[0], 512(t2)                         ; fy
+    lsv $v0[12], 0(a6)
+    lsv $v1[12], 2(a6)
+    lsv $v2[12], 48(a6)
+    lsv $v3[12], 50(a6)
+    lhu a7, 14(t2)
+    addiu t2, t2, 16
+    addiu t9, t9, -1
+    sqv $v10[0], 0(t3)                          ; the group before this one
+    lsv $v1[14], 2(a7)
+    lsv $v2[14], 48(a7)
+    lsv $v3[14], 50(a7)
+    addiu t3, t3, 16
+    bne t9, zero, wda_gv_loop
+    lsv $v0[14], 0(a7)
+    jr ra
+    nop
+wda_leave:
+    jal rspqk_dma_idle                          ; every row has landed
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure

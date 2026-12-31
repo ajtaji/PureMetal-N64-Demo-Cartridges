@@ -1,0 +1,14 @@
+; Written by wd_assets.py: what stands in the grass, x and z in hundredths of a unit: the stones, the tree, the mill.
+#STONES = 7
+DataSection
+standing:
+  Data.l 3314, 2186
+  Data.l 2991, 2647
+  Data.l 2550, 2702
+  Data.l 2125, 2332
+  Data.l 2138, 1838
+  Data.l 2614, 1486
+  Data.l 3161, 1685
+  Data.l 1300, 3400
+  Data.l 3800, 3400
+EndDataSection

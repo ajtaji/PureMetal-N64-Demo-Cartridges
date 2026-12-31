@@ -1,0 +1,941 @@
+; ======================================================================
+;  wind.n64 - PureMetal tech demo: wind over grass (Nintendo 64)
+; ======================================================================
+;  WHAT IT IS. A meadow on a hill with standing stones, and one wind for all of it: a fluid solver on the RSP, 48 x 48 cells, one a unit of
+;  ground, with the stones, the tree and the mill as obstacles. Gusts come in at the windward edge, part round the stones and leave whirls behind them.
+;  Near the camera the grass stands in blades, some thousands of them, each one triangle that the RSP bends by the wind at its place;
+;  farther off the ground's texture takes the wind's colour, so that the waves run on.
+;  THE METHOD of the wind is Jos Stam's, "Stable Fluids", 1999. The code is this demo's own.
+;
+;  HOW IT WORKS, for every picture:
+;    1. the RSP transforms the sky, the ground and what stands far off; the RDP draws them, with depth
+;    2. the RSP works out the wind (wd_advect, wd_force, wd_press) and how it bends the grass, and makes the ground's texture of it
+;    3. the RSP writes the blades (wd_grass), far to near, patch by patch in the order the CPU has laid down (wd_scene.n64, Plan); what
+;       stands in the grass is drawn between them. The blades have no depth: a test of it would cost the RDP more than the blades do
+;  The next picture is prepared by the CPU while the RSP and the RDP draw the present one.
+;  Behind everything come the leaves (wd_leaves): the RSP carries 256 of them along the same wind and hands the RDP a rectangle each.
+;  THE CONTROLLER. Stick: the wind's direction and strength. B: a gust. A, Z: the next view. L, R: fewer blades, more. C: turn, walk.
+;  Start: the tour from its start. Ten seconds without a hand on it, and the tour goes on.
+;  THE LOAD. One controller follows the whole picture's time, CPU and RDP together (Load): it moves how thick the grass stands.
+;
+;  THE MEMORY MAP (4 MB are enough; $A addresses are the uncached view, $8 the cached one)
+;    $80000400  the program, its variables, then the stack: below $80200000                          the compiler's
+;               (the meshes, 160 KB, are among its variables)
+;    $A0200000  three pictures of 320 x 240 x 16, 460,800 bytes      written by the RDP, read by the VI
+;    $A0271000  the field's file: mask, ground's table, pattern of blades, ground's texture, 34,944 bytes     from the cartridge
+;    $A027A000  the solver's seven fields, 8 KB each; $A0288000 the grass's lean and speed, 18 KB             the RSP's
+;    $A028D800  the ground's texture made of the wind, 2 x 2,560 bytes        written by the RSP, read by the RDP
+;    $A028EC00  the solver's numbers; $A028EE80 the blades' list's state; $A028EF00 the RSP's stamps; $A028F000 the blades' block:
+;               one for each of two pictures; $A0290800 the rows of patches, 2 x 4 KB                 written by the CPU, read by the RSP
+;    $A0293000  the blades' RDP list, 393,216 bytes, to $A02F3000    written by the RSP, read by the RDP
+;    $A02F3000  the 3D pipeline's two frame blocks; $A02F4000 its object blocks
+;    $A0300000  the Z buffer, 153,600 bytes, to $A0325800            the RDP's
+;    $A0326000  the 3D pipeline's work buffer, 64 KB                 the RSP's
+;    $A0336000  the 3D pipeline's two RDP lists, 2 x 192 KB          written by the RSP, read by the RDP
+;    $A03B0000  THE RESULT WORDS, 256 bytes                          written by the CPU
+;    $A03B1000  the RSP program as it came from the cartridge, below $A03C0000
+;    $A03C0000  the library's own memory, to $A0400000
+;
+;  THE RESULT WORDS at $A03B0000, 32 bits each, written after every picture of the round. Times in microseconds:
+;    +00 "RUN " during the round; then "WIND" when every step ran, "FAIL" when one was refused (then + 04 says which: a bit for each step that ran)
+;    +04 the steps that ran                +08 LpmRdpErrors       +0C LpmRdpDropped      +10 LpmT3dError
+;    +14 meshes refused << 8 | LpmMeshError                       +18 LpmFontError       +1C this program's own count of things refused
+;    +20 the round's pictures              +24 LATE: made in more than their two fields  +28 LATE: shown for more than two fields
+;    +2C shown for more than three         +30 fields the round took  +34 pictures made in more than 30 ms  +38 pictures whose list was full
+;    +3C the CPU's time a picture, average, +40 most              +44 the drawing's (to the RDP's last pixel), average, +48 most
+;    +4C the whole picture's (until the CPU and the RDP are done), average, +50 most
+;    +54 the longest picture's number, +58 its view, +5C its part of the tour, +60 its CPU time, +64 its drawing, +68 its blades
+;    +6C blades a picture, average, +70 least, +74 most           +78 most bytes a picture of the blades' list, +7C of so many
+;    +80 most bytes a picture of the 3D pipeline's list, +84 of so many        +88 the solver's time, average, +8C most
+;    +90 the pace, fields a picture        +94 the meshes' bytes     +98 the leaves         +9C the leaves' command, most (it waits for the RDP)
+;    +A0 how thick the grass stood, average, +A4 least, +A8 pictures at the controller's lowest step, +AC pictures below #THICK_DESIGN,
+;    +B0 pictures with grass (the arrows' view has none)
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "wd_ids.pmi"
+XIncludeFile "wd_scene.pmi"
+
+ASM
+  .rspfile "wd_prog.n64rsp"               ; cartridge file 0
+  .cartfile "wd_small.pmft"               ; 1: Lato 11
+  .cartfile "wd_title.pmft"               ; 2: Lato 14
+  .cartfile "wd_field.bin"                ; 3: the mask, the ground's table, the blades' pattern, the ground's texture
+  .cartfile "wd_scene.bin"                ; 4: the meshes
+  .cartfile "wd_leaves.bin"               ; 5: the leaves
+EndASM
+
+#PICTURES = $A0200000 : #PICTURES_END = $A0271000
+#FIELDFILE = $A0271000 : #FIELDFILE_BYTES = $8880
+#MASK = #FIELDFILE + 256                  ; the mask's row 0
+#CELLS = #FIELDFILE + 13056               ; the ground's table
+#PATTERN = #FIELDFILE + 31488             ; a blades' block without its numbers
+#DETAIL = #FIELDFILE + 33920              ; the ground's texture
+#FIELDS = $A027A000                       ; the solver's seven fields, $2000 each
+#FIRST = $250                             ; from a field's start to its cell (0, 0)
+#LEAN = $A0288000                         ; the grass's lean and its speed, four fields of $1200 / 4 .. see wd_ids.pmi
+#GROUND = $A028D800                       ; the ground's texture made of the wind, 48 x 48 x 8, a picture: $A00
+#BLOCKS = $A028EC00                       ; the solver's numbers, a picture: $140
+#STATE = $A028EE80                        ; the blades' list's state, a picture: $40
+#STAMPS = $A028EF00                       ; times and places the RSP writes, a picture: $80
+#GRASS = $A028F000                        ; the blades' block, a picture: $A00
+#ROWS = $A0290800 : #ROWS_BYTES = $1000 : #ROWS_MOST = 512                 ; the rows of patches, a picture
+#BLADES = $A0293000 : #BLADES_BYTES = $60000
+#FRAMES = $A02F3000                       ; a picture: $400
+#OBJECTS = $A02F4000                      ; 128 bytes each: 0, 1 the sky's, a picture; 2 the ground's; from 3 on the things'
+#PARTS = 20                               ; from here on the crown's and the sails', a picture: two
+#LEAFFILE = $A02F5000 : #LEAFFILE_BYTES = 3504
+#LEAVES = #LEAFFILE + 256                 ; 96 bytes for eight leaves
+#LEAFBLOCKS = $A02F6000                   ; the leaves' numbers, a picture: $100
+#LEAFLIST = $A02F6400                     ; their RDP list, 32 bytes a leaf and 24
+#STILL = $A02F9000                        ; a field of grass that stands upright, $2400 bytes, and the ground's texture for it
+#ZBUFFER = $A0300000
+#WORK = $A0326000 : #WORK_ROOM = $10000
+#LISTS = $A0336000 : #LISTS_ROOM = $60000
+#MESH_ROOM = 163840
+#OUT = $A03B0000
+#PROG = $A03B1000
+#POOL2 = $A0600000 : #POOL2_END = $A07FF000  ; the display library's second pool: named, never used at this size
+#CLOCK = $A4100010                        ; DPC_CLOCK: 62.5 MHz, 24 bits
+
+#P = 0                                    ; matrix slots: the projection, the view, a model
+#V = 1
+#M = 3
+#FOV = 60.0                               ; degrees up and down
+#FOCAL = 207.846                          ; 120 / tan 30: how large a unit is at distance 1
+#NEAR = 0.5
+#FAR = 190.0
+#HAZE0 = 6.0 : #HAZE1 = 106.0             ; the haze: from here to there
+#REACH = 16.0                             ; how far off blades grow
+#WIDE = 0.816                             ; half the picture's width at distance 1, and 6 hundredths more
+#PACE = 2                                 ; fields every picture stays
+#ALONE = 600 / #PACE                      ; pictures without a hand on the controller before the tour goes on: ten seconds
+#CARD = 360 / #PACE                       ; pictures a page of the title card stays: six seconds
+#ALL_STEPS = 127
+#LAND = 1 + #STONES + 4                   ; the ground's first mesh: before it the sky, the stones, trunk, mill, crown, sails
+#STOP = 9                                 ; numbers a stop of the tour has
+; THE LOAD, microseconds of a whole picture; two fields are 33,366. What moves is how thick the grass stands.
+#TIME_OVER = 29000                        ; more: a lot fewer blades
+#TIME_HIGH = 27000                        ; more: fewer
+#TIME_LOW = 25000                         ; less: more
+#THICK_LEAST = 24
+#THICK_MOST = 220
+#THICK_START = 90
+#THICK_DESIGN = 72                        ; how thick the grass should stand at least: pictures with less are counted
+#TEXT = 42 : #FOOT = 210                  ; the title card's text: from here, to here
+#LIST_HIGH = #BLADES_BYTES * 78 / 100     ; bytes of blades: more than this, and the grass stands less thick; the mark is 90
+#GROUPS = 32                              ; leaves, eight at a time
+#GUSTS = 8                                ; gusts at a time
+#GUST = 6                                 ; numbers of one: x, z, radius, speed across and down, pictures left
+
+Global rq.i, small.i, title.i, steps.i
+Global Dim fontA.q[3072], Dim fontB.q[4096]
+Global Dim fence.i[2]
+Global view.i, s_view.i, legAt.i, leg.i, tourAt.i, byHand.i, idle.i, held.i
+Global windA.d, windV.d = 0.17, windX.d, windZ.d    ; the wind outside: where to (degrees; 0 along x), cells a picture; the same as two parts
+Global Dim gust.d[#GUSTS * #GUST], nextGust.i, seed.i = 12345
+Global Dim gustNow.i[2 * #GUSTS * 3], Dim gustN.i[2]          ; a picture's gust commands: window, place, 128 / radius | speed
+Global Dim cardA.q[2048], Dim cardB.q[2048]         ; the title card's texts, laid out
+Global Dim thickOf.i[4], chosen.i, Dim thickIn.i[2], t_thick.i, t_thickLeast.i = 99999, t_lowest.i, t_thin.i, t_grass.i
+Global thick.i = #THICK_START, most.i = #THICK_MOST ; how thick the grass stands; the player's most
+Global made.i, picture.i, sent.i, s_round.i, n_round.i
+Global startAt.i, drawnAt.i, cpuDone.i, waited.i
+Global cpuUs.i, drawUs.i, wholeUs.i, late.i, tooLate.i, slow.i, twoFields.i, grown.i, listBytes.i, meshBytes.i, solverUs.i, frontUs.i, bufferBytes.i
+Global t_pictures.i, t_cpu.i, t_cpuMost.i, t_draw.i, t_drawMost.i, t_whole.i, t_wholeMost.i, t_blades.i, t_bladesMost.i, t_bladesLeast.i = 99999
+Global t_list.i, t_mesh.i, t_solver.i, t_solverMost.i, t_longest.i, t_longView.i, t_longCpu.i, t_longDraw.i, t_longBlades.i, t_longLeg.i, t_over30.i
+Global Dim lookX.d[2], Dim lookZ.d[2]               ; the way the eye looks across the ground, a picture
+Global Dim viewOf.i[2], leafUs.i, t_leaf.i, turn.d, turning.d, crownX.d, crownZ.d, tree.i, mill.i
+Global t_full.i, t_end.i, t_done.i, t_fields.i, s_leg.i, n_leg.i
+
+Global Dim meshRam.q[(#MESH_ROOM + 16) / 8]
+XIncludeFile "wd_scene.n64"
+
+; A step of the setting up: its bit when it ran.
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached a SYNC_FULL. A picture's last one ends it.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+EndProcedure
+
+Procedure.i Us(ticks.i)
+  ProcedureReturn (ticks & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; Microseconds between two readings of the RCP's clock.
+Procedure.i Clocks(a.i, b.i)
+  ProcedureReturn ((b - a) & $FFFFFF) * 2 / 125
+EndProcedure
+
+; Cartridge file n copied to at (an uncached address). Its length, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = LpmCartFileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(LpmCartFile(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+; A number from 0 up to 1.
+Procedure.d Chance()
+  seed = (seed * 1103515245 + 12345) & $7FFFFFFF
+  ProcedureReturn ((seed >> 8) & $FFFF) / 65536.0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE WIND
+; ----------------------------------------------------------------------
+
+; Everything the solver writes, cleared; what of its numbers stays the same, for both pictures.
+Procedure SolverStart()
+  Protected k.i, n.i, b.i, w.i
+  For k = #FIELDS To #BLOCKS - 8 Step 8 : PokeQ(k, 0) : Next
+  For n = 0 To 1
+    b = #BLOCKS + n * $140 : w = b + #WD_WORDS
+    For k = 0 To 79 : PokeW(b + k * 2, PeekW(?constants + k * 2)) : Next
+    For k = 0 To 6 : PokeL(w + k * 4, (#FIELDS + k * $2000 + #FIRST) & $7FFFFF) : Next
+    PokeL(w + 28, #MASK & $7FFFFF) : PokeL(w + 32, #LEAN & $7FFFFF) : PokeL(w + 36, $1200)
+    PokeL(w + 40, 0) : PokeL(w + 44, 0) : PokeL(w + 48, 8) : PokeL(w + 52, (#GROUND + n * $A00) & $7FFFFF)
+    For k = 0 To 15 : PokeW(w + 64 + k * 2, PeekW(?forces + k * 2)) : Next
+    For k = 0 To 7 : PokeW(w + 96 + k * 2, PeekW(?springs + k * 2)) : Next
+  Next
+EndProcedure
+
+; A gust begins at (x, z): r cells in radius, speed v towards the angle a, for so many pictures.
+Procedure NewGust(x.d, z.d, r.d, a.d, v.d, life.d)
+  Protected k.i, n.i
+  For k = 0 To #GUSTS - 1
+    If gust[k * #GUST + 5] <= 0.0
+      LpmT3dSinCos(a)
+      n = k * #GUST
+      gust[n] = x : gust[n + 1] = z : gust[n + 2] = r : gust[n + 3] = lpm_t3d_cos * v : gust[n + 4] = lpm_t3d_sin * v : gust[n + 5] = life
+      ProcedureReturn
+    EndIf
+  Next
+EndProcedure
+
+; A gust at the windward edge: somewhere along the line across the wind through the point 23 cells upwind of the middle.
+Procedure EdgeGust(strong.d)
+  Protected a.d = LpmT3dRad(windA), s.d, x.d, z.d, k.d
+  LpmT3dSinCos(a)
+  s = (Chance() - 0.5) * 40.0 : k = 21.0
+  x = 24.0 - lpm_t3d_cos * k - lpm_t3d_sin * s : z = 24.0 - lpm_t3d_sin * k + lpm_t3d_cos * s
+  If x < 2.0 : x = 2.0 : EndIf : If x > 45.0 : x = 45.0 : EndIf
+  If z < 2.0 : z = 2.0 : EndIf : If z > 45.0 : z = 45.0 : EndIf
+  NewGust(x, z, 3.0 + Chance() * 2.5, a + (Chance() - 0.5) * 0.5, strong * (0.42 + Chance() * 0.2), 14.0 + Chance() * 12.0)
+EndProcedure
+
+; What the solver takes for picture k: the wind outside, and the gusts, which move with their own speed while they blow.
+Procedure Wind(k.i)
+  Protected w.i = #BLOCKS + k * $140 + #WD_WORDS, a.i, b.i, i.i, n.i, g.i, x.i, z.i, u.i, v.i, strong.d = windV / 0.17
+  LpmT3dSinCos(LpmT3dRad(windA)) : windX = lpm_t3d_cos * windV : windZ = lpm_t3d_sin * windV
+  a = LpmT3dTrunc(windX * 4096.0) : b = LpmT3dTrunc(windZ * 4096.0)
+  PokeW(w + 56, a & $FFFF) : PokeW(w + 58, b & $FFFF)
+  PokeW(w + 64, (a * 15 / 1000) & $FFFF) : PokeW(w + 66, (b * 15 / 1000) & $FFFF)       ; of the wind outside, what the field loses: 1.5 hundredths
+  nextGust = nextGust - 1
+  If nextGust <= 0 : EdgeGust(strong) : nextGust = 14 + LpmT3dTrunc(Chance() * 14.0) : EndIf
+  For i = 0 To #GUSTS - 1
+    g = i * #GUST
+    If gust[g + 5] > 0.0
+      x = LpmT3dTrunc(gust[g]) - 7 : If x < 0 : x = 0 : EndIf : If x > 32 : x = 32 : EndIf : x = x & ~3
+      z = LpmT3dTrunc(gust[g + 1]) - 7 : If z < 0 : z = 0 : EndIf : If z > 32 : z = 32 : EndIf
+      u = LpmT3dTrunc(gust[g + 3] * 4096.0) : v = LpmT3dTrunc(gust[g + 4] * 4096.0)
+      a = (k * #GUSTS + n) * 3
+      gustNow[a] = ((z * 144 + x * 2) << 8) | LpmT3dTrunc(128.0 / gust[g + 2])
+      gustNow[a + 1] = (LpmT3dTrunc((gust[g] - x) * 64.0) << 16) | (LpmT3dTrunc((gust[g + 1] - z) * 64.0) & $FFFF)
+      gustNow[a + 2] = ((u & $FFFF) << 16) | (v & $FFFF)
+      n = n + 1
+      gust[g] = gust[g] + gust[g + 3] : gust[g + 1] = gust[g + 1] + gust[g + 4] : gust[g + 5] = gust[g + 5] - 1.0
+      If gust[g] < 1.0 Or gust[g] > 46.0 Or gust[g + 1] < 1.0 Or gust[g + 1] > 46.0 : gust[g + 5] = 0.0 : EndIf
+    EndIf
+  Next
+  gustN[k] = n
+EndProcedure
+
+; The time and how far the RDP has been given commands, to place n of picture k, when the RSP comes to it.
+Procedure Stamp(k.i, n.i)
+  LpmRspqCmd7(rq, #WD_CMD_ADVECT, 0, (#STAMPS + k * $80 + n * 8) & $7FFFFF, 0, 0, 0, 0, 0)
+EndProcedure
+
+; One picture of the wind: the RSP's commands.
+Procedure SolveSend(k.i)
+  Protected b.i = (#BLOCKS + k * $140) & $7FFFFF, n.i, a.i
+  Stamp(k, 0)
+  LpmRspqCmd(rq, #WD_CMD_ADVECT, b, 0, 0)
+  For n = 0 To gustN[k] - 1
+    a = (k * #GUSTS + n) * 3
+    LpmRspqCmd7(rq, #WD_CMD_GUST, b, gustNow[a] >> 8, gustNow[a + 1], gustNow[a] & 255, gustNow[a + 2], 0, 0)
+  Next
+  LpmRspqCmd(rq, #WD_CMD_DIFF, b, 0, 0)
+  LpmRspqCmd(rq, #WD_CMD_FORCE, b, 0, 0)
+  LpmRspqCmd(rq, #WD_CMD_DIFF, b, 1, 0)
+  LpmRspqCmd(rq, #WD_CMD_RELAX, b, 0, 0)
+  LpmRspqCmd(rq, #WD_CMD_FLOW, b, 0, 0)
+  LpmRspqCmd(rq, #WD_CMD_BEND, b, 0, 0)
+  Stamp(k, 1)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE BLADES
+; ----------------------------------------------------------------------
+
+Macro Axis(at_, c_)
+  PokeW(at_, LpmT3dTrunc(LpmT3dM(#V, 0, c_) * 32767.0) & $FFFF)
+  PokeW((at_) + 2, (0 - LpmT3dTrunc(LpmT3dM(#V, 1, c_) * 32767.0)) & $FFFF)
+  PokeW((at_) + 4, (0 - LpmT3dTrunc(LpmT3dM(#V, 2, c_) * 32767.0)) & $FFFF)
+EndMacro
+
+; The numbers of the blades' block for picture k (wd_grass.n64rsp lists them): the eye, the time, how many blades at which depth.
+Procedure BladeNumbers(k.i)
+  Protected p.i = #GRASS + k * $A00 + 2208, n.i, v.i
+  Axis(p, 0) : Axis(p + 16, 1) : Axis(p + 32, 2)
+  PokeL(p + 144, LpmT3dTrunc(ex * 1024.0)) : PokeL(p + 148, LpmT3dTrunc(ey * 1024.0)) : PokeL(p + 152, LpmT3dTrunc(ez * 1024.0))
+  PokeL(p + 156, (made * 2949) & $FFFF)
+  For n = 0 To 63                                    ; at (2 n + 1) / 8 units: 16ths of a group of eight; none beyond #REACH
+    v = thick * 16 / (2 * n + 1) : If v > 96 : v = 96 : EndIf
+    If n > 53 : v = v * (127 - 2 * n) / 20 : EndIf
+    PokeB(p + 160 + n, v)
+  Next
+EndProcedure
+
+Procedure BladesStart()
+  Protected k.i, n.i, p.i
+  For k = 0 To 1
+    For n = 0 To 2424 Step 8 : PokeQ(#GRASS + k * $A00 + n, PeekQ(#PATTERN + n)) : Next
+    p = #GRASS + k * $A00 + 2208
+    For n = 0 To 47 : PokeW(p + 48 + n * 2, PeekW(?bladeTable + n * 2)) : Next
+  Next
+EndProcedure
+
+; A run of rows of picture k. The mode is set and handed to the RDP before the RSP hands it its own list.
+Procedure Blades(k.i, first.i, n.i)
+  Protected lean.i = #LEAN
+  If s_view = 3 : lean = #STILL : EndIf
+  LpmRdpModeShade()
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpAntialias(#LPM_AA_REDUCED)                   ; every pixel a blade touches, not only those whose middle it covers
+  LpmRspqRdpFlush(rq)
+  LpmRspqCmd7(rq, #WD_CMD_GRASS, (#GRASS + k * $A00) & $7FFFFF, n, (#ROWS + k * #ROWS_BYTES + first * 8) & $7FFFFF, 0, (#STATE + k * $40) & $7FFFFF, #CELLS & $7FFFFF, lean & $7FFFFF)
+  LpmRdpSyncPipe()
+  LpmRdpForget()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LEAVES, THE MILL, THE TREE, THE ARROWS
+; ----------------------------------------------------------------------
+
+; The wind at a cell, as the RSP left it last: across (0) or down the field (1), cells a picture.
+Procedure.d WindAt(x.i, z.i, way.i)
+  ProcedureReturn PeekW(#FIELDS + way * $2000 + #FIRST + z * 144 + x * 2) / 4096.0
+EndProcedure
+
+Procedure LeavesStart()
+  Protected k.i, n.i
+  For k = 0 To 1
+    For n = 0 To 168 Step 8 : PokeQ(#LEAFBLOCKS + k * $100 + n, PeekQ(#LEAVES + 3072 + n)) : Next
+  Next
+  For n = 0 To $23F8 Step 8 : PokeQ(#STILL + n, 0) : Next
+  For n = $2400 To $2CF8 Step 8 : PokeQ(#STILL + n, $4C4C4C4C4C4C4C4C) : Next
+EndProcedure
+
+; The eye's numbers in the leaves' block of picture k. They are drawn a little higher than they are: the grass bears them.
+Procedure LeafNumbers(k.i)
+  Protected p.i = #LEAFBLOCKS + k * $100
+  Axis(p + 16, 0) : Axis(p + 32, 1) : Axis(p + 48, 2)
+  PokeW(p + 64, LpmT3dTrunc((ex - 24.0) * 512.0) & $FFFF) : PokeW(p + 66, LpmT3dTrunc((ey - 0.35) * 512.0) & $FFFF) : PokeW(p + 68, LpmT3dTrunc((ez - 24.0) * 512.0) & $FFFF)
+EndProcedure
+
+; The leaves of picture k, over everything: the RDP tests their depth and cuts them out by the texture's alpha.
+Procedure Leaves(k.i)
+  Protected h.i
+  LpmRdpTmemReset()
+  h = LpmRdpLoadTexture(#LEAFFILE, 16, 16, #LPM_TEX_IA8)
+  If (h & 7) <> 1 : drawErrs = drawErrs + 1 : EndIf    ; the RSP names tile 0
+  LpmRdpModeOneCycle(0)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  LpmRdpAlphaCompare(128)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpPrimDepth(0)                                 ; the RSP sends a depth with every leaf
+  LpmRspqRdpFlush(rq)
+  LpmRspqCmd7(rq, #WD_CMD_LEAVES, (#LEAFBLOCKS + k * $100) & $7FFFFF, #GROUPS, #LEAVES & $7FFFFF, #LEAFLIST & $7FFFFF, (#FIELDS + #FIRST) & $7FFFFF, (#FIELDS + $2000 + #FIRST) & $7FFFFF, #CELLS & $7FFFFF)
+  LpmRdpSyncPipe()
+  LpmRdpForget()
+  LpmRdpPrimDepth(-1)
+  LpmRdpAlphaCompare(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure
+
+; The sails turn as fast as the wind before them asks, but slowly come to it; the crown leans with the wind beside the tree. Their
+; places for picture k.
+Procedure Moving(k.i)
+  Protected a.d, x.d, z.d, ob.i = #OBJECTS + (#PARTS + k * 2) * 128
+  a = WindAt(35, 34, 0) * 20.0
+  turning = turning + (a - turning) * 0.04
+  turn = turn + turning : If turn > 360.0 : turn = turn - 360.0 : EndIf : If turn < 0.0 : turn = turn + 360.0 : EndIf
+  crownX = crownX + (WindAt(11, 34, 0) - crownX) * 0.12 : crownZ = crownZ + (WindAt(11, 34, 1) - crownZ) * 0.12
+  If view = 3 : turning = 0.0 : crownX = 0.0 : crownZ = 0.0 : EndIf    ; without the wind both stand still
+  x = thingX[tree] : z = thingZ[tree]
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, x, GroundAt(x, z), z)
+  LpmT3dRotate(#M, 0.0 - crownX * 14.0, 0.0, 0.0, 1.0) : LpmT3dRotate(#M, crownZ * 14.0, 1.0, 0.0, 0.0)
+  LpmT3dObject(ob, #M)
+  x = thingX[mill] : z = thingZ[mill]
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, x - 1.45, GroundAt(x, z) + 4.55, z)
+  LpmT3dRotate(#M, turn, 1.0, 0.0, 0.0)
+  LpmT3dObject(ob + 128, #M)
+EndProcedure
+
+; THE WIND AS ARROWS: one over every second cell in both directions that can be seen, as long as the wind is fast there; blue where it is slow, red
+; where it is fast. They stand still in the picture's middle distance: from 2 to 20 units off.
+Procedure Arrows(k.i)
+  Protected x.i, z.i, u.d, v.d, s.d, l.d, h.d, d.d, wx.d, wz.d, i.i, c.i, was.i = -1
+  Protected Dim px.i[3], Dim py.i[3]
+  LpmRdpModeFlat(255, 255, 255, 255)
+  LpmRdpDepth(#LPM_Z_TEST)                           ; a stone hides the arrows behind it
+  LpmRdpPrimDepth(0)
+  For z = 1 To 45 Step 2
+    For x = 1 To 45 Step 2
+      wx = x - ex : wz = z - ez : d = wx * lookX[k] + wz * lookZ[k]
+      If d > 2.0 And d < 20.0 And (wx * wx + wz * wz) < d * d * 1.7
+        u = WindAt(x, z, 0) : v = WindAt(x, z, 1) : s = LpmT3dSqrt(u * u + v * v)
+        If s > 0.02
+          l = (0.6 + s * 2.6) / s : h = GroundAt(x, z) + 0.7
+          wx = x - v * 0.2 / s : wz = z + u * 0.2 / s
+          i = LpmT3dProject(#P, #V, wx, h, wz) : px[0] = LpmT3dTrunc(lpm_t3d_px) : py[0] = LpmT3dTrunc(lpm_t3d_py)
+          wx = x + v * 0.2 / s : wz = z - u * 0.2 / s
+          i = i + LpmT3dProject(#P, #V, wx, h, wz) : px[1] = LpmT3dTrunc(lpm_t3d_px) : py[1] = LpmT3dTrunc(lpm_t3d_py)
+          i = i + LpmT3dProject(#P, #V, x + u * l, h, z + v * l) : px[2] = LpmT3dTrunc(lpm_t3d_px) : py[2] = LpmT3dTrunc(lpm_t3d_py)
+          c = LpmT3dTrunc(s * 12.0) : If c > 7 : c = 7 : EndIf
+          If i > 0
+            If c <> was : c = PeekL(?speeds + c * 4) : LpmRdpPrimColour((c >> 16) & 255, (c >> 8) & 255, c & 255, 255) : was = LpmT3dTrunc(s * 12.0) : EndIf
+            LpmRdpPrimDepth(LpmT3dTrunc(lpm_t3d_pz))
+            LpmRdpTriangle(px[0], py[0], px[1], py[1], px[2], py[2])
+          EndIf
+        EndIf
+      EndIf
+    Next
+  Next
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CAMERA
+; ----------------------------------------------------------------------
+
+Procedure.d Inside(a.d)                              ; a place inside the field
+  If a < 2.0 : ProcedureReturn 2.0 : EndIf
+  If a > 45.0 : ProcedureReturn 45.0 : EndIf
+  ProcedureReturn a
+EndProcedure
+
+Procedure.d Far2(x.d, z.d, u.d, v.d)                 ; the distance of two places, squared
+  ProcedureReturn (x - u) * (x - u) + (z - v) * (z - v)
+EndProcedure
+
+; The tour's place at picture legAt of leg leg: between two stops the way is eased at both ends. 1 when the tour is over.
+Procedure.i Tour()
+  Protected a.i, b.i, n.i, k.i, f.d, g.d
+  Protected Dim at.d[8]
+  a = ?marks
+  While tourAt * #PACE >= PeekL(a) * 6 : view = PeekL(a + 4) : a = a + 8 : Wend
+  a = ?stops + leg * (#STOP * 4) : b = a + #STOP * 4
+  n = PeekL(b) * 6 / #PACE                           ; tenths of a second into pictures
+  If n = 0 : ProcedureReturn 1 : EndIf
+  f = legAt : f = f / n
+  f = f * f * (3.0 - 2.0 * f) : g = (1.0 - f) * 0.01 : f = f * 0.01
+  For k = 0 To 7 : at[k] = PeekL(a + 4 + k * 4) * g + PeekL(b + 4 + k * 4) * f : Next
+  ex = at[0] : ez = at[2] : ey = GroundAt(ex, ez) + at[1]
+  ax = at[3] : ay = at[4] : az = at[5] : windA = at[6] * 100.0 : windV = at[7]
+  n_leg = leg
+  legAt = legAt + 1 : tourAt = tourAt + 1
+  If legAt >= n : legAt = 0 : leg = leg + 1 : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure TourAgain()
+  legAt = 0 : leg = 0 : tourAt = 0 : byHand = 0 : idle = 0
+EndProcedure
+
+; The controller: any use of it takes the camera out of the tour's hands.
+Procedure Hand()
+  Protected x.i, y.i, b.i, p.i, a.d, d.d, dx.d, dz.d
+  LpmPadRead()
+  x = LpmPadStickX(0) : y = LpmPadStickY(0) : b = LpmPadButtons(0) : p = LpmPadPressed(0)
+  If x > -8 And x < 8 : x = 0 : EndIf
+  If y > -8 And y < 8 : y = 0 : EndIf
+  If held                                            ; the button that ended the title card is still down
+    If b : ProcedureReturn : EndIf
+    held = 0
+  EndIf
+  If p & #LPM_PAD_START : TourAgain() : ProcedureReturn : EndIf
+  If x = 0 And y = 0 And b = 0
+    If byHand
+      idle = idle + 1
+      If idle > #ALONE : TourAgain() : EndIf
+    EndIf
+    ProcedureReturn
+  EndIf
+  byHand = 1 : idle = 0
+  If p & (#LPM_PAD_A | #LPM_PAD_Z) : view = view + 1 : If view > 3 : view = 0 : EndIf : EndIf
+  If p & #LPM_PAD_R : most = most + 12 : If most > #THICK_MOST : most = #THICK_MOST : EndIf : EndIf
+  If p & #LPM_PAD_L : most = thick - 12 : If most < #THICK_LEAST : most = #THICK_LEAST : EndIf : EndIf
+  windA = windA + x * 0.03 : windV = windV + y * 0.00004
+  If windV < 0.03 : windV = 0.03 : EndIf : If windV > 0.32 : windV = 0.32 : EndIf
+  dx = ax - ex : dz = az - ez : d = LpmT3dSqrt(dx * dx + dz * dz) : dx = dx / d : dz = dz / d
+  If p & #LPM_PAD_B                                  ; a gust that crosses the grass before the eye
+    LpmT3dSinCos(LpmT3dRad(windA))
+    NewGust(Inside(ex + dx * 8.0 - lpm_t3d_cos * 9.0), Inside(ez + dz * 8.0 - lpm_t3d_sin * 9.0), 4.5, LpmT3dRad(windA), 0.62, 24.0)
+  EndIf
+  a = 0.0 : If b & #LPM_PAD_C_LEFT : a = -1.6 : EndIf : If b & #LPM_PAD_C_RIGHT : a = 1.6 : EndIf
+  If a <> 0.0                                        ; the eye turns
+    LpmT3dSinCos(LpmT3dRad(a))
+    ax = ex + (dx * lpm_t3d_cos - dz * lpm_t3d_sin) * d : az = ez + (dx * lpm_t3d_sin + dz * lpm_t3d_cos) * d
+  EndIf
+  a = 0.0 : If b & #LPM_PAD_C_UP : a = 0.12 : EndIf : If b & #LPM_PAD_C_DOWN : a = -0.12 : EndIf
+  If a <> 0.0                                        ; and walks, not through what stands there
+    x = 1
+    For p = 0 To things - 1
+      d = (thingX[p] - ex - dx * a) * dx + (thingZ[p] - ez - dz * a) * dz
+      If d * a > 0.0 And Far2(ex + dx * a, ez + dz * a, thingX[p], thingZ[p]) < 6.0 : x = 0 : EndIf
+    Next
+    If x And ex + dx * a > 2.0 And ex + dx * a < 45.5 And ez + dz * a > 2.0 And ez + dz * a < 45.5
+      ex = ex + dx * a : ez = ez + dz * a : ax = ax + dx * a : az = az + dz * a
+    EndIf
+  EndIf
+  ey = GroundAt(ex, ez) + 1.5
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+
+; Once a picture, from the whole time of the last picture that has ended, whose view slot k still names: how thick the grass stands.
+; Each view has its own number, for each costs the RDP something else; the arrows' view has no blades to count.
+Procedure Load(k.i)
+  Protected v.i = viewOf[k], n.i = thickOf[v]
+  If picture > 2 And v <> 1
+    If wholeUs > #TIME_OVER Or listBytes > #LIST_HIGH
+      n = n - 6
+    ElseIf wholeUs > #TIME_HIGH
+      n = n - 2
+    ElseIf wholeUs < #TIME_LOW And listBytes < #LIST_HIGH * 9 / 10
+      n = n + 1
+    EndIf
+    If n < #THICK_LEAST : n = #THICK_LEAST : EndIf
+    If n > most : n = most : EndIf
+    thickOf[v] = n
+  EndIf
+  If view <> chosen                                  ; another view, and the camera has moved since it was last shown: begin lower
+    thickOf[view] = thickOf[view] * 9 / 10 : chosen = view
+  EndIf
+  thick = thickOf[view] : If thick > most : thick = most : EndIf
+EndProcedure
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected k.i = made & 1, t.i, i.i, v.i, dx.d, dz.d, l.d
+  t = LpmCpuCount()
+  LpmRspqWait(fence[k])                              ; the RSP is done with this set
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  n_round = 0
+  Hand()
+  If byHand = 0
+    If Tour()
+      If t_end = 0 : t_end = made : EndIf            ; the pictures before this one were the round
+      TourAgain() : Tour()
+    EndIf
+    n_round = Bool(t_end = 0)
+  EndIf
+  Load(k)
+  Wind(k)
+  Moving(k)
+  viewOf[k] = view : thickIn[k] = thick
+  LpmT3dLookAt(#V, ex, ey, ez, ax, ay, az, 0.0, 1.0, 0.0)
+  LpmT3dFrustum(@frustum[0], #P, #V)
+  For i = 0 To meshes - 1 : inView[i] = LpmT3dVisible(@frustum[0], #OBJECTS + 2 * 128, mesh[i]) : Next
+  For i = 0 To things - 1
+    dx = thingX[i] - ex : dz = thingZ[i] - ez
+    thingFar[i] = 1
+    v = LpmT3dVisible(@frustum[0], #OBJECTS + (i + 3) * 128, thingMesh[i])
+    If thingPart[i] And v = 0 : v = LpmT3dVisible(@frustum[0], #OBJECTS + (#PARTS + k * 2 + i - tree) * 128, thingPart[i]) : EndIf
+    If v = 0 Or view = 2
+      thingFar[i] = 2                                ; not in the picture
+    ElseIf dx * dx + dz * dz < (#REACH + 1.0) * (#REACH + 1.0)
+      thingFar[i] = 0                                ; in the grass: it has its place in the plan
+    EndIf
+  Next
+  BladeNumbers(k)
+  LeafNumbers(k)
+  dx = ax - ex : dz = az - ez : l = LpmT3dSqrt(dx * dx + dz * dz)
+  lookX[k] = dx / l : lookZ[k] = dz / l
+  Plan(k, dx / l, dz / l)
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, ex, ey, ez) : LpmT3dObject(#OBJECTS + k * 128, #M)
+  made = made + 1
+EndProcedure
+
+Procedure Draw(k.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, #FRAMES + k * $400, #OBJECTS + ob * 128, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; A thing, and what moves on it.
+Procedure Thing(k.i, i.i)
+  Draw(k, i + 3, thingMesh[i])
+  If thingPart[i] : Draw(k, #PARTS + k * 2 + i - tree, thingPart[i]) : EndIf
+EndProcedure
+
+; The mode of the things: their own colours in the haze, with depth.
+Procedure ThingMode()
+  LpmRdpModeShade()
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpFog(#LPM_FOG_STANDARD)
+  LpmT3dRdpFlush(rq)
+EndProcedure
+
+; The sky, the ground, what stands far off. The ground's texture is the wind of the picture before, times short grass seen from
+; above; it leads from the ground's dark green to straw.
+Procedure DrawLand(k.i)
+  Protected h.i, i.i
+  Protected Dim recs.i[12]
+  If s_view = 2                                      ; the blades alone
+    LpmRdpModeFill(LpmRgb16(10, 14, 26)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmT3dRdpFlush(rq)
+    ProcedureReturn
+  EndIf
+  LpmRdpModeShade()
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmT3dRdpFlush(rq)
+  Draw(k, k, mesh[0])
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | $C00 | #LPM_RDP_BILERP, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  If s_view = 1 : LpmRdpPrimColour(255, 150, 40, 255) : Else : LpmRdpPrimColour(188, 190, 112, 255) : EndIf
+  LpmRdpCombiner2(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_TEX1, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_PRIM, #LPM_CC_SHADE, #LPM_CC_COMBINED, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpFogColour(176, 196, 206, 255)
+  If LpmRdpFog(#LPM_FOG_STANDARD) = 0 : drawErrs = drawErrs + 1 : EndIf
+  recs[0] = #GROUND + (~k & 1) * $A00 : If s_view = 3 : recs[0] = #STILL + $2400 : EndIf
+  recs[1] = 48 : recs[2] = 48 : recs[3] = 48 : recs[4] = #LPM_TEX_I8 : recs[5] = LpmRdpTexShift(3, 3)
+  recs[6] = #DETAIL : recs[7] = 32 : recs[8] = 32 : recs[9] = 32 : recs[10] = #LPM_TEX_I8 | #LPM_TEX_WRAP : recs[11] = 0
+  LpmRdpTmemReset()
+  LpmRdpTextureForget(recs[0])                       ; the RSP has written a new one under this address
+  h = LpmRdpLoadTextures(@recs[0], 2)
+  If h = 0 Or LpmT3dTextureLevels(h, 1) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  For i = #LAND To meshes - 1
+    If inView[i] : Draw(k, 2, mesh[i]) : EndIf
+  Next
+  LpmT3dTexture(0)
+  ThingMode()
+  For i = 0 To things - 1
+    If thingFar[i] = 1 : Thing(k, i) : EndIf
+  Next
+EndProcedure
+
+; The blades and what stands among them, from far to near.
+Procedure DrawFront(k.i)
+  Protected p.i, t.i
+  Stamp(k, 2)
+  For p = k * #PLAN_MOST To k * #PLAN_MOST + plans[k] - 1
+    t = planThing[p]
+    If t < 0
+      If s_view <> 1 : Blades(k, planRow[p], planRows[p]) : EndIf
+    Else
+      ThingMode()
+      Thing(k, t)
+      Stamp(k, 3)
+    EndIf
+  Next
+  Stamp(k, 4)
+  If s_view < 2 : Leaves(k) : EndIf
+  Stamp(k, 5)
+EndProcedure
+
+; Waits until the RDP has finished every picture handed over and a buffer is free.
+Procedure.i NextBuffer()
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The tour's counts: the picture that has just ended. v: how thick its grass stood.
+Procedure Count()
+  Protected v.i
+  t_pictures = t_pictures + 1
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  t_draw = t_draw + drawUs : If drawUs > t_drawMost : t_drawMost = drawUs : EndIf
+  t_whole = t_whole + wholeUs
+  If wholeUs > t_wholeMost
+    t_wholeMost = wholeUs : t_longest = picture - 1 : t_longView = s_view : t_longCpu = cpuUs : t_longDraw = drawUs : t_longBlades = grown : t_longLeg = s_leg
+  EndIf
+  If wholeUs > 30000 : t_over30 = t_over30 + 1 : EndIf
+  If s_view <> 1                                     ; the arrows' view has no blades
+    v = thickIn[(picture - 1) & 1]
+    t_grass = t_grass + 1 : t_thick = t_thick + v
+    If v < t_thickLeast : t_thickLeast = v : EndIf
+    If v <= #THICK_LEAST : t_lowest = t_lowest + 1 : EndIf
+    If v < #THICK_DESIGN : t_thin = t_thin + 1 : EndIf
+    t_blades = t_blades + grown : If grown > t_bladesMost : t_bladesMost = grown : EndIf
+    If grown < t_bladesLeast : t_bladesLeast = grown : EndIf
+  EndIf
+  If listBytes > t_list : t_list = listBytes : EndIf
+  If meshBytes > t_mesh : t_mesh = meshBytes : EndIf
+  If leafUs > t_leaf And s_view < 2 : t_leaf = leafUs : EndIf
+  t_solver = t_solver + solverUs : If solverUs > t_solverMost : t_solverMost = solverUs : EndIf
+EndProcedure
+
+; The result words: after every picture of the round what is known so far, "RUN " before them; last: the round has ended.
+Procedure Result(last.i)
+  Protected k.i = t_pictures, g.i = t_grass
+  If k = 0 : k = 1 : EndIf
+  If g = 0 : g = 1 : EndIf
+  PokeL(#OUT + $04, steps) : PokeL(#OUT + $08, LpmRdpErrors()) : PokeL(#OUT + $0C, LpmRdpDropped()) : PokeL(#OUT + $10, LpmT3dError())
+  PokeL(#OUT + $14, (meshErrs << 8) | (LpmMeshError() & 255)) : PokeL(#OUT + $18, LpmFontError()) : PokeL(#OUT + $1C, drawErrs)
+  PokeL(#OUT + $20, t_pictures) : PokeL(#OUT + $24, slow) : PokeL(#OUT + $28, late) : PokeL(#OUT + $2C, tooLate)
+  PokeL(#OUT + $30, LpmDisplayFrames() - t_fields) : PokeL(#OUT + $34, t_over30) : PokeL(#OUT + $38, t_full)
+  PokeL(#OUT + $3C, t_cpu / k) : PokeL(#OUT + $40, t_cpuMost) : PokeL(#OUT + $44, t_draw / k) : PokeL(#OUT + $48, t_drawMost)
+  PokeL(#OUT + $4C, t_whole / k) : PokeL(#OUT + $50, t_wholeMost)
+  PokeL(#OUT + $54, t_longest) : PokeL(#OUT + $58, t_longView) : PokeL(#OUT + $5C, t_longLeg) : PokeL(#OUT + $60, t_longCpu)
+  PokeL(#OUT + $64, t_longDraw) : PokeL(#OUT + $68, t_longBlades)
+  PokeL(#OUT + $6C, t_blades / g) : PokeL(#OUT + $70, t_bladesLeast) : PokeL(#OUT + $74, t_bladesMost)
+  PokeL(#OUT + $78, t_list) : PokeL(#OUT + $7C, #BLADES_BYTES) : PokeL(#OUT + $80, t_mesh) : PokeL(#OUT + $84, bufferBytes)
+  PokeL(#OUT + $88, t_solver / k) : PokeL(#OUT + $8C, t_solverMost) : PokeL(#OUT + $90, #PACE) : PokeL(#OUT + $94, meshAt - meshBase) : PokeL(#OUT + $98, #GROUPS * 8) : PokeL(#OUT + $9C, t_leaf)
+  PokeL(#OUT + $A0, t_thick / g) : PokeL(#OUT + $A4, t_thickLeast) : PokeL(#OUT + $A8, t_lowest) : PokeL(#OUT + $AC, t_thin) : PokeL(#OUT + $B0, t_grass)
+  If last = 0 : PokeL(#OUT, $52554E20) : ProcedureReturn : EndIf
+  If steps = #ALL_STEPS : PokeL(#OUT, $57494E44) : Else : PokeL(#OUT, $4641494C) : EndIf
+  LpmDebugPrint("WIND DONE")
+EndProcedure
+
+; The picture before has ended: its times, its counts.
+;   cpuUs    what the CPU did for it, its waits left out
+;   drawUs   from the start of its sending to the RDP's last pixel
+;   wholeUs  from the same start until the CPU and the RDP were both done: the time a picture must fit in #PACE fields
+;   solverUs, frontUs   the RSP: the wind; the blades with what stands among them (it waits there for the RDP)
+Procedure Ended()
+  Protected k.i = (picture - 1) & 1, s.i = #STAMPS + k * $80, n.i, i.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  drawUs = Us(drawnAt - startAt)
+  wholeUs = Us(cpuDone - startAt)
+  If drawUs > wholeUs : wholeUs = drawUs : EndIf
+  solverUs = Clocks(PeekL(s), PeekL(s + 8)) : frontUs = Clocks(PeekL(s + 16), PeekL(s + 32)) : leafUs = Clocks(PeekL(s + 32), PeekL(s + 40))
+  s = #STATE + k * $40
+  grown = PeekL(s + 8) * 8 : listBytes = (PeekL(s) & $FFFFFF) - (#BLADES & $FFFFFF)
+  If PeekL(s + 12) : t_full = t_full + 1 : EndIf
+  meshBytes = 0
+  For i = 2 To 3                                     ; how far the 3D pipeline had filled its buffer behind the ground, behind the last thing
+    n = (PeekL(#STAMPS + k * $80 + i * 8 + 4) & $FFFFFF) - (#LISTS & $FFFFFF)
+    If n > meshBytes And n < #LISTS_ROOM : meshBytes = n : EndIf
+  Next
+  If picture > 2 And s_round
+    ; Late: made in more than its fields, or shown for more. Three picture buffers forgive a slow one
+    If wholeUs > twoFields : slow = slow + 1 : EndIf
+    If LpmDisplayDeltaFields() > #PACE : late = late + 1 : EndIf
+    If LpmDisplayDeltaFields() > #PACE + 1 : tooLate = tooLate + 1 : EndIf
+  EndIf
+  If s_round : Count() : Result(0) : EndIf
+  If t_end And t_done = 0 And picture >= t_end : Result(1) : t_done = 1 : EndIf
+EndProcedure
+
+Procedure.s Tenth(v.i)                               ; v tenths as "12.3"
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+Procedure HeadUp()
+  Protected a.s
+  LpmRdpModeFlat(0, 0, 0, 140)
+  LpmRdpFillRect(0, 204, 320, 232)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  If s_view = 0 : a = "^1The meadow^0" : ElseIf s_view = 1 : a = "^1The wind^0" : ElseIf s_view = 2 : a = "^1Blades alone^0" : Else : a = "^1No wind^0" : EndIf
+  If s_view = 1 : a = a + "   48 x 48 cells" : Else : a = a + "   " + Str(grown) + " blades" : EndIf
+  LpmTextPrint(small, 20, 204, a + "   " + Tenth((LpmDisplayFps100() + 5) / 10) + " pictures/s   late " + Str(slow + late))
+  LpmTextPrint(small, 20, 217, "solver " + Tenth(solverUs / 100) + "   CPU " + Tenth(cpuUs / 100) + "   drawing " + Tenth(drawUs / 100) + "   picture " + Tenth(wholeUs / 100) + " ms")
+EndProcedure
+
+; One picture: the one Prepare made last. The next one is prepared inside it, while the RSP and the RDP have this one's work.
+Procedure DrawPicture()
+  Protected k.i = picture & 1, fb.i, i.i
+  fb = NextBuffer()
+  If picture : Ended() : EndIf
+  s_view = viewOf[k] : s_round = n_round : s_leg = n_leg
+  startAt = LpmCpuCount() : waited = 0
+  LpmRdpKick()                                       ; this picture's commands begin in an empty region
+  bufferBytes = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - k * 2048)               ; and the 3D pipeline's in an empty buffer: a pair of another size is begun anew
+  If bufferBytes = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dLights(0)
+  LpmT3dFog(#T3D_FOG_LINEAR, #HAZE0, #HAZE1)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK | #T3D_F_FOG)
+  LpmT3dFrame(#FRAMES + k * $400, #P, #V)
+  PokeL(#STATE + k * $40, #BLADES & $7FFFFF) : PokeL(#STATE + k * $40 + 4, (#BLADES + #BLADES_BYTES) & $7FFFFF)
+  PokeL(#STATE + k * $40 + 8, 0) : PokeL(#STATE + k * $40 + 12, 0)
+  For i = 0 To 15 : PokeL(#STAMPS + k * $80 + i * 4, 0) : Next
+  LpmRdpAttach(fb)
+  DrawLand(k)
+  LpmRspqRdpFlush(rq)
+  SolveSend(k)
+  DrawFront(k)
+  LpmRspqRdpFlush(rq)
+  If s_view = 1 : LpmT3dRdpFlush(rq) : Arrows(k) : LpmRspqRdpFlush(rq) : EndIf             ; (with this picture's view matrix)
+  Prepare()
+  LpmRdpDepth(#LPM_Z_OFF)
+  HeadUp()
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[k] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+; The title card, two pages. A button turns the page.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(10, 34, 32)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 160, 13, "PureMetal tech demo: wind over grass")
+        LpmTextDraw(@cardA[0], 16, #TEXT)
+      Else
+        LpmTextPrint(title, 160, 13, "What is on the screen")
+        LpmTextDraw(@cardB[0], 16, #TEXT)
+      EndIf
+      LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+  held = 1
+  LpmRspqWait(LpmRspqFence())
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, nl.s = Chr(10) + Chr(10)
+  LpmHwRequire()
+  For k = 0 To 63 : PokeL(#OUT + k * 4, 0) : Next
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  twoFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(2, Bool(small <> 0 And title <> 0))
+  rq = LpmRspqProgram(LpmCartFile(0), #PROG)
+  Ran(1, rq)
+  bufferBytes = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dViewport(0, 0, 320, 240)
+  LpmT3dPerspective(#P, #FOV, 320.0 / 240.0, #NEAR, #FAR)
+  Ran(3, Bool(LoadFile(3, #FIELDFILE, #FIELDFILE_BYTES) = #FIELDFILE_BYTES))
+  k = LoadFile(4, #BLADES, #BLADES_BYTES)
+  meshBase = (@meshRam[0] + 15) & ~15 : meshAt = meshBase
+  If k : LoadMeshes(#BLADES) : EndIf
+  Ran(4, Bool(k <> 0 And meshErrs = 0 And meshes > #LAND))
+  Ran(6, Bool(LoadFile(5, #LEAFFILE, #LEAFFILE_BYTES + 16) = #LEAFFILE_BYTES))
+  SolverStart()
+  BladesStart()
+  LeavesStart()
+  LpmT3dIdentity(#M) : LpmT3dObject(#OBJECTS + 2 * 128, #M)                    ; the ground
+  For k = 0 To #STONES + 1                           ; the stones, the tree, the mill
+    thingX[things] = PeekL(?standing + k * 8) / 100.0 : thingZ[things] = PeekL(?standing + k * 8 + 4) / 100.0 : thingMesh[things] = mesh[1 + k]
+    LpmT3dIdentity(#M) : LpmT3dTranslate(#M, thingX[things], GroundAt(thingX[things], thingZ[things]), thingZ[things])
+    LpmT3dObject(#OBJECTS + (things + 3) * 128, #M)
+    things = things + 1
+  Next
+  tree = #STONES : mill = #STONES + 1
+  thingPart[tree] = mesh[1 + #STONES + 2] : thingPart[mill] = mesh[1 + #STONES + 3]
+  Ran(5, Bool(things = #STONES + 2))
+  If steps <> #ALL_STEPS
+    Result(1)
+    LpmDebugPrint("WIND: steps " + Str(steps) + ", mesh " + Str(meshErrs) + " " + Str(LpmMeshError()) + ", 3D " + Str(LpmT3dError()) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  For k = 0 To 3 : thickOf[k] = #THICK_START : Next
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "One wind blows over the whole meadow. It is worked out anew for every picture on a grid of 48 x 48 cells: it parts round the stones, the tree and the mill, and leaves whirls behind them. What moves here, moves by it." + nl + "The method of the wind:" + Chr(10) + "^1Stable Fluids: Jos Stam, 1999.^0" + nl + "The meadow, the stones, the tree and the mill were made for this demo. The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The meadow^0: thousands of blades, each one triangle that the RSP bends by the wind at its place, and 256 leaves carried by it. Farther off the ground takes the wind's colour." + nl + "^1Blades alone^0, ^1no wind^0, and ^1the wind^0 itself: orange and red where it is fast." + nl + "^1Stick^0: turn the wind, make it stronger.   ^1B^0: a gust." + Chr(10) + "^1A, Z^0: the views.   ^1L, R^0: fewer blades, more." + Chr(10) + "^1C^0: turn and walk.   ^1Start^0: the tour.")
+  If n = 0 Or k = 0 Or #TEXT + LpmTextHeight(@cardA[0]) > #FOOT Or #TEXT + LpmTextHeight(@cardB[0]) > #FOOT : drawErrs = drawErrs + 1 : EndIf
+  LpmPadScan()
+  TitleCard()
+  LpmRdpKick()                                       ; the first picture's commands begin in an empty region
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+  t_fields = LpmDisplayFrames()
+  Prepare()
+  Repeat
+    DrawPicture()
+  ForEver
+EndProcedure
+
+DataSection
+; The solver's constants: the assembly's own (wd_ids.pmi).
+constants:
+  Data.w 16, 48, 2, 1, 32, -384, $FFFF, 0
+  Data.w $8000, $8000, $8000, $8000, $8000, $8000, $8000, $8000
+  Data.w 0, 2, 4, 6, 8, 10, 12, 14
+  Data.w 0, 0, 0, 0, 0, 0, 0, 0
+  Data.w 0, 0, 0, 0, 0, 0, 0, 0
+  Data.w 0, 0, 0, 0, 0, 0, 0, 0
+  Data.w 0, 0, 0, 0, 0, 0, 0, 0
+  Data.w 512, 64, 2048, 16, 0, 0, 0, 0
+  Data.w 0, 64, 128, 192, 256, 320, 384, 448
+  Data.w -2048, 1, -1, 0, 0, 0, 0, 0
+forces:                                              ; its words + 64 and + 80: what is kept of a speed, the whirls' force, the fastest wind
+  Data.w 0, 0, 0, 64553, 6554, 40, 0, 0
+  Data.w 15974, -15974, 32767, 0, 0, 0, 0, 0
+springs:                                             ; + 96: the grass
+  Data.w 16, 27852, 4915, 24576, 13107, 21000, 9800, 0
+; The blades' numbers + 48 to + 143 (wd_grass.n64rsp).
+bladeTable:
+  Data.w 1, 4, 64, $FFFC, $3FFF, 8, 1024, 29
+  Data.w 416, 160, 120, 1152, 480, 956, 14400, 18022
+  Data.w 28836, 10240, -1, 32767, 2, 6144, 10486, -1024
+  Data.w 7168, 8960, 3328, 0, 1920, 3584, 1280, 0
+  Data.w 4096, 3584, 9856, 0, 9344, 8960, 11904, 0
+  Data.w 6144, 4096, 2432, 0, 16384, 0, 0, 0
+; The tour's stops: tenths of a second from the stop before; the eye x, its height over the ground, z; the point looked at x y z, hundredths of
+; a unit; the wind's angle in degrees and its speed in hundredths of a cell a picture. A 0 for the time ends it.
+stops:
+  Data.l 1, 2400, 450, 4550, 3000, 200, 3000, 15, 17       ; over the meadow: the stones, the mill
+  Data.l 70, 2000, 130, 3800, 2700, 260, 2400, 15, 18      ; down into the grass
+  Data.l 60, 2350, 150, 2950, 2800, 260, 1900, 20, 20      ; up to the stones
+  Data.l 55, 2700, 150, 2100, 3800, 400, 3400, 25, 18      ; among them: the mill behind
+  Data.l 55, 3450, 160, 2750, 3800, 360, 3400, 25, 20      ; out between two of them
+  Data.l 60, 3100, 150, 3700, 3800, 420, 3350, 15, 22      ; the mill
+  Data.l 45, 2500, 170, 3450, 2400, 230, 2400, 10, 18      ; back, the stones to the right
+  Data.l 45, 1800, 160, 2900, 1250, 360, 3450, 10, 18      ; the tree
+  Data.l 60, 800, 150, 2400, 2600, 240, 2200, 5, 20        ; along the wind
+  Data.l 50, 500, 450, 4000, 2200, 150, 2700, 10, 18       ; up
+  Data.l 55, 2400, 450, 4550, 3000, 200, 3000, 15, 17      ; to the start
+  Data.l 0, 0, 0, 0, 0, 0, 0, 0, 0
+; The views: from this tenth of a second of the tour on, this one.
+marks:
+  Data.l 0, 0, 45, 2, 80, 0, 330, 3, 365, 0, 455, 1, 515, 0, $7FFFFFF, 0
+speeds:                                              ; the arrows' colours, from slow to fast
+  Data.l $4878E8, $48B0F0, $60D8D8, $A8E080, $F0E060, $FFB848, $FF7838, $FF4030
+EndDataSection
+
+Main()

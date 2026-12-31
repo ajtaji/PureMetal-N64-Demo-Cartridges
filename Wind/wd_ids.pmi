@@ -1,0 +1,37 @@
+; ======================================================================
+;  wd_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's. The assembly compares with these numbers.
+#WD_CMD_ADVECT = 32               ; wd_advect.n64rsp
+#WD_CMD_GUST = 33                 ; wd_force.n64rsp
+#WD_CMD_FORCE = 34
+#WD_CMD_DIFF = 35                 ; wd_press.n64rsp
+#WD_CMD_RELAX = 36
+#WD_CMD_FLOW = 37
+#WD_CMD_BEND = 38                 ; wd_force.n64rsp
+#WD_CMD_GRASS = 39                ; wd_grass.n64rsp
+#WD_CMD_LAST = 40
+#WD_CMD_LEAVES = 41               ; wd_leaves.n64rsp
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#WD_SEG_ADVECT = 1
+#WD_SEG_FORCE = 2
+#WD_SEG_PRESS = 3
+#WD_SEG_GRASS = 10
+#WD_SEG_LEAVES = 12
+; THE FIELD: 48 x 48 cells of one unit; cell (x, z) stands on the ground at (x, z). A field of halves is 56 rows of 144 bytes, 72
+; cells: four rows of margin above and below, eight cells before the first and sixteen behind the last.
+; THE SOLVER'S PARAMETER BLOCK, 288 bytes, written by the CPU, read at the start of every command: the RSP's 4 KB are full, so the
+; assembly's constants travel with it. Addresses are of a field's cell (0, 0).
+;    +0 the assembly's constants, 160 bytes (the program's data section, "constants")
+;  #WD_WORDS = +160:
+;    +0 U0  +4 V0   the wind, 4,096ths of a cell a picture
+;    +8 U1  +12 V1  the same after the air has carried itself along
+;   +16 W, +20 S, +24 P   the curl, the divergence, the pressure
+;   +28 the mask: a row every 256 bytes: 48 bytes (stone neighbours x 64), at +64 48 bytes (64 in air, 0 in stone and at the field's
+;       edge), at +144 48 halves ($FFFF in stone), the rest 0
+;   +32 the grass's lean B across: rows of 96 bytes; B down, its speed Q across and down follow in steps of +36
+;   +48 the passes of two pressure steps   +52 the ground's texture, 48 x 48 bytes   +56 two halves: the wind outside
+;   +64 eight halves: a little of the wind outside, u and v; -; what is kept (65,536ths); the curl's strength, its slope
+;   +80 eight halves: the fastest wind, the same below 0, the pressure kept (32,768ths), 0
+;   +96 eight halves: the lean the wind wants, its most, the spring, the speed kept, 0.4, the texture's slope, its start
+#WD_WORDS = 160

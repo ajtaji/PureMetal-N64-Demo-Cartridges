@@ -1,0 +1,438 @@
+; ======================================================================
+;  wd_leaves.n64rsp - wind over grass, segment 12: the leaves in the air
+; ======================================================================
+;  WdLeaves: one command, #WD_CMD_LEAVES. Every leaf is carried a picture on by the same wind that bends the grass, lifted when it
+;  is strong and sinking when it is not; then it is written into the RDP's list as a colour, a depth and a small textured rectangle. The
+;  RDP tests the depth, so a leaf goes behind a stone, and cuts its shape out by the texture's alpha: nothing is blended.
+;    RspqArg(0) the block, 176 bytes (below)     (1) how many groups of eight leaves    (2) the leaves, 96 bytes a group
+;    (3) the RDP's list, 32 bytes a leaf and 24  (4) the wind across, cell (0, 0)   (5) down the field   (6) the ground's table
+;  A GROUP, six rows of eight halves: x and z less 24 units (1,024ths), the height over the ground (the same), the place in its
+;  tumbling, its own number (size, colour), its speed upwards.
+;  THE BLOCK: +0 1, 2, the lift, the fall, 24064, -24064, the most height, 32767
+;    +16 +32 +48 the world's x, y, z in the eye's directions (right, down, away; 32,767 is 1)
+;    +64 the eye x - 24, y, z - 24 (512ths), the focal length x 4, the middle's x and y x 4, the least depth and the most (512ths)
+;    +80 87, 257 (the depth, below), a leaf's size (512ths), how it differs, the tumbling, the drift across and down, one half
+;    +96 one eighth, how fast the wind carries, how the height frees it, what is left of it on the ground, the flutter,
+;        7 tenths, 3 tenths, 3
+;    +112 16 colours, $RRGGBBAA: the eight of one side, then those of the other
+;  A leaf nearer than 1.6 units (820) is not drawn: it would hide what the picture is about.
+;  THE WIND at a leaf is that of the cell it is in, the ground's height is exact. A leaf that leaves the field comes in on the other side.
+;  THE DEPTH is the 3D pipeline's for this near and far (0.5, 190): 32,854 less 16,427 / the depth in units.
+;  THE VECTOR UNIT does eight leaves at once; the scalar unit fetches their cells and writes their commands.
+;  DMEM, offsets into the scratch: 0 the block; 192 the group; 320, 384, 448 the eight cells of the three fields; 512 what was found there;
+;  640 what is drawn; 1024 and 1280 the commands, by turns.
+; ======================================================================
+#RSP_SEGMENT_WdLeaves = #WD_SEG_LEAVES
+ProcedureNaked WdLeaves()
+  ASM
+    addiu sp, sp, -40
+    sw s0, 0(sp)
+    sw s1, 4(sp)
+    sw s2, 8(sp)
+    sw s3, 12(sp)
+    sw s4, 16(sp)
+    sw s5, 20(sp)
+    sw s6, 24(sp)
+    sw s7, 28(sp)
+    sw ra, 32(sp)
+    ctc2 zero, $0                               ; VCO clear: vadd and vsub read it
+    ctc2 zero, $2
+    addiu t8, zero, global_rspq_scratch+0
+    addu k0, t8, zero
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 175
+    lqv $v31[0], 0(t8)
+    lqv $v20[0], 16(t8)
+    lqv $v21[0], 32(t8)
+    lqv $v22[0], 48(t8)
+    lqv $v30[0], 64(t8)
+    lqv $v28[0], 80(t8)
+    lqv $v26[0], 96(t8)
+    vxor $v29, $v29, $v29
+    vor $v27, $v29, $v31[0]                     ; 1 in every element
+    lw s0, global_rspqarg+4(zero)               ; s0: groups left
+    lw s1, global_rspqarg+8(zero)               ; s1: the group in RDRAM
+    lw s2, global_rspqarg+12(zero)              ; s2: where the list goes on
+    addiu s7, t8, 1024                          ; s7: the place for the commands
+wdl_group:
+    addiu k0, t8, 192
+    addu k1, s1, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 95
+    ; what the wind and the ground are at each of the eight
+    addu a0, zero, zero                         ; a0: 2 x the leaf
+wdl_cell:
+    addu a1, t8, a0
+    lh t0, 192(a1)
+    lh t1, 208(a1)
+    addiu t0, t0, 24576
+    addiu t1, t1, 24576
+    andi t2, t0, 1023                           ; where in the cell
+    andi t3, t1, 1023
+    sll t2, t2, 5
+    sll t3, t3, 5
+    sh t2, 592(a1)
+    sh t3, 608(a1)
+    srl t0, t0, 10                              ; the cell
+    srl t1, t1, 10
+    sll t2, t1, 4                               ; rows of 144 bytes
+    sll t3, t1, 7
+    addu t2, t2, t3
+    sll t3, t0, 1
+    addu a2, t2, t3
+    sll t2, t1, 4                               ; rows of 48 x 8
+    sll t3, t1, 5
+    addu t2, t2, t3
+    addu t2, t2, t0
+    sll a3, t2, 3
+    andi t2, a2, 7
+    sh t2, 624(a1)
+    subu a2, a2, t2
+    sll a1, a0, 2
+    addu a1, a1, t8
+    lw k1, global_rspqarg+16(zero)
+    addu k1, k1, a2
+    addiu k0, a1, 320
+    jal rspqk_dma_in_async
+    addiu v0, zero, 7
+    lw k1, global_rspqarg+20(zero)
+    addu k1, k1, a2
+    addiu k0, a1, 384
+    jal rspqk_dma_in_async
+    addiu v0, zero, 7
+    lw k1, global_rspqarg+24(zero)
+    addu k1, k1, a3
+    addiu k0, a1, 448
+    jal rspqk_dma_in_async
+    addiu v0, zero, 7
+    addiu a0, a0, 2
+    slti t0, a0, 16
+    bne t0, zero, wdl_cell
+    nop
+    jal rspqk_dma_idle
+    nop
+    addu a0, zero, zero
+wdl_gather:
+    addu a1, t8, a0
+    sll a2, a0, 2
+    addu a2, a2, t8
+    lh t0, 624(a1)
+    addu a3, a2, t0
+    lh t0, 320(a3)
+    lh t1, 384(a3)
+    lh t2, 448(a2)
+    lh t3, 450(a2)
+    lh a3, 452(a2)
+    sh t0, 512(a1)
+    sh t1, 528(a1)
+    sh t2, 544(a1)
+    sh t3, 560(a1)
+    addiu a0, a0, 2
+    slti t0, a0, 16
+    bne t0, zero, wdl_gather
+    sh a3, 576(a1)
+    lqv $v1[0], 512(t8)                         ; the wind
+    lqv $v2[0], 528(t8)
+    lqv $v11[0], 544(t8)                        ; the ground: its height, how it rises
+    lqv $v12[0], 560(t8)
+    lqv $v13[0], 576(t8)
+    lqv $v14[0], 592(t8)
+    lqv $v15[0], 608(t8)
+    lqv $v3[0], 192(t8)                         ; the leaves
+    lqv $v4[0], 208(t8)
+    lqv $v5[0], 224(t8)
+    lqv $v6[0], 240(t8)
+    lqv $v7[0], 256(t8)
+    lqv $v8[0], 272(t8)
+    ; the ground under it, now: before it moves
+    vmulf $v16, $v12, $v14
+    vmacf $v16, $v13, $v15
+    vadd $v11, $v11, $v16
+    ; how strong the wind is, about
+    vabs $v9, $v1, $v1
+    vabs $v10, $v2, $v2
+    vadd $v9, $v9, $v10
+    ; upwards: an eighth of the way to what the wind, the leaf's weight and its flutter ask for
+    vabs $v17, $v6, $v6                         ; $v17: 0 to 32,767 and back while it tumbles once
+    vor $v18, $v29, $v31[7]
+    vsub $v18, $v18, $v17                       ; $v18: the other way round
+    vmulf $v16, $v6, $v18
+    vmulf $v16, $v16, $v26[4]
+    vmacf $v16, $v9, $v31[2]
+    vadd $v16, $v16, $v31[3]
+    vsub $v16, $v16, $v8
+    vmulf $v16, $v16, $v26[0]
+    vadd $v8, $v8, $v16
+    vadd $v5, $v5, $v8
+    vge $v5, $v5, $v29
+    vlt $v5, $v5, $v31[6]
+    ; along: slowly on the ground, freely above the blades
+    vmudh $v16, $v5, $v26[2]
+    vadd $v16, $v16, $v26[3]
+    vmulf $v1, $v1, $v26[1]
+    vmulf $v2, $v2, $v26[1]
+    vadd $v1, $v1, $v28[5]
+    vadd $v2, $v2, $v28[6]
+    vmulf $v1, $v1, $v16
+    vmulf $v2, $v2, $v16
+    vadd $v3, $v3, $v1
+    vadd $v4, $v4, $v2
+    ; out on one side, in on the other
+    vor $v19, $v29, $v31[4]
+    vge $v16, $v3, $v31[4]
+    vmrg $v16, $v19, $v29
+    vsub $v3, $v3, $v16
+    vsub $v3, $v3, $v16
+    vlt $v16, $v3, $v31[5]
+    vmrg $v16, $v19, $v29
+    vadd $v3, $v3, $v16
+    vadd $v3, $v3, $v16
+    vge $v16, $v4, $v31[4]
+    vmrg $v16, $v19, $v29
+    vsub $v4, $v4, $v16
+    vsub $v4, $v4, $v16
+    vlt $v16, $v4, $v31[5]
+    vmrg $v16, $v19, $v29
+    vadd $v4, $v4, $v16
+    vadd $v4, $v4, $v16
+    ; it tumbles, faster in more wind; the sum goes round
+    vmudn $v6, $v6, $v31[0]
+    vmadn $v6, $v27, $v28[4]
+    vmadn $v6, $v9, $v31[1]
+    sqv $v3[0], 192(t8)
+    sqv $v4[0], 208(t8)
+    sqv $v5[0], 224(t8)
+    sqv $v6[0], 240(t8)
+    sqv $v8[0], 272(t8)
+    addiu k0, t8, 192
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 95
+    addiu s1, s1, 96
+    ; seen from the eye, 512ths of a unit: $v13 right, $v14 down, $v15 away
+    vadd $v11, $v11, $v5
+    vmulf $v3, $v3, $v28[7]
+    vmulf $v4, $v4, $v28[7]
+    vmulf $v11, $v11, $v28[7]
+    vsub $v3, $v3, $v30[0]
+    vsub $v11, $v11, $v30[1]
+    vsub $v4, $v4, $v30[2]
+    vmulf $v13, $v3, $v20[0]
+    vmacf $v13, $v11, $v21[0]
+    vmacf $v13, $v4, $v22[0]
+    vmulf $v14, $v3, $v20[1]
+    vmacf $v14, $v11, $v21[1]
+    vmacf $v14, $v4, $v22[1]
+    vmulf $v15, $v3, $v20[2]
+    vmacf $v15, $v11, $v21[2]
+    vmacf $v15, $v4, $v22[2]
+    sqv $v15[0], 752(t8)
+    vge $v15, $v15, $v30[6]
+    ; $v0 . $v1 = 2^31 / the depth
+    vrcp $v1, $v0, $v15[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v15[1]
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v15[2]
+    vrcph $v0, $v2, $v29[0]
+    vrcp $v1, $v3, $v15[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v15[4]
+    vrcph $v0, $v4, $v29[0]
+    vrcp $v1, $v5, $v15[5]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v15[6]
+    vrcph $v0, $v6, $v29[0]
+    vrcp $v1, $v7, $v15[7]
+    vrcph $v0, $v7, $v29[0]
+    ; its middle in the picture, quarters of a pixel: $v13, $v14; its size: $v16
+    vmudm $v13, $v13, $v1
+    vmadh $v13, $v13, $v0
+    vmudm $v14, $v14, $v1
+    vmadh $v14, $v14, $v0
+    vmulf $v16, $v7, $v28[3]
+    vadd $v16, $v16, $v28[2]
+    vmudm $v19, $v16, $v1
+    vmadh $v16, $v16, $v0
+    vmulf $v13, $v13, $v30[3]
+    vmulf $v14, $v14, $v30[3]
+    vmulf $v16, $v16, $v30[3]
+    vadd $v13, $v13, $v30[4]
+    vadd $v14, $v14, $v30[5]
+    ; the depth
+    vmudn $v19, $v1, $v28[1]
+    vmadh $v19, $v0, $v28[1]
+    vsub $v19, $v19, $v28[0]
+    vor $v10, $v29, $v31[7]
+    vsub $v19, $v10, $v19
+    ; it turns: narrow and wide, high and low
+    vmulf $v17, $v17, $v26[5]
+    vmulf $v18, $v18, $v26[5]
+    vadd $v17, $v17, $v26[6]
+    vadd $v18, $v18, $v26[6]
+    vmulf $v17, $v16, $v17
+    vmulf $v18, $v16, $v18
+    vadd $v17, $v17, $v26[7]                    ; $v17: half its width, $v18: half its height, 3 quarters of a pixel or more
+    vadd $v18, $v18, $v26[7]
+    vsub $v9, $v13, $v17
+    vadd $v10, $v13, $v17
+    vsub $v11, $v14, $v18
+    vadd $v12, $v14, $v18
+    sqv $v9[0], 640(t8)
+    sqv $v10[0], 656(t8)
+    sqv $v11[0], 672(t8)
+    sqv $v12[0], 688(t8)
+    sqv $v19[0], 704(t8)
+    ; 16 texels over its width: 2^15 / half the width, texels a pixel, 1,024ths
+    vrcp $v1, $v0, $v17[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v17[1]
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v17[2]
+    vrcph $v0, $v2, $v29[0]
+    vrcp $v1, $v3, $v17[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v17[4]
+    vrcph $v0, $v4, $v29[0]
+    vrcp $v1, $v5, $v17[5]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v17[6]
+    vrcph $v0, $v6, $v29[0]
+    vrcp $v1, $v7, $v17[7]
+    vrcph $v0, $v7, $v29[0]
+    sqv $v0[0], 720(t8)
+    vrcp $v1, $v0, $v18[0]
+    vrcph $v0, $v0, $v29[0]
+    vrcp $v1, $v1, $v18[1]
+    vrcph $v0, $v1, $v29[0]
+    vrcp $v1, $v2, $v18[2]
+    vrcph $v0, $v2, $v29[0]
+    vrcp $v1, $v3, $v18[3]
+    vrcph $v0, $v3, $v29[0]
+    vrcp $v1, $v4, $v18[4]
+    vrcph $v0, $v4, $v29[0]
+    vrcp $v1, $v5, $v18[5]
+    vrcph $v0, $v5, $v29[0]
+    vrcp $v1, $v6, $v18[6]
+    vrcph $v0, $v6, $v29[0]
+    vrcp $v1, $v7, $v18[7]
+    vrcph $v0, $v7, $v29[0]
+    sqv $v0[0], 736(t8)
+    ; the commands of those that show
+    addu a0, zero, zero
+    addu s3, s7, zero                           ; s3: where the next one goes
+    lui s4, 0x3A00                              ; SET_PRIM_COLOR
+    lui s5, 0x2E00                              ; SET_PRIM_DEPTH
+    lui s6, 0x2400                              ; TEXTURE_RECTANGLE, tile 0
+wdl_leaf:
+    addu a1, t8, a0
+    lh t0, 752(a1)
+    lh t1, 640(a1)                              ; left
+    lh t2, 672(a1)                              ; top
+    slti t3, t0, 820
+    bne t3, zero, wdl_none                      ; behind the eye, or too near
+    slti t3, t0, 20000
+    beq t3, zero, wdl_none                      ; too far
+    or t3, t1, t2
+    bltz t3, wdl_none                           ; it touches the left side or the top
+    slti t3, t1, 1280
+    beq t3, zero, wdl_none
+    slti t3, t2, 960
+    beq t3, zero, wdl_none
+    lh t0, 256(a1)
+    lhu t3, 240(a1)
+    andi t0, t0, 7
+    srl t3, t3, 15
+    sll t3, t3, 3
+    or t0, t0, t3
+    sll t0, t0, 2
+    addu t0, t0, t8
+    lw t0, 112(t0)                              ; its colour, one for each side
+    lhu t3, 704(a1)
+    sw s4, 0(s3)
+    sw t0, 4(s3)
+    sw s5, 8(s3)
+    sll t3, t3, 16
+    sw t3, 12(s3)
+    lh t0, 656(a1)                              ; right
+    lh t3, 688(a1)                              ; bottom
+    sll t0, t0, 12
+    or t0, t0, t3
+    or t0, t0, s6
+    sw t0, 16(s3)
+    sll t1, t1, 12
+    or t1, t1, t2
+    sw t1, 20(s3)
+    sw zero, 24(s3)
+    lh t0, 720(a1)
+    lh t1, 736(a1)
+    sh t0, 28(s3)
+    sh t1, 30(s3)
+    addiu s3, s3, 32
+wdl_none:
+    addiu a0, a0, 2
+    slti t0, a0, 16
+    bne t0, zero, wdl_leaf
+    nop
+    subu a0, s3, s7
+    beq a0, zero, wdl_next
+    addu k0, s7, zero
+    addu k1, s2, zero
+    addu s2, s2, a0
+    jal rspqk_dma_out_async
+    addiu v0, a0, -1
+    subu s7, s7, t8                             ; the other place
+    xori s7, s7, 0x0100
+    addu s7, s7, t8
+wdl_next:
+    addiu s0, s0, -1
+    bne s0, zero, wdl_group
+    nop
+    ; THE END OF THE LIST: SYNC_PIPE, SYNC_TILE, SYNC_LOAD; then all of it to the RDP, by the two rules of the library's hand-over: nothing
+    ; is written while a START or an END is pending, and a START only goes to an RDP that has fetched all it was given
+    addiu t3, t8, 640
+    jal rspqk_dma_idle
+    nop
+    lui t0, 0x2700
+    lui t1, 0x2800
+    lui t2, 0x2600
+    sw t0, 0(t3)
+    sw zero, 4(t3)
+    sw t1, 8(t3)
+    sw zero, 12(t3)
+    sw t2, 16(t3)
+    sw zero, 20(t3)
+    addu k0, t3, zero
+    addu k1, s2, zero
+    jal rspqk_dma_out                           ; waited for: the list has landed too
+    addiu v0, zero, 23
+    addiu s2, s2, 24
+    lw s6, global_rspqarg+12(zero)
+wdl_hand:
+    mfc0 t0, $11                                ; DPC_STATUS
+    andi t0, t0, 0x600
+    bne t0, zero, wdl_hand
+    nop
+    mfc0 t0, $9                                 ; DPC_END
+    beq t0, s6, wdl_same
+    mfc0 t1, $10                                ; DPC_CURRENT
+    bne t0, t1, wdl_hand
+    nop
+    mtc0 s6, $8                                 ; DPC_START
+wdl_same:
+    sw zero, global_rspq_hdr+52(zero)
+    mtc0 s2, $9
+    lw s0, 0(sp)
+    lw s1, 4(sp)
+    lw s2, 8(sp)
+    lw s3, 12(sp)
+    lw s4, 16(sp)
+    lw s5, 20(sp)
+    lw s6, 24(sp)
+    lw s7, 28(sp)
+    lw ra, 32(sp)
+    jr ra
+    addiu sp, sp, 40
+  EndASM
+EndProcedure
