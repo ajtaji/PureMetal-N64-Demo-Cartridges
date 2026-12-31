@@ -1,0 +1,26 @@
+; ======================================================================
+;  nm_texts.pmi - every text the program shows
+; ======================================================================
+;  nm_text.py lays each one out with the real fonts before the program is compiled, and stops the build when one does not fit its
+;  place. ^1 and ^0 are the font's colours; ~ is a new line (Card).
+; ======================================================================
+#S_HEAD_A$ = "PureMetal tech demo: normal mapping"
+#S_HEAD_B$ = "What is on the screen"
+#S_FOOT$ = "^1PureMetal Forge   LibPureMetal64"
+#S_CARD_A$ = "The walls are flat. A picture says which way each point of the stone leans, and the lights are worked out from that.~~^1Wrinkled surfaces^0: James Blinn, 1978.~^1Normal maps lit in hardware^0: Mark Peercy, John Airey and Brian Cabral, 1997.~~Normal mapping on the N64 was done before: James Lambert, 2022; SpookyIluha, 2023; Castello by pekkavaa, 2025."
+#S_CARD_B$ = "^1The temple^0: flat walls and eight moving lights.~~^1The RDP^0 draws which way each pixel faces, the carving turned into the world, and the stone's colour.~~^1The RSP^0 lights the pixels, eight at a time: each light's angle and its highlight.~~^1A, Z^0: views.   ^1L, R^0: 4 to 16 lights, if the pace allows.~^1Stick^0: a light in your hand.   ^1C, cross^0: walk and look.~The font: Lato."
+; the three lines under the picture
+#S_VIEW_0$ = "^1Lit, with normal maps^0"
+#S_VIEW_1$ = "^1Lit, without^0"
+#S_VIEW_2$ = "^1Without and with^0"
+#S_VIEW_3$ = "^1The normals^0"
+#S_VIEW_4$ = "^1The light alone^0"
+#S_GAP$ = "   "
+#S_LIGHTS$ = " lights   "
+#S_RATE$ = " pictures/s"
+#S_STEP$ = "step "
+#S_SHOWN$ = "   first command to screen "
+#S_CPU$ = "   CPU "
+#S_LATE$ = " ms   late "
+#S_LIGHTING$ = "lighting "
+#S_MS$ = " ms"

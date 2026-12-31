@@ -1,0 +1,78 @@
+; ======================================================================
+;  nm_lights.n64 - the lights' tile lists, in VR4300 assembly
+; ======================================================================
+;  The scene is 20 x 22 tiles of 16 x 8 pixels. A tile's list is 16 bytes: how many lights, then up to 15 numbers, each x 16 (where
+;  the RSP has the light). The CPU builds the lists in cached memory, because each length is read and written many times; ListsOut
+;  copies them to where the RSP reads them. In a compiled loop the 16 lights of a picture would take several times as long.
+; ======================================================================
+
+; One light into the lists of a rectangle of tiles. first: the list of its upper left tile; wide, high: 1 or more; number: x 16.
+; Returns how many lists were full. Uses a0 - a3, t0 - t3, t8, t9.
+ProcedureNaked.i ListRect(first.i, wide.i, high.i, number.i)
+  ASM
+    sll a0, a0, 0                       ; the list as an address
+    addu t9, zero, zero                 ; t9: the full ones
+nmr_row:
+    addu t0, a0, zero                   ; t0: the list
+    addu t1, a1, zero                   ; t1: tiles left in the row
+nmr_tile:
+    lbu t2, 0(t0)                       ; its length
+    sltiu t3, t2, 15
+    beq t3, zero, nmr_full
+    addu t8, t0, t2                     ; (delay slot)
+    sb a3, 1(t8)
+    addiu t2, t2, 1
+    sb t2, 0(t0)
+nmr_on:
+    addiu t1, t1, -1
+    bne t1, zero, nmr_tile
+    addiu t0, t0, 16                    ; (delay slot)
+    addiu a2, a2, -1
+    bne a2, zero, nmr_row
+    addiu a0, a0, 320                   ; (delay slot) the row below
+    jr ra
+    daddu a0, t9, zero                  ; (delay slot)
+nmr_full:
+    b nmr_on
+    addiu t9, t9, 1                     ; (delay slot)
+  EndASM
+EndProcedure
+
+; The lengths of all 440 lists to 0: the first doubleword of each.
+ProcedureNaked ListsClear(lists.i)
+  ASM
+    sll a0, a0, 0
+    addiu t1, zero, 440
+nmc_one:
+    sd zero, 0(a0)
+    addiu t1, t1, -1
+    bne t1, zero, nmc_one
+    addiu a0, a0, 16                    ; (delay slot)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+; All of them, 7,040 bytes, into uncached memory. The second half of a list goes only when it is used (more than 7 lights).
+ProcedureNaked ListsOut(lists.i, into.i)
+  ASM
+    sll a0, a0, 0
+    sll a1, a1, 0
+    addiu t1, zero, 440
+nmo_one:
+    ld t0, 0(a0)
+    dsrl32 t2, t0, 24                   ; the length
+    sltiu t2, t2, 8
+    bne t2, zero, nmo_short
+    sd t0, 0(a1)                        ; (delay slot)
+    ld t0, 8(a0)
+    sd t0, 8(a1)
+nmo_short:
+    addiu t1, t1, -1
+    addiu a0, a0, 16
+    bne t1, zero, nmo_one
+    addiu a1, a1, 16                    ; (delay slot)
+    jr ra
+    nop
+  EndASM
+EndProcedure

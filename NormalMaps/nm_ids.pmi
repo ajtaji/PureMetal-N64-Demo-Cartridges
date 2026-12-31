@@ -1,0 +1,7 @@
+; ======================================================================
+;  nm_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#NM_CMD_LIGHT = 40                ; nm_light.n64rsp
+; The code segments: the 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12 and 14 are free.
+#NM_SEG_LIGHT = 1

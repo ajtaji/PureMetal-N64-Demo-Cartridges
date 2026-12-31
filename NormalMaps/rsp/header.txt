@@ -1,0 +1,35 @@
+; ======================================================================
+;  nm_light.n64rsp - a picture's lighting, pixel by pixel, on the RSP's vector unit
+; ======================================================================
+;  MADE BY rsp/put.py FROM rsp/: a change is made there, not here.
+;
+;  THE COMMAND takes a picture's normals, its depth and its stone, and lights the stone where it lies: 320 x 176 pixels in 440 tiles
+;  of 16 x 8. Its arguments, addresses as the RCP counts them:
+;    0 the numbers, 216 bytes       1 the lights, 16 bytes each      2 how many lights, 1 to 16 (0: a time stamp, below)
+;    3 where the sums go, 16 bytes: "NRML", groups lit (a light each), the RCP's clock at the start and at the end
+;    4 the stone's colour, 16 bits a pixel, which becomes the picture
+;    5 the tiles' lists, 16 bytes each: how many lights, then up to 15 numbers x 16
+;    6 the normals, 32 bits a pixel. The Z buffer must be at half of that address + 0x1D0000 (normal_maps.n64, #ZBUFFER)
+;  With no lights it writes the RCP's clock and how far the RDP's commands have been written (DPC_END), 8 bytes, to argument 3.
+;
+;  FOR EACH GROUP OF 16 x 2 PIXELS, four a tile:
+;    1. unpack   the normals from their colours, brought to 0.42 long (the filter and the map leave them shorter or longer); the
+;                place of every second pixel each way, a QUAD of 2 x 2, from its depth; the way to it
+;    2. reach    for each light of the tile's list: is any quad of the group within 0.9 of its radius? If none is, the next
+;       lit      the way to the light and the half vector (Blinn, 1977) for each quad, the two angles for each of its four pixels:
+;                light = fall-off x (N.L + shine x the highlight), summed for red, green and blue. The highlight is N.H
+;                less its edge, 1 in the middle, to the fourth power
+;    3. out      the stone x (the light everywhere + the sum), dithered, 5 bits a colour
+;  So the normal and both angles are each pixel's own; the place, the fall-off and the two directions are a quad's.
+;
+;  THE NUMBERS (LightNumbers, LightConstants in normal_maps.n64; 16 bits each): + 0, + 16, + 32 how the way goes on over the pixels
+;  0 8 2 10 4 12 6 14 of a row, x y z; + 48 to + 143 constants, the dither's two rows the last 32 of them; + 144 the step two rows
+;  down, x y z 0, then the light everywhere, r g b 0; + 160 the dither's columns; + 176 the way through the upper left pixel, x y z 0;
+;  + 184 a step of 16 pixels to the right; + 192 the step from a row's last tile to the next row's first. A way of length 1 is 22,784.
+;  A LIGHT: its place from the eye, 511.75 a unit, 64 / its radius, red green blue (32,767 is full), the highlight's strength.
+;
+;  THE SCRATCH (2,560 bytes): 0 the lights; 256 and 1168 two sets, this tile's and the next one's: 512 normals, 128 Z words, 256
+;  pixels, 16 the list; 2080 what a group keeps, 256; 2336 the numbers. In their last 16 bytes, once they have been read: the
+;  return address, argument 3 and the clock.
+;  REGISTERS: every one is the program's own while its command runs (rspq_kernel.n64rsp), so none is kept for the caller.
+; ======================================================================
