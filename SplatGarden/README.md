@@ -97,7 +97,7 @@ It needs Python with numpy, and with Pillow for the fonts, and PureMetal Forge w
 - **While one stands, the picture stays.** As long as the camera is the same, nothing is chosen, sorted or drawn, so nothing flickers.
   In the tour the next other picture is prepared meanwhile.
 - **Three pictures share the memory**, so one may take a little longer than its 50 ms when others took less.
-- **The way back is a map.** For every half meter of the garden it holds the next step on the shortest way to the path, around stones,
+- **The way back is a map.** For every small square of the garden it holds the next step on the shortest way to the path, around stones,
   trees, lamps and the water.
 
 ## What is not done
