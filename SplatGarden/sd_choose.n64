@@ -1,0 +1,1461 @@
+; ======================================================================
+;  sd_choose.n64 - which cells are in the picture, and what part of each: two routines of VR4300 assembly, and the same in plain language
+; ======================================================================
+;  See, Turn and Jobs below are the plain language, for whoever wants to read how it goes. SplatSee and SplatDial are the assembly, around SplatCut of sm_order.n64: they take
+;  the same steps one by one, in the same doubles. The demo runs the assembly.
+;  THE PRICE OF WHAT STANDS UP. The more stones and trunks are in the picture, the dearer is a group for the order: 50 cycles each.
+;  A cell in the file, 16 numbers of 32 bits: its first group, how many, the middle x y z, the radius, half the width, half the height (256ths of
+;  a meter), the count (256ths), the mean half height and half width and how much they go together (65,536ths), its splats, the longest reach of
+;  one (32nds), 0, 0.
+;
+;  WHAT THE ASSEMBLY READS, made once by ChooseInit, doubles unless said:
+;    chK      its constants, and from 48 what part is tested, 56 the dial, 256 the most splats, 272 (32 bits each) cells seen, their groups, 1: a walk begins
+;    chHot    a cell's x y z radius; most cells are not in the picture, and nothing more of them is read
+;    chCold   64 bytes: its mean, the two halves squared, how much they go together, a quarter of the radius squared; 32 bits each: 40 its groups, how
+;             many, the longest reach, its radius x 2,050; 56 its middle x y z (16 bits, 32nds)
+;    chSeen   from its first multiple of 16 bytes on, 64 bytes for a cell in the picture: its share, cost, height, width, how much they go together, its splats in the picture; 48 its reach (32 bits)
+;             52 (32 bits) and 56: with #SD_REMEMBER SplatDial's own, its last step of 1,024 and what came of it
+;    chThing  x z radius top
+;  TWO RULES OF THE CPU: no multiplication and no branch within the two instructions after a mul.d; one instruction between a comparison and its branch.
+; ======================================================================
+; A SWITCH, set by who includes this, before it: #SD_REMEMBER 1, SplatDial keeps what each cell's last try came to (below). 0 when it is not set. The numbers are the same.
+CompilerIf Defined(SD_REMEMBER, #PB_Constant) = 0
+  #SD_REMEMBER = 0
+CompilerEndIf
+#SO_CELLS = 168
+#SO_THINGS = 28                           ; what stands up of the mesh: x, z, radius, top
+#SO_SEEN = 127                            ; cells in a picture, at most
+#SO_BUDGET = 35000000.0                   ; nanoseconds of the RDP for a picture's splats
+#SO_FOCAL = 166.25
+#SO_HX = 128.0 / #SO_FOCAL : #SO_HY = 96.0 / #SO_FOCAL
+#SO_ROW = 990.0 : #SO_PIXEL = 46.375 : #SO_SPLAT = 950.0                                   ; the prices: a line, a pixel, a splat with the RSP at work; then what they shrink by
+#SO_APART = 0.8984375 : #SO_UNTESTED = 0.5859375 : #SO_SOFT = 0.296875
+#SO_EVEN = 1.28125 : #SO_SWITCH = 256.0                                  ; (the second: the changes of the modes, for a splat on average)
+#SO_CPU_CELL = 2400.0 : #SO_CPU_TEST = 79.0 : #SO_CPU_RUN = 350.0 : #SO_CPU_THING = 50.0 : #SO_CPU_SPLAT = 168.0      ; cycles: a cell, a group, one used, one used for each thing, a splat
+#SO_JOB = 64 : #SO_UP = 128 : #SO_GROUP = 48      ; bytes of a job, a thing, a group (sm_order.n64)
+#SO_256 = 0.00390625 : #SO_16384 = 0.00006103515625 : #SO_65536 = 0.0000152587890625
+
+Global soCells.i, soThings.i, soGroups.i  ; where the files are
+Global soSeen.i, soUps.i, soDial.d, soShare.d = 0.375, soMost.d, soLooks.d, soFirst.i = 1
+Global soCpu.d                            ; the cycles that choosing and order may take
+Global soBx.d, soBy.d
+Global Dim ceX.d[#SO_CELLS], Dim ceY.d[#SO_CELLS], Dim ceZ.d[#SO_CELLS], Dim ceRad.d[#SO_CELLS], Dim ceMean.d[#SO_CELLS]
+Global Dim ceCount.d[#SO_CELLS], Dim ceVV.d[#SO_CELLS], Dim ceHH.d[#SO_CELLS], Dim ceBoth.d[#SO_CELLS]
+Global Dim thX.d[#SO_THINGS], Dim thZ.d[#SO_THINGS], Dim thW.d[#SO_THINGS], Dim thY.d[#SO_THINGS]
+Global Dim seCell.i[128]
+Global Dim seShare.d[128], Dim seCost.d[128], Dim seA.d[128], Dim seB.d[128], Dim seFit.d[128], Dim seAll.d[128]
+Global Dim sizeOf.d[1025]
+Global Dim chK.d[40], Dim chHot.d[#SO_CELLS * 4], Dim chCold.d[#SO_CELLS * 8], Dim chSeen.d[129 * 8], Dim chThing.d[#SO_THINGS * 4]
+Global Dim eyeV.d[9]                      ; forward, right, up
+Global Dim sideOf.d[15]                   ; the normals of the picture's sides, and forward
+
+; Once, behind the loading of the cells.
+Procedure ChooseInit()
+  Protected k.i, c.i, a.i, v.d, h.d, r.d
+  For k = 0 To #SO_CELLS - 1
+    c = soCells + k * 64
+    v = PeekL(c + 8) : ceX[k] = v * #SO_256 : v = PeekL(c + 12) : ceY[k] = v * #SO_256 : v = PeekL(c + 16) : ceZ[k] = v * #SO_256
+    v = PeekL(c + 20) : ceRad[k] = v * #SO_256
+    v = PeekL(c + 32) : ceCount[k] = v * #SO_256 : h = PeekL(c + 48) : ceMean[k] = ceCount[k] / h
+    v = PeekL(c + 36) : v = v * #SO_65536 : ceVV[k] = v * v
+    h = PeekL(c + 40) : h = h * #SO_65536 : ceHH[k] = h * h
+    v = PeekL(c + 44) : ceBoth[k] = v * #SO_65536
+  Next
+  For k = 0 To #SO_THINGS - 1
+    c = soThings + k * 16
+    v = PeekL(c) : thX[k] = v * #SO_256 : v = PeekL(c + 4) : thZ[k] = v * #SO_256 : v = PeekL(c + 8) : thW[k] = v * #SO_256 : v = PeekL(c + 12) : thY[k] = v * #SO_256
+  Next
+  For k = 0 To 1023                       ; (all / part) to the power 3/8, 3 at most
+    v = k : v = v + 0.5
+    r = LpmT3dSqrt(LpmT3dSqrt(1024.0 / v)) : r = r * LpmT3dSqrt(r)
+    If r > 3.0 : r = 3.0 : EndIf
+    sizeOf[k] = r
+  Next
+  sizeOf[1024] = 1.0
+  v = #WIDE * #WIDE : v = v * 0.25 / (#SO_FOCAL * #SO_FOCAL) + 1.0 : soBx = 1.0 / LpmT3dSqrt(v)
+  v = #HIGH * #HIGH : v = v * 0.25 / (#SO_FOCAL * #SO_FOCAL) + 1.0 : soBy = 1.0 / LpmT3dSqrt(v)
+  chK[0] = #SO_256 : chK[1] = #SO_16384 : chK[2] = #SO_HX : chK[3] = #SO_HY : chK[4] = soBx : chK[5] = soBy
+  chK[8] = #SO_FOCAL * #SO_FOCAL : chK[9] = 0.5 : chK[10] = 1.5 : chK[11] = 4.0 : chK[12] = 1.0 : chK[13] = 0.015625
+  chK[14] = 1024.0 : chK[15] = 256.0 : chK[16] = 406.0 : chK[17] = 1.75 : chK[18] = 4096.0 : chK[19] = 1.03125
+  chK[20] = 1.0625 : chK[21] = 2048.0 : chK[22] = 65536.0 : chK[23] = #SO_SOFT : chK[24] = 0.75 : chK[25] = #SO_ROW
+  chK[26] = #SO_PIXEL : chK[27] = #SO_SPLAT + #SO_SWITCH : chK[28] = #SO_BUDGET : chK[29] = 1.125 : chK[30] = #SIZE_ONE : chK[31] = 64.0
+  chK[36] = 2.0
+  For k = 0 To #SO_CELLS - 1
+    c = soCells + k * 64 : a = @chCold[0] + k * 64
+    chHot[k * 4] = ceX[k] : chHot[k * 4 + 1] = ceY[k] : chHot[k * 4 + 2] = ceZ[k] : chHot[k * 4 + 3] = ceRad[k]
+    chCold[k * 8] = ceMean[k] : chCold[k * 8 + 1] = ceVV[k] : chCold[k * 8 + 2] = ceHH[k] : chCold[k * 8 + 3] = ceBoth[k] : chCold[k * 8 + 4] = ceRad[k] * ceRad[k] * 0.25
+    PokeL(a + 40, soGroups + PeekL(c) * #SO_GROUP) : PokeL(a + 44, PeekL(c + 4)) : PokeL(a + 48, PeekL(c + 52)) : PokeL(a + 52, ((PeekL(c + 20) >> 3) + 2) * 2050)
+    PokeW(a + 56, (PeekL(c + 8) + 4) >> 3) : PokeW(a + 58, (PeekL(c + 12) + 4) >> 3) : PokeW(a + 60, (PeekL(c + 16) + 4) >> 3) : PokeW(a + 62, 0)
+  Next
+  For k = 0 To #SO_THINGS - 1 : chThing[k * 4] = thX[k] : chThing[k * 4 + 1] = thZ[k] : chThing[k * 4 + 2] = thW[k] : chThing[k * 4 + 3] = thY[k] : Next
+EndProcedure
+
+; One plane of a thing at p: normal (nx, ny, nz) in 2,048ths, least what it must be over, in 2,048ths of a 32nd, and whether a splat's reach
+; comes on top. The normal is there three times: packed for SplatOrder's one multiplication, as it is, and without signs.
+Procedure PlaneTo(p.i, nx.i, ny.i, nz.i, least.i, reach.i)
+  PokeQ(p, (nx << 44) + (ny << 22) + nz)
+  PokeW(p + 8, nx) : PokeW(p + 10, ny) : PokeW(p + 12, nz) : PokeL(p + 16, least) : PokeL(p + 20, reach)
+  If nx < 0 : nx = -nx : EndIf
+  If ny < 0 : ny = -ny : EndIf
+  If nz < 0 : nz = -nz : EndIf
+  PokeW(p + 24, nx) : PokeW(p + 26, ny) : PokeW(p + 28, nz)
+EndProcedure
+
+; What part of seen cell n the dial takes.
+Procedure.d PartOf(n.i)
+  Protected r.d = soDial * seShare[n]
+  If r < 0.015625 : r = 0.015625 : EndIf
+  If r > 1.0 : r = 1.0 : EndIf
+  ProcedureReturn r
+EndProcedure
+
+; The cells in the picture of the camera at at (twelve numbers of the path's), its things at ups, its groups cut. f: SplatOrder's frame, its places set.
+Procedure See(at.i, f.i, jobs.i, ups.i)
+  Protected k.i, n.i, m.i, c.i, t.i, a.i, p.i, tests.i
+  Protected ex.d, ey.d, ez.d, f0.d, f1.d, f2.d, r0.d, r1.d, r2.d, u0.d, u1.d, u2.d, dx.d, dy.d, dz.d, w.d, d.d, x.d, y.d, z.d, rad.d, low.d
+  Protected g.d, s.d, v.d, q.d, p0.d, p1.d, p2.d, p3.d, hz.d, s1.d, ux.d, uz.d, e.d, mix.d
+  v = PeekL(at) : ex = v * #SO_256 : v = PeekL(at + 4) : ey = v * #SO_256 : v = PeekL(at + 8) : ez = v * #SO_256
+  For k = 0 To 8 : v = PeekL(at + 12 + k * 4) : eyeV[k] = v * #SO_16384 : Next
+  f0 = eyeV[0] : f1 = eyeV[1] : f2 = eyeV[2] : r0 = eyeV[3] : r1 = eyeV[4] : r2 = eyeV[5] : u0 = eyeV[6] : u1 = eyeV[7] : u2 = eyeV[8]
+  For k = 0 To 2 : PokeL(f + k * 4, (PeekL(at + k * 4) + 4) >> 3) : Next
+  p = ups
+  For k = 0 To #SO_THINGS - 1
+    dx = thX[k] - ex : dz = thZ[k] - ez : w = thW[k]
+    x = dx * f0 + dz * f2
+    v = 0.0 - w
+    If x > v
+      s = dx * r0 + dz * r2 : If s < 0.0 : s = 0.0 - s : EndIf
+      If x < 0.0 : x = 0.0 - x : EndIf
+      v = x * #SO_HX * 1.03125 + w * 1.5
+      If s < v
+        q = dx * dx + dz * dz
+        v = w * w * 1.0625 : If q < v : q = v : EndIf
+        d = LpmT3dSqrt(q)
+        v = 1.0 / d : ux = dx * v : uz = dz * v
+        s = w * v                         ; the sine and the cosine of half the angle that it takes
+        q = 1.0 - s * s : q = LpmT3dSqrt(q)
+        y = thY[k] - ey
+        If y > 0.0 : v = d - w : Else : v = d + w : EndIf
+        e = y / v
+        v = e * e + 1.0 : v = 1.0 / LpmT3dSqrt(v)
+        PlaneTo(p, LpmT3dTrunc((uz * q - ux * s) * 2048.0), 0, LpmT3dTrunc((0.0 - ux * q - uz * s) * 2048.0), 0, -1)
+        PlaneTo(p + 32, LpmT3dTrunc((0.0 - uz * q - ux * s) * 2048.0), 0, LpmT3dTrunc((ux * q - uz * s) * 2048.0), 0, -1)
+        PlaneTo(p + 64, LpmT3dTrunc((0.0 - e * ux * v) * 2048.0), LpmT3dTrunc(v * 2048.0), LpmT3dTrunc((0.0 - e * uz * v) * 2048.0), 0, -1)
+        PlaneTo(p + 96, LpmT3dTrunc((0.0 - ux) * 2048.0), 0, LpmT3dTrunc((0.0 - uz) * 2048.0), LpmT3dTrunc((w - d) * 65536.0), 0)
+        p = p + #SO_UP
+      EndIf
+    EndIf
+  Next
+  soUps = (p - ups) / #SO_UP
+  For k = 0 To 2
+    sideOf[k] = (#SO_HX * eyeV[k] - eyeV[k + 3]) * soBx : sideOf[k + 3] = (#SO_HX * eyeV[k] + eyeV[k + 3]) * soBx
+    sideOf[k + 6] = (#SO_HY * eyeV[k] - eyeV[k + 6]) * soBy : sideOf[k + 9] = (#SO_HY * eyeV[k] + eyeV[k + 6]) * soBy
+    sideOf[k + 12] = eyeV[k]
+  Next
+  mix = (#SO_UNTESTED + (#SO_APART - #SO_UNTESTED) * soShare) * #SO_EVEN
+  a = jobs
+  For k = 0 To #SO_CELLS - 1
+    dx = ceX[k] - ex : dy = ceY[k] - ey : dz = ceZ[k] - ez : rad = ceRad[k] : low = 0.0 - rad
+    z = dx * f0 + dy * f1 + dz * f2
+    If z < low : Continue : EndIf
+    x = dx * r0 + dy * r1 + dz * r2
+    hz = #SO_HX * z
+    p0 = (hz - x) * soBx : If p0 < low : Continue : EndIf
+    p1 = (hz + x) * soBx : If p1 < low : Continue : EndIf
+    y = dx * u0 + dy * u1 + dz * u2
+    hz = #SO_HY * z
+    p2 = (hz - y) * soBy : If p2 < low : Continue : EndIf
+    p3 = (hz + y) * soBy : If p3 < low : Continue : EndIf
+    If n >= #SO_SEEN : n = n + 1 : Break : EndIf          ; no room: the caller says so and ends
+    m = 0
+    If p0 < rad : m = 1 : EndIf
+    If p1 < rad : m = m + 2 : EndIf
+    If p2 < rad : m = m + 4 : EndIf
+    If p3 < rad : m = m + 8 : EndIf
+    If z < rad : m = m + 16 : EndIf
+    q = dx * dx + dy * dy + dz * dz
+    d = LpmT3dSqrt(q)
+    v = 1.0 / (q + rad * rad * 0.25)
+    g = #SO_FOCAL * #SO_FOCAL * v
+    s = dy * dy * v
+    w = d - rad * 0.5 : If w < 1.5 : w = 1.5 : EndIf
+    s1 = 1.0 - s
+    seCell[n] = k : seShare[n] = 4.0 / (w * w) : seCost[n] = ceMean[k] * mix
+    seA[n] = g * (ceVV[k] * s1 + ceHH[k] * s) : seB[n] = g * ceHH[k] : seFit[n] = 1.0 + ceBoth[k] * s1
+    c = soCells + k * 64 : t = PeekL(c + 4) : tests = tests + t
+    PokeL(a, soGroups + PeekL(c) * #SO_GROUP) : PokeL(a + 4, t) : PokeL(a + 12, n) : PokeL(a + 20, m)
+    PokeL(a + 24, LpmT3dTrunc(d * 406.0))
+    v = d - rad
+    t = 0 : If v < 1.75 : t = 1 : EndIf
+    PokeL(a + 28, t)
+    v = PartOf(n) : v = sizeOf[LpmT3dTrunc(v * 1024.0)] : PokeL(a + 16, LpmT3dTrunc(v * 256.0))      ; as large as they are with the dial where it is
+    PokeL(a + 32, (PeekL(c + 8) + 4) >> 3) : PokeL(a + 36, (PeekL(c + 12) + 4) >> 3) : PokeL(a + 40, (PeekL(c + 16) + 4) >> 3)
+    PokeL(a + 56, ((PeekL(c + 20) >> 3) + 2) * 2050)
+    n = n + 1 : a = a + #SO_JOB
+  Next
+  soSeen = n
+  If n = 0 Or n > #SO_SEEN : ProcedureReturn : EndIf
+  For n = 0 To 4
+    For k = 0 To 2
+      v = sideOf[n * 3 + k]
+      t = LpmT3dTrunc(v * 4096.0)
+      PokeL(f + 16 + n * 32 + k * 4, t)
+      If t < 0 : t = -t : EndIf
+      PokeL(f + 32 + n * 32 + k * 4, t)
+    Next
+  Next
+  PokeL(f + 200, jobs) : PokeL(f + 204, soSeen) : PokeL(f + 236, ups) : PokeL(f + 240, soUps)
+  t = SplatCut(f)
+  a = jobs
+  For n = 0 To soSeen - 1
+    v = PeekL(a + 48) : w = PeekL(a + 52)
+    seAll[n] = v : seCost[n] = seCost[n] * ((w + v) * 0.5)
+    a = a + #SO_JOB
+  Next
+  v = soSeen : w = tests : x = t : y = soUps
+  soMost = (soCpu - #SO_CPU_CELL * v - #SO_CPU_TEST * w - (#SO_CPU_RUN + #SO_CPU_THING * y) * x) / #SO_CPU_SPLAT - 0.625 * x      ; (each group's last splat is there in part)
+EndProcedure
+
+; A walk begins: nothing is known of a picture before.
+Procedure Restart()
+  soFirst = 1 : soDial = 0.0 : soShare = 0.375
+  chK[7] = 0.0 : PokeL(@chK[0] + 280, 1)
+EndProcedure
+
+; What all cells cost with the dial at e, nanoseconds of the RDP; soLooks: how many splats the CPU looks at.
+Procedure.d AllCost(e.d)
+  Protected n.i, r.d, k.d, lines.d, wide.d, total.d = 0.0, looks.d = 0.0
+  For n = 0 To soSeen - 1
+    r = e * seShare[n]
+    If r < 0.015625 : r = 0.015625 : EndIf
+    If r > 1.0 : r = 1.0 : EndIf
+    k = sizeOf[LpmT3dTrunc(r * 1024.0)]
+    k = k * k
+    lines = LpmT3dSqrt(seA[n] * k + #SO_SOFT) * 2.0 + 0.75
+    wide = (LpmT3dSqrt(seB[n] * k + #SO_SOFT) * 2.0 + 1.0) * seFit[n]
+    total = total + seCost[n] * r * (#SO_SPLAT + #SO_SWITCH + lines * (#SO_ROW + wide * #SO_PIXEL))
+    looks = looks + seAll[n] * r
+  Next
+  soLooks = looks
+  ProcedureReturn total
+EndProcedure
+
+; The dial for this picture.
+Procedure Turn()
+  Protected lo.d = 0.0, hi.d = 64.0, e.d, m.d, v.d, k.i
+  If soFirst
+    soFirst = 0
+    For k = 1 To 14
+      e = (lo + hi) * 0.5
+      v = AllCost(e)
+      If v > #SO_BUDGET Or soLooks > soMost : hi = e : Else : lo = e : EndIf
+    Next
+    soDial = lo
+  EndIf
+  v = AllCost(soDial)
+  m = 1.0 + (#SO_BUDGET / v - 1.0) * 1.75
+  v = 1.0 + (soMost / soLooks - 1.0) * 1.125
+  If v < m : m = v : EndIf
+  If m < 0.5 : m = 0.5 : EndIf
+  If m > 2.0 : m = 2.0 : EndIf
+  soDial = soDial * m
+EndProcedure
+
+; What the dial makes of the jobs of See, and the sizes at sizes. How many splats SplatOrder can look at, at most.
+Procedure.i Jobs(jobs.i, sizes.i)
+  Protected n.i, c.i, a.i = jobs, t.i, most.i, r.d, s.d
+  For n = 0 To soSeen - 1
+    c = soCells + seCell[n] * 64
+    r = PartOf(n)
+    s = sizeOf[LpmT3dTrunc(r * 1024.0)]
+    t = LpmT3dTrunc(r * 65536.0)
+    PokeL(a + 8, t)
+    most = most + ((PeekL(a + 48) * t) >> 16) + PeekL(a + 44) * 2
+    t = LpmT3dTrunc(s * 256.0)
+    PokeL(a + 16, t) : PokeL(a + 60, ((PeekL(c + 52) * t) >> 8) << 11)
+    PokeW(sizes + n * 2, LpmT3dTrunc(s * #SIZE_ONE))
+    a = a + #SO_JOB
+  Next
+  ProcedureReturn most
+EndProcedure
+
+
+; ----------------------------------------------------------------------
+;  THE SAME IN ASSEMBLY
+; ----------------------------------------------------------------------
+; See without the cut. a0 twelve numbers of the path's, a1 SplatOrder's frame, a2 the jobs (at a multiple of 16 bytes), a3 the things. Result a0: cells in the picture, 128 when there
+; is no room for them. Writes the frame (0 - 175, 200, 204, 236, 240), the jobs but for what SplatCut and SplatDial put there, the things, eyeV, chSeen.
+ProcedureNaked.i SplatSee(at.i, frame.i, jobs.i, things.i)
+  ASM
+    daddiu sp, sp, -80
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    sd s2, 16(sp)
+    sd s3, 24(sp)
+    sd s4, 32(sp)
+    sd s5, 40(sp)
+    sd s6, 48(sp)
+    sd s7, 56(sp)
+    sd ra, 64(sp)
+    sd fp, 72(sp)
+    sll s1, a1, 0                           ; s1 = the frame
+    sll s2, a2, 0                           ; s2 = the next job
+    sll a7, a3, 0                           ; a7 = the next thing
+    sll a0, a0, 0
+    la s0, global_chk                       ; s0 = the constants
+    sw s2, 200(s1)
+    sw a7, 236(s1)
+    ; the eye and its directions
+    ldc1 $f30, 0(s0)
+    lw t0, 0(a0)
+    mtc1 t0, $f9
+    nop
+    cvt.d.w $f9, $f9
+    lw t1, 4(a0)
+    mtc1 t1, $f10
+    nop
+    cvt.d.w $f10, $f10
+    lw t2, 8(a0)
+    mtc1 t2, $f11
+    nop
+    cvt.d.w $f11, $f11
+    mul.d $f9, $f9, $f30
+    addiu t0, t0, 4
+    sra t0, t0, 3
+    sw t0, 0(s1)
+    mul.d $f10, $f10, $f30
+    addiu t1, t1, 4
+    sra t1, t1, 3
+    sw t1, 4(s1)
+    mul.d $f11, $f11, $f30
+    addiu t2, t2, 4
+    sra t2, t2, 3
+    sw t2, 8(s1)
+    ldc1 $f30, 8(s0)
+    la t3, global_eyev
+    lw t0, 12(a0)
+    mtc1 t0, $f0
+    nop
+    cvt.d.w $f0, $f0
+    mul.d $f0, $f0, $f30
+    sdc1 $f0, 0(t3)
+    lw t0, 16(a0)
+    mtc1 t0, $f1
+    nop
+    cvt.d.w $f1, $f1
+    mul.d $f1, $f1, $f30
+    sdc1 $f1, 8(t3)
+    lw t0, 20(a0)
+    mtc1 t0, $f2
+    nop
+    cvt.d.w $f2, $f2
+    mul.d $f2, $f2, $f30
+    sdc1 $f2, 16(t3)
+    lw t0, 24(a0)
+    mtc1 t0, $f3
+    nop
+    cvt.d.w $f3, $f3
+    mul.d $f3, $f3, $f30
+    sdc1 $f3, 24(t3)
+    lw t0, 28(a0)
+    mtc1 t0, $f4
+    nop
+    cvt.d.w $f4, $f4
+    mul.d $f4, $f4, $f30
+    sdc1 $f4, 32(t3)
+    lw t0, 32(a0)
+    mtc1 t0, $f5
+    nop
+    cvt.d.w $f5, $f5
+    mul.d $f5, $f5, $f30
+    sdc1 $f5, 40(t3)
+    lw t0, 36(a0)
+    mtc1 t0, $f6
+    nop
+    cvt.d.w $f6, $f6
+    mul.d $f6, $f6, $f30
+    sdc1 $f6, 48(t3)
+    lw t0, 40(a0)
+    mtc1 t0, $f7
+    nop
+    cvt.d.w $f7, $f7
+    mul.d $f7, $f7, $f30
+    sdc1 $f7, 56(t3)
+    lw t0, 44(a0)
+    mtc1 t0, $f8
+    nop
+    cvt.d.w $f8, $f8
+    mul.d $f8, $f8, $f30
+    sdc1 $f8, 64(t3)
+    ldc1 $f12, 16(s0)
+    ldc1 $f13, 24(s0)
+    ldc1 $f14, 32(s0)
+    ldc1 $f15, 40(s0)
+    dmtc1 zero, $f31                        ; $f31 = 0
+    ; THE THINGS: dx dz $f16 $f17, its radius $f18, ahead $f19
+    la t8, global_chthing
+    addiu t9, t8, 896
+se_thing:
+    ldc1 $f16, 0(t8)
+    ldc1 $f17, 8(t8)
+    ldc1 $f18, 16(t8)
+    sub.d $f16, $f16, $f9
+    sub.d $f17, $f17, $f11
+    mul.d $f19, $f16, $f0
+    sub.d $f21, $f31, $f18
+    nop
+    mul.d $f20, $f17, $f2
+    add.d $f19, $f19, $f20
+    c.olt.d $f21, $f19
+    nop
+    bc1f se_thing9
+    nop
+    mul.d $f20, $f16, $f3
+    nop
+    nop
+    mul.d $f21, $f17, $f5
+    add.d $f20, $f20, $f21
+    abs.d $f20, $f20
+    abs.d $f19, $f19
+    ldc1 $f22, 152(s0)
+    ldc1 $f23, 80(s0)
+    mul.d $f19, $f19, $f12
+    nop
+    nop
+    mul.d $f19, $f19, $f22
+    nop
+    nop
+    mul.d $f21, $f18, $f23
+    add.d $f19, $f19, $f21
+    c.olt.d $f20, $f19
+    nop
+    bc1f se_thing9
+    nop
+    ldc1 $f22, 160(s0)
+    ldc1 $f26, 96(s0)
+    mul.d $f19, $f16, $f16
+    nop
+    nop
+    mul.d $f20, $f17, $f17
+    add.d $f19, $f19, $f20
+    nop
+    mul.d $f20, $f18, $f18
+    nop
+    nop
+    mul.d $f20, $f20, $f22
+    c.olt.d $f19, $f20
+    nop
+    bc1f se_thing1
+    nop
+    mov.d $f19, $f20
+se_thing1:
+    sqrt.d $f19, $f19                       ; $f19 = d
+    div.d $f20, $f26, $f19
+    mul.d $f16, $f16, $f20
+    nop
+    nop
+    mul.d $f17, $f17, $f20                  ; $f16 $f17 = the way to it
+    nop
+    nop
+    mul.d $f20, $f18, $f20                  ; $f20 = the sine
+    nop
+    nop
+    mul.d $f21, $f20, $f20
+    sub.d $f21, $f26, $f21
+    sqrt.d $f21, $f21                       ; $f21 = the cosine
+    ldc1 $f22, 24(t8)
+    sub.d $f22, $f22, $f10
+    add.d $f23, $f19, $f18
+    c.olt.d $f31, $f22
+    nop
+    bc1f se_thing2
+    nop
+    sub.d $f23, $f19, $f18
+se_thing2:
+    div.d $f22, $f22, $f23                  ; $f22 = e
+    mul.d $f23, $f22, $f22
+    add.d $f23, $f23, $f26
+    sqrt.d $f23, $f23
+    div.d $f23, $f26, $f23                  ; $f23 = v
+    ldc1 $f29, 168(s0)
+    mul.d $f24, $f17, $f21                  ; uz c
+    nop
+    nop
+    mul.d $f25, $f16, $f20                  ; ux s
+    nop
+    nop
+    mul.d $f27, $f16, $f21                  ; ux c
+    nop
+    nop
+    mul.d $f28, $f17, $f20                  ; uz s
+    addiu a5, zero, -1
+    ; left of it, right of it, over it, before it
+    sub.d $f30, $f24, $f25
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t0, $f30
+    sub.d $f30, $f31, $f27
+    sub.d $f30, $f30, $f28
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t2, $f30
+    dsll32 v0, t0, 12
+    daddu v0, v0, t2
+    sd v0, 0(a7)
+    sh t0, 8(a7)
+    sh zero, 10(a7)
+    sh t2, 12(a7)
+    sw zero, 16(a7)
+    sw a5, 20(a7)
+    sra at, t0, 31
+    xor v0, t0, at
+    subu v0, v0, at
+    sh v0, 24(a7)
+    sh zero, 26(a7)
+    sra at, t2, 31
+    xor v0, t2, at
+    subu v0, v0, at
+    sh v0, 28(a7)
+    sub.d $f30, $f31, $f24
+    sub.d $f30, $f30, $f25
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t0, $f30
+    sub.d $f30, $f27, $f28
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t2, $f30
+    dsll32 v0, t0, 12
+    daddu v0, v0, t2
+    sd v0, 32(a7)
+    sh t0, 40(a7)
+    sh zero, 42(a7)
+    sh t2, 44(a7)
+    sw zero, 48(a7)
+    sw a5, 52(a7)
+    sra at, t0, 31
+    xor v0, t0, at
+    subu v0, v0, at
+    sh v0, 56(a7)
+    sh zero, 58(a7)
+    sra at, t2, 31
+    xor v0, t2, at
+    subu v0, v0, at
+    sh v0, 60(a7)
+    mul.d $f30, $f22, $f16
+    nop
+    nop
+    mul.d $f30, $f30, $f23
+    sub.d $f30, $f31, $f30
+    nop
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t0, $f30
+    mul.d $f30, $f23, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t1, $f30
+    mul.d $f30, $f22, $f17
+    nop
+    nop
+    mul.d $f30, $f30, $f23
+    sub.d $f30, $f31, $f30
+    nop
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t2, $f30
+    dsll32 v0, t0, 12
+    dsll v1, t1, 22
+    daddu v0, v0, v1
+    daddu v0, v0, t2
+    sd v0, 64(a7)
+    sh t0, 72(a7)
+    sh t1, 74(a7)
+    sh t2, 76(a7)
+    sw zero, 80(a7)
+    sw a5, 84(a7)
+    sra at, t0, 31
+    xor v0, t0, at
+    subu v0, v0, at
+    sh v0, 88(a7)
+    sra at, t1, 31
+    xor v0, t1, at
+    subu v0, v0, at
+    sh v0, 90(a7)
+    sra at, t2, 31
+    xor v0, t2, at
+    subu v0, v0, at
+    sh v0, 92(a7)
+    ldc1 $f25, 176(s0)
+    sub.d $f30, $f31, $f16
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t0, $f30
+    sub.d $f30, $f31, $f17
+    mul.d $f30, $f30, $f29
+    trunc.w.d $f30, $f30
+    mfc1 t2, $f30
+    sub.d $f30, $f18, $f19
+    mul.d $f30, $f30, $f25
+    trunc.w.d $f30, $f30
+    mfc1 t3, $f30
+    dsll32 v0, t0, 12
+    daddu v0, v0, t2
+    sd v0, 96(a7)
+    sh t0, 104(a7)
+    sh zero, 106(a7)
+    sh t2, 108(a7)
+    sw t3, 112(a7)
+    sw zero, 116(a7)
+    sra at, t0, 31
+    xor v0, t0, at
+    subu v0, v0, at
+    sh v0, 120(a7)
+    sh zero, 122(a7)
+    sra at, t2, 31
+    xor v0, t2, at
+    subu v0, v0, at
+    sh v0, 124(a7)
+    addiu a7, a7, 128
+se_thing9:
+    addiu t8, t8, 32
+    bne t8, t9, se_thing
+    nop
+    lw v0, 236(s1)
+    subu v0, a7, v0
+    sra v0, v0, 7
+    sw v0, 240(s1)
+    ; THE SIDES OF THE PICTURE, 4,096ths, and forward
+    ldc1 $f29, 144(s0)
+    mul.d $f16, $f12, $f0
+    nop
+    nop
+    mul.d $f17, $f13, $f0
+    sub.d $f18, $f16, $f3
+    nop
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 16(s1)
+    sw t1, 32(s1)
+    add.d $f18, $f16, $f3
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 48(s1)
+    sw t1, 64(s1)
+    sub.d $f18, $f17, $f6
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 80(s1)
+    sw t1, 96(s1)
+    add.d $f18, $f17, $f6
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 112(s1)
+    sw t1, 128(s1)
+    mul.d $f18, $f0, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 144(s1)
+    sw t1, 160(s1)
+    mul.d $f16, $f12, $f1
+    nop
+    nop
+    mul.d $f17, $f13, $f1
+    sub.d $f18, $f16, $f4
+    nop
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 20(s1)
+    sw t1, 36(s1)
+    add.d $f18, $f16, $f4
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 52(s1)
+    sw t1, 68(s1)
+    sub.d $f18, $f17, $f7
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 84(s1)
+    sw t1, 100(s1)
+    add.d $f18, $f17, $f7
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 116(s1)
+    sw t1, 132(s1)
+    mul.d $f18, $f1, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 148(s1)
+    sw t1, 164(s1)
+    mul.d $f16, $f12, $f2
+    nop
+    nop
+    mul.d $f17, $f13, $f2
+    sub.d $f18, $f16, $f5
+    nop
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 24(s1)
+    sw t1, 40(s1)
+    add.d $f18, $f16, $f5
+    mul.d $f18, $f18, $f14
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 56(s1)
+    sw t1, 72(s1)
+    sub.d $f18, $f17, $f8
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 88(s1)
+    sw t1, 104(s1)
+    add.d $f18, $f17, $f8
+    mul.d $f18, $f18, $f15
+    nop
+    nop
+    mul.d $f18, $f18, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 120(s1)
+    sw t1, 136(s1)
+    mul.d $f18, $f2, $f29
+    trunc.w.d $f18, $f18
+    mfc1 t0, $f18
+    nop
+    sra at, t0, 31
+    xor t1, t0, at
+    subu t1, t1, at
+    sw t0, 152(s1)
+    sw t1, 168(s1)
+    ; THE CELLS. s3 the cell's x y z radius, s4 the rest of it, s5 what is kept of one that is seen, s7 how many, a6 their groups
+    la s3, global_chhot
+    la s4, global_chcold
+    la s5, global_chseen
+    addiu s6, s3, 5376
+    addu s7, zero, zero
+    addu a6, zero, zero
+    la fp, global_sizeof
+    addiu s5, s5, 15
+    addiu v0, zero, -16
+    and s5, s5, v0
+se_cell:
+    ldc1 $f16, 0(s3)
+    ldc1 $f17, 8(s3)
+    ldc1 $f18, 16(s3)
+    ldc1 $f19, 24(s3)
+    sub.d $f16, $f16, $f9
+    sub.d $f17, $f17, $f10
+    sub.d $f18, $f18, $f11
+    sub.d $f20, $f31, $f19                  ; $f16 - $f18 from the eye, $f20 = - radius
+    mul.d $f21, $f16, $f0
+    nop
+    nop
+    mul.d $f30, $f17, $f1
+    add.d $f21, $f21, $f30
+    nop
+    mul.d $f30, $f18, $f2
+    add.d $f21, $f21, $f30
+    c.olt.d $f21, $f20
+    nop
+    bc1t se_next
+    nop
+    mul.d $f22, $f16, $f3
+    nop
+    nop
+    mul.d $f30, $f17, $f4
+    add.d $f22, $f22, $f30
+    nop
+    mul.d $f30, $f18, $f5
+    add.d $f22, $f22, $f30
+    nop
+    mul.d $f23, $f12, $f21
+    sub.d $f24, $f23, $f22
+    nop
+    mul.d $f24, $f24, $f14
+    c.olt.d $f24, $f20
+    nop
+    bc1t se_next
+    nop
+    add.d $f25, $f23, $f22
+    mul.d $f25, $f25, $f14
+    c.olt.d $f25, $f20
+    nop
+    bc1t se_next
+    nop
+    mul.d $f22, $f16, $f6
+    nop
+    nop
+    mul.d $f30, $f17, $f7
+    add.d $f22, $f22, $f30
+    nop
+    mul.d $f30, $f18, $f8
+    add.d $f22, $f22, $f30
+    nop
+    mul.d $f23, $f13, $f21
+    sub.d $f26, $f23, $f22
+    nop
+    mul.d $f26, $f26, $f15
+    c.olt.d $f26, $f20
+    nop
+    bc1t se_next
+    nop
+    add.d $f27, $f23, $f22
+    mul.d $f27, $f27, $f15
+    c.olt.d $f27, $f20
+    nop
+    bc1t se_next
+    nop
+    slti v0, s7, 127
+    bne v0, zero, se_room
+    nop
+    j se_done
+    addiu s7, s7, 1                         ; no room: the caller says so and ends
+se_room:
+    ; its job and what is kept of it: lines of the cache, made without reading memory first (every byte that is used is written)
+    cache 0xD, 0(s2)
+    cache 0xD, 16(s2)
+    cache 0xD, 32(s2)
+    cache 0xD, 48(s2)
+    cache 0xD, 0(s5)
+    cache 0xD, 16(s5)
+    cache 0xD, 32(s5)
+    cache 0xD, 48(s5)
+    ; the sides that it crosses
+    addu t0, zero, zero
+    c.olt.d $f24, $f19
+    nop
+    bc1f se_in0
+    nop
+    ori t0, t0, 1
+se_in0:
+    c.olt.d $f25, $f19
+    nop
+    bc1f se_in1
+    nop
+    ori t0, t0, 2
+se_in1:
+    c.olt.d $f26, $f19
+    nop
+    bc1f se_in2
+    nop
+    ori t0, t0, 4
+se_in2:
+    c.olt.d $f27, $f19
+    nop
+    bc1f se_in3
+    nop
+    ori t0, t0, 8
+se_in3:
+    c.olt.d $f21, $f19
+    nop
+    bc1f se_in4
+    nop
+    ori t0, t0, 16
+se_in4:
+    sw t0, 20(s2)
+    ; how far it is, $f22; its square, $f24
+    ldc1 $f26, 96(s0)
+    ldc1 $f27, 72(s0)
+    mul.d $f24, $f16, $f16
+    lw t0, 40(s4)
+    lw t1, 44(s4)
+    mul.d $f25, $f17, $f17
+    sw t0, 0(s2)
+    sw t1, 4(s2)
+    add.d $f24, $f24, $f25
+    mul.d $f23, $f18, $f18
+    addu a6, a6, t1
+    sw s7, 12(s2)
+    add.d $f24, $f24, $f23
+    sqrt.d $f22, $f24
+    ldc1 $f23, 32(s4)
+    add.d $f24, $f24, $f23
+    div.d $f24, $f26, $f24                  ; $f24 = v
+    mul.d $f25, $f25, $f24                  ; $f25 = s
+    ldc1 $f23, 64(s0)
+    nop
+    mul.d $f24, $f23, $f24                  ; $f24 = g
+    nop
+    nop
+    mul.d $f23, $f19, $f27
+    sub.d $f23, $f22, $f23
+    ldc1 $f28, 80(s0)
+    c.olt.d $f23, $f28
+    nop
+    bc1f se_w
+    nop
+    mov.d $f23, $f28
+se_w:
+    mul.d $f23, $f23, $f23
+    ldc1 $f28, 88(s0)
+    div.d $f23, $f28, $f23
+    sdc1 $f23, 0(s5)                        ; $f23 = its share
+    ldc1 $f28, 0(s4)
+    ldc1 $f29, 48(s0)
+    mul.d $f28, $f28, $f29
+    sdc1 $f28, 8(s5)                        ; its cost
+    sub.d $f29, $f26, $f25                  ; s1
+    ldc1 $f28, 8(s4)
+    mul.d $f28, $f28, $f29
+    ldc1 $f30, 16(s4)
+    nop
+    mul.d $f25, $f30, $f25
+    add.d $f28, $f28, $f25
+    nop
+    mul.d $f28, $f24, $f28
+    sdc1 $f28, 16(s5)                       ; A
+    nop
+    mul.d $f30, $f24, $f30
+    sdc1 $f30, 24(s5)                       ; B
+    ldc1 $f28, 24(s4)
+    mul.d $f28, $f28, $f29
+    add.d $f28, $f28, $f26
+    sdc1 $f28, 32(s5)                       ; how much they go together
+    ldc1 $f28, 128(s0)
+    mul.d $f28, $f22, $f28
+    sub.d $f22, $f22, $f19
+    trunc.w.d $f30, $f28
+    mfc1 t0, $f30
+    ldc1 $f28, 136(s0)
+    sw t0, 24(s2)
+    addu t1, zero, zero
+    c.olt.d $f22, $f28
+    nop
+    bc1f se_far
+    nop
+    addiu t1, zero, 1
+se_far:
+    sw t1, 28(s2)
+    ; how large its splats are, with the dial where it is
+    ldc1 $f28, 56(s0)
+    mul.d $f23, $f28, $f23
+    ldc1 $f28, 104(s0)
+    c.olt.d $f23, $f28
+    nop
+    bc1f se_p1
+    nop
+    mov.d $f23, $f28
+se_p1:
+    c.olt.d $f26, $f23
+    nop
+    bc1f se_p2
+    nop
+    mov.d $f23, $f26
+se_p2:
+    ldc1 $f28, 112(s0)
+    mul.d $f23, $f23, $f28
+    trunc.w.d $f30, $f23
+    mfc1 t0, $f30
+    ldc1 $f28, 120(s0)
+    sll t0, t0, 3
+    addu t0, t0, fp
+    ldc1 $f23, 0(t0)
+    mul.d $f23, $f23, $f28
+    trunc.w.d $f30, $f23
+    mfc1 t0, $f30
+    nop
+    sw t0, 16(s2)
+    lh t0, 56(s4)
+    lh t1, 58(s4)
+    lh t2, 60(s4)
+    lw t3, 52(s4)
+    sw t0, 32(s2)
+    sw t1, 36(s2)
+    sw t2, 40(s2)
+    sw t3, 56(s2)
+    lw t0, 48(s4)
+    sw t0, 48(s5)                           ; the longest reach, for SplatDial
+    addiu s7, s7, 1
+    addiu s5, s5, 64
+    addiu s2, s2, 64
+se_next:
+    addiu s3, s3, 32
+    bne s3, s6, se_cell
+    addiu s4, s4, 64
+se_done:
+    sw s7, 204(s1)
+    sw s7, 272(s0)
+    sw a6, 276(s0)
+    addu a0, s7, zero
+    ld s0, 0(sp)
+    ld s1, 8(sp)
+    ld s2, 16(sp)
+    ld s3, 24(sp)
+    ld s4, 32(sp)
+    ld s5, 40(sp)
+    ld s6, 48(sp)
+    ld s7, 56(sp)
+    ld ra, 64(sp)
+    ld fp, 72(sp)
+    jr ra
+    daddiu sp, sp, 80
+  EndASM
+EndProcedure
+
+; Turn and Jobs, and the end of See. a0 the jobs after SplatCut, a1 the sizes. Result a0: how many splats SplatOrder can look at, at most.
+; WITH #SD_REMEMBER. 15 times it is asked what all cells cost (di_all), each time with another dial. A cell's share becomes one of 1,024 steps, and from the step alone come its
+; splats' size, two square roots and the nanoseconds of one splat ($f2 at the end). As the dial closes in, most cells stay on their step. So a cell keeps its step at 52 and those
+; nanoseconds at 56 of its entry, and when the step is the same again they are read, not worked out: the same 64 bits, so every sum, the dial and the jobs are the same. di_cost
+; sets every step to -1, which none is: SplatSee has just made the entries' lines in the cache without reading memory, and what is at 52 is anything.
+ProcedureNaked.i SplatDial(jobs.i, sizes.i)
+  ASM
+    daddiu sp, sp, -80
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    sd s2, 16(sp)
+    sd s3, 24(sp)
+    sd s4, 32(sp)
+    sd s5, 40(sp)
+    sd s6, 48(sp)
+    sd s7, 56(sp)
+    sd ra, 64(sp)
+    sd fp, 72(sp)
+    sll s1, a0, 0                           ; s1 = the jobs
+    sll s2, a1, 0                           ; s2 = the sizes
+    la s0, global_chk
+    la s5, global_chseen
+    addiu s5, s5, 15
+    addiu v0, zero, -16
+    and s5, s5, v0
+    la fp, global_sizeof
+    lw s7, 272(s0)                          ; s7 = how many cells
+    ; what each costs: by the splats that it has in the picture, half of those that a side crosses
+    ldc1 $f27, 72(s0)
+    addu t8, s1, zero
+    addu t9, s5, zero
+    addu s3, s7, zero
+  EndASM
+  ASM
+di_cost:
+    lw t0, 48(t8)
+    lw t1, 52(t8)
+    mtc1 t0, $f0
+    mtc1 t1, $f1
+    cvt.d.w $f0, $f0
+    cvt.d.w $f1, $f1
+    ldc1 $f2, 8(t9)
+    sdc1 $f0, 40(t9)
+    add.d $f1, $f1, $f0
+    mul.d $f1, $f1, $f27
+    addiu s3, s3, -1
+    addiu t8, t8, 64
+    mul.d $f2, $f2, $f1
+    sdc1 $f2, 8(t9)
+    nop
+  EndASM
+CompilerIf #SD_REMEMBER
+  ASM
+    addiu t0, zero, -1
+    sw t0, 52(t9)                           ; nothing is remembered of this cell
+  EndASM
+CompilerEndIf
+  ASM
+    bne s3, zero, di_cost
+    addiu t9, t9, 64
+    ; what stays for all of it: $f16 on
+    ldc1 $f16, 104(s0)
+    ldc1 $f17, 96(s0)
+    ldc1 $f18, 112(s0)
+    ldc1 $f19, 184(s0)
+    ldc1 $f20, 192(s0)
+    ldc1 $f21, 200(s0)
+    ldc1 $f22, 208(s0)
+    ldc1 $f23, 216(s0)
+    ldc1 $f24, 256(s0)
+    ldc1 $f25, 224(s0)
+    ldc1 $f28, 56(s0)
+    lw t0, 280(s0)
+    beq t0, zero, di_turn
+    nop
+    ; a walk's first picture: the dial halved into its place, 14 times
+    sw zero, 280(s0)
+    dmtc1 zero, $f30                        ; $f30 = lo
+    ldc1 $f29, 248(s0)
+    addiu s4, zero, 14
+di_half:
+    add.d $f28, $f30, $f29
+    mul.d $f28, $f28, $f27
+    nop
+    nop
+    jal di_all
+    nop
+    c.olt.d $f25, $f12
+    nop
+    bc1t di_high
+    nop
+    c.olt.d $f24, $f13
+    nop
+    bc1t di_high
+    nop
+    j di_half9
+    mov.d $f30, $f28
+di_high:
+    mov.d $f29, $f28
+di_half9:
+    addiu s4, s4, -1
+    bne s4, zero, di_half
+    nop
+    mov.d $f28, $f30
+di_turn:
+    jal di_all
+    nop
+    ldc1 $f4, 136(s0)
+    ldc1 $f5, 232(s0)
+    div.d $f0, $f25, $f12
+    sub.d $f0, $f0, $f17
+    mul.d $f0, $f0, $f4
+    add.d $f0, $f0, $f17                    ; by the RDP's time
+    div.d $f1, $f24, $f13
+    sub.d $f1, $f1, $f17
+    mul.d $f1, $f1, $f5
+    add.d $f1, $f1, $f17                    ; by the CPU's
+    c.olt.d $f1, $f0
+    nop
+    bc1f di_t1
+    nop
+    mov.d $f0, $f1
+di_t1:
+    c.olt.d $f0, $f27
+    nop
+    bc1f di_t2
+    nop
+    mov.d $f0, $f27
+di_t2:
+    ldc1 $f1, 288(s0)
+    c.olt.d $f1, $f0
+    nop
+    bc1f di_t3
+    nop
+    mov.d $f0, $f1
+di_t3:
+    mul.d $f28, $f28, $f0
+    sdc1 $f28, 56(s0)                       ; the dial
+    ; THE JOBS. a0 = the most that the order can look at
+    ldc1 $f4, 176(s0)
+    ldc1 $f5, 120(s0)
+    ldc1 $f6, 240(s0)
+    addu t8, s1, zero
+    addu t9, s5, zero
+    addu s3, s7, zero
+    addu a0, zero, zero
+di_job:
+    ldc1 $f0, 0(t9)
+    mul.d $f0, $f28, $f0
+    lw t1, 48(t8)
+    lw t2, 44(t8)
+    c.olt.d $f0, $f16
+    nop
+    bc1f di_j1
+    nop
+    mov.d $f0, $f16
+di_j1:
+    c.olt.d $f17, $f0
+    nop
+    bc1f di_j2
+    nop
+    mov.d $f0, $f17
+di_j2:
+    mul.d $f1, $f0, $f18
+    nop
+    nop
+    mul.d $f2, $f0, $f4
+    trunc.w.d $f1, $f1
+    mfc1 t0, $f1
+    trunc.w.d $f2, $f2
+    mfc1 t3, $f2
+    sll t0, t0, 3
+    addu t0, t0, fp
+    ldc1 $f1, 0(t0)
+    sw t3, 8(t8)
+    dmult t1, t3
+    sll t2, t2, 1
+    addu a0, a0, t2
+    mflo t1
+    dsra t1, t1, 16
+    addu a0, a0, t1
+    mul.d $f2, $f1, $f5
+    lw t1, 48(t9)
+    addiu s3, s3, -1
+    mul.d $f1, $f1, $f6
+    trunc.w.d $f2, $f2
+    mfc1 t0, $f2
+    trunc.w.d $f1, $f1
+    mfc1 t2, $f1
+    sw t0, 16(t8)
+    mult t1, t0
+    sh t2, 0(s2)
+    addiu s2, s2, 2
+    mflo t1
+    sra t1, t1, 8
+    sll t1, t1, 11
+    sw t1, 60(t8)
+    addiu t8, t8, 64
+    bne s3, zero, di_job
+    addiu t9, t9, 64
+    ld s0, 0(sp)
+    ld s1, 8(sp)
+    ld s2, 16(sp)
+    ld s3, 24(sp)
+    ld s4, 32(sp)
+    ld s5, 40(sp)
+    ld s6, 48(sp)
+    ld s7, 56(sp)
+    ld ra, 64(sp)
+    ld fp, 72(sp)
+    jr ra
+    daddiu sp, sp, 80
+
+    ; what all cells cost with the dial at $f28: $f12 nanoseconds of the RDP, $f13 splats that the CPU looks at. Uses $f0 - $f3
+di_all:
+    addu t9, s5, zero
+    addu s3, s7, zero
+    dmtc1 zero, $f12
+    dmtc1 zero, $f13
+  EndASM
+CompilerIf #SD_REMEMBER
+  ASM
+di_all1:
+    ldc1 $f0, 0(t9)
+    mul.d $f0, $f28, $f0
+    nop
+    nop
+    c.olt.d $f0, $f16
+    nop
+    bc1f di_a1
+    nop
+    mov.d $f0, $f16
+di_a1:
+    c.olt.d $f17, $f0
+    nop
+    bc1f di_a2
+    nop
+    mov.d $f0, $f17
+di_a2:
+    mul.d $f1, $f0, $f18
+    trunc.w.d $f1, $f1
+    mfc1 t0, $f1                            ; its step
+    lw t1, 52(t9)
+    addiu s3, s3, -1
+    beq t0, t1, di_known
+    ldc1 $f1, 8(t9)                         ; (slot) its cost
+    sw t0, 52(t9)
+    sll t0, t0, 3
+    addu t0, t0, fp
+    ldc1 $f1, 0(t0)
+    ldc1 $f2, 16(t9)
+    mul.d $f1, $f1, $f1                     ; the size squared
+    ldc1 $f3, 24(t9)
+    nop
+    mul.d $f2, $f2, $f1
+    add.d $f2, $f2, $f19
+    sqrt.d $f2, $f2
+    mul.d $f3, $f3, $f1
+    add.d $f2, $f2, $f2
+    add.d $f2, $f2, $f20                    ; $f2 = lines
+    add.d $f3, $f3, $f19
+    sqrt.d $f3, $f3
+    add.d $f3, $f3, $f3
+    ldc1 $f1, 32(t9)
+    add.d $f3, $f3, $f17
+    mul.d $f3, $f3, $f1                     ; $f3 = how wide
+    ldc1 $f1, 8(t9)
+    nop
+    mul.d $f3, $f3, $f22
+    add.d $f3, $f21, $f3
+    nop
+    mul.d $f2, $f2, $f3
+    add.d $f2, $f23, $f2
+    sdc1 $f2, 56(t9)                        ; what one splat costs at this step
+    b di_sum
+    nop
+di_known:
+    ldc1 $f2, 56(t9)
+di_sum:
+    mul.d $f1, $f1, $f0
+    ldc1 $f3, 40(t9)
+    addiu t9, t9, 64
+    mul.d $f1, $f1, $f2
+    add.d $f12, $f12, $f1
+    nop
+    mul.d $f3, $f3, $f0
+    add.d $f13, $f13, $f3
+    nop
+    bne s3, zero, di_all1
+    nop
+  EndASM
+CompilerElse
+  ASM
+di_all1:
+    ldc1 $f0, 0(t9)
+    mul.d $f0, $f28, $f0
+    ldc1 $f2, 16(t9)
+    ldc1 $f3, 24(t9)
+    c.olt.d $f0, $f16
+    nop
+    bc1f di_a1
+    nop
+    mov.d $f0, $f16
+di_a1:
+    c.olt.d $f17, $f0
+    nop
+    bc1f di_a2
+    nop
+    mov.d $f0, $f17
+di_a2:
+    mul.d $f1, $f0, $f18
+    trunc.w.d $f1, $f1
+    mfc1 t0, $f1
+    addiu s3, s3, -1
+    sll t0, t0, 3
+    addu t0, t0, fp
+    ldc1 $f1, 0(t0)
+    mul.d $f1, $f1, $f1                     ; the size squared
+    nop
+    nop
+    mul.d $f2, $f2, $f1
+    add.d $f2, $f2, $f19
+    sqrt.d $f2, $f2
+    mul.d $f3, $f3, $f1
+    add.d $f2, $f2, $f2
+    add.d $f2, $f2, $f20                    ; $f2 = lines
+    add.d $f3, $f3, $f19
+    sqrt.d $f3, $f3
+    add.d $f3, $f3, $f3
+    ldc1 $f1, 32(t9)
+    add.d $f3, $f3, $f17
+    mul.d $f3, $f3, $f1                     ; $f3 = how wide
+    ldc1 $f1, 8(t9)
+    nop
+    mul.d $f3, $f3, $f22
+    add.d $f3, $f21, $f3
+    nop
+    mul.d $f2, $f2, $f3
+    add.d $f2, $f23, $f2
+    nop
+    mul.d $f1, $f1, $f0
+    ldc1 $f3, 40(t9)
+    addiu t9, t9, 64
+    mul.d $f1, $f1, $f2
+    add.d $f12, $f12, $f1
+    nop
+    mul.d $f3, $f3, $f0
+    add.d $f13, $f13, $f3
+    nop
+    bne s3, zero, di_all1
+    nop
+  EndASM
+CompilerEndIf
+  ASM
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+; What See, Turn and Jobs are together. Result: the most that SplatOrder can look at; soSeen is the cells, 0 or more than #SO_SEEN when it cannot be drawn.
+Procedure.i Choose(at.i, f.i, jobs.i, things.i, sizes.i)
+  Protected t.i, v.d, w.d, x.d, y.d
+  chK[6] = (#SO_UNTESTED + (#SO_APART - #SO_UNTESTED) * soShare) * #SO_EVEN
+  soSeen = SplatSee(at, f, jobs, things)
+  If soSeen = 0 Or soSeen > #SO_SEEN : ProcedureReturn 0 : EndIf
+  t = SplatCut(f)
+  v = soSeen : w = PeekL(@chK[0] + 276) : x = t : y = PeekL(f + 240)
+  chK[32] = (soCpu - #SO_CPU_CELL * v - #SO_CPU_TEST * w - (#SO_CPU_RUN + #SO_CPU_THING * y) * x) / #SO_CPU_SPLAT - 0.625 * x
+  ProcedureReturn SplatDial(jobs, sizes)
+EndProcedure

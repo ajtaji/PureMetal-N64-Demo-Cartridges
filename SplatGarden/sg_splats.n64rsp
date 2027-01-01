@@ -1,0 +1,760 @@
+; ======================================================================
+;  sg_splats.n64rsp - the splats: one command that projects them and draws each as one leaning rectangle, no larger than what of it is seen
+; ======================================================================
+;  The primitive and its projection are those of "3D Gaussian Splatting for Real-Time Radiance Field Rendering", Kerbl, Kopanas,
+;  Leimkuehler and Drettakis, 2023. None of their code or data is used. The road from there to the RDP is this demo's own; it
+;  began as the particle command of the demo TexParticles.
+;
+;  THE SIZE THAT IS DRAWN
+;    - EVERY SPLAT IS DRAWN SMALLER THAN IT IS, and its texture's steps are larger to match, by a part that the CPU gives (camera + 102 and + 124): outside
+;      of 95 % of its size no pixel of any splat is ever written. Which splats are drawn is still decided by the whole size
+;    - THE FAINT ONES, alpha 56 and less, by a smaller part (+ 208, + 224), with the texture on the next tile, made for it
+;
+;  WHAT IT DOES. It takes the numbers of the splats in the order the CPU sorted them, farthest first, eight at a time; fetches
+;  the eight records; works out where each center and its three axes fall in the picture; and writes for each splat that shows a
+;  color, a depth and ONE textured RDP triangle command. The list goes to RDRAM, and part by part to the RDP while the RSP
+;  is still working on the rest.
+;
+;  THE FOOTPRINT. A splat is a cloud round its center with three axes. In the picture it is an ellipse; with the axes' pictures
+;  (x1, y1), (x2, y2), (x3, y3) its matrix is
+;       xx = x1^2 + x2^2 + x3^2 + e      xy = x1 y1 + x2 y2 + x3 y3      yy = y1^2 + y2^2 + y3^2 + e
+;  (e, about a third of a square pixel, keeps the smallest splats from falling between the pixels.) The falloff picture is
+;  round, so it may be turned at will, and of all the slanted rectangles round the ellipse there is one whose top and bottom
+;  are level:
+;       half its height   h = sqrt(yy)
+;       its sides' slope  xy / yy                 pixels a line
+;       half its width    w = sqrt(xx yy - xy^2) / h
+;  An RDP triangle command is two sides from a level top to where a third takes over; when the third takes over at the
+;  bottom, the command draws exactly this shape. So a splat is ONE command of 96 bytes, not two triangles. In it S goes
+;  across, 31 texels on 2w, T goes down, 31 texels on 2h, and S does not change along a side.
+;  xx yy - xy^2 is the small difference of two large numbers for a thin leaning splat; it is worked out as the sum of the
+;  squares of the areas x1 y2 - y1 x2, x1 y3 - y1 x3, x2 y3 - y2 x3, plus e (x1^2 + ... + y3^2) + e^2, which is the same and has
+;  no difference in it.
+;
+;  THE COMMAND #GS_CMD_SPLATS (physical addresses): RspqArg
+;    0: the blocks of the sorted list             1: the RDP's tile (the faint ones' is the next) << 16 | how many blocks of eight
+;    2: what the CPU gives, 240 bytes (Camera and SplatList in sg_garden.n64 write it)
+;    3: where the RDP's list goes, 112 bytes a splat, 16 a change of the modes and 24
+;    4: the splats, 32 bytes each (sm_order.py writes them: place, three half axes, color with alpha)
+;    5: the band of the picture to draw in: its first column << 16 | the column after its last
+;    6: 8 bytes for how many were drawn and how long the list is
+;  rspq_scratch (2560 B):
+;    +1712 what the CPU gives: the matrix's rows for x, y, z, w (+0 .. +63);
+;          +64  the picture's scales x, y, depth (whole, fraction each), the splats' size, 256
+;          +80  160, 120, 16384, 1, the picture's half width and height for depth 1 (256ths, height negative), e (4096ths), e^2 (256ths)
+;          +96  the eye's right direction, THE PART of its size that a splat is drawn in (65,536ths); +104 its down direction, 114
+;          +112 its away direction, 16, 2048, 64, 496 / THE PART, 4
+;          +128 the end of the list's room
+;          +144 the modes without the test, +160 with it, 16 bytes each      +176 which are set: 0, 1, or 2 none yet
+;          +184 the list's end, 24 bytes      +208 the faint ones' PART, eight times      +224 496 / that, eight times
+;    +1664 eight numbers, sizes, alphas      +160  their records      +416  the results, a row of eight each; +736 whole tops, +752 whole bottoms,
+;    and when all are drawn +736 the two counts
+;    +768  the commands being written, eight places of 112 bytes
+;  THE CODE is 128-bit vector work but for the last step, which only moves halves of words into the commands: the words that
+;  are the same for every splat are written once at the start and stay where they are.
+; ======================================================================
+
+#RSP_SEGMENT_DrawSplats = #GS_SEG_SPLATS
+
+Procedure DrawSplats()
+  ASM
+    addiu sp, sp, -40
+    sw    s0, 0(sp)
+    sw    s1, 4(sp)
+    sw    s2, 8(sp)
+    sw    s3, 12(sp)
+    sw    s4, 16(sp)
+    sw    s5, 20(sp)
+    sw    s6, 24(sp)
+    sw    s7, 28(sp)
+    sw    ra, 32(sp)
+    lw    s0, global_rspqarg+0(zero)    ; s0 = the list of numbers: where the next eight are
+    lhu   s1, global_rspqarg+6(zero)    ; s1 = blocks left
+    lw    s2, global_rspqarg+12(zero)   ; s2 = where the RDP's list goes on
+    lw    s3, global_rspqarg+16(zero)   ; s3 = the splats
+    lh    s5, global_rspqarg+20(zero)   ; s5 = the band's first column
+    lh    s7, global_rspqarg+22(zero)   ; s7 = the column after its last
+    addu  s4, zero, zero                ; s4 = splats drawn
+    addu  s6, s2, zero                  ; s6 = where the part not yet handed to the RDP begins
+    addiu t8, zero, global_rspq_scratch ; t8 = the scratch memory
+    addiu t9, t8, 288                   ; t9 = the middle of the eight records: an lsv reaches 128 bytes either way
+
+    ; 1) what the CPU gives
+    lw    k1, global_rspqarg+8(zero)
+    addiu k0, t8, 1712
+    jal   rspqk_dma_in
+    addiu v0, zero, 239                 ; (slot) 240 bytes
+    addiu t0, t8, 1712
+    lqv   $v4[0], 0(t0)                 ; the matrix's row for x, whole parts then fractions
+    lqv   $v5[0], 16(t0)                ; y
+    lqv   $v6[0], 32(t0)                ; z
+    lqv   $v7[0], 48(t0)                ; w
+    lqv   $v16[0], 64(t0)
+    lqv   $v17[0], 80(t0)
+    lqv   $v30[0], 96(t0)
+    lqv   $v31[0], 112(t0)
+    vxor  $v29, $v29, $v29              ; $v29 = 0
+    ctc2  zero, $0                      ; no carry left by whatever ran before
+    vadd  $v3, $v29, $v17[3]            ; $v3 = 1
+
+    ; 2) the words that are the same in every splat's commands, once: eight places of 112 bytes from scratch + 768
+    addiu t0, t8, 768
+    addiu t1, t8, 1664
+gs_zero:
+    addiu t0, t0, 16
+    bne   t0, t1, gs_zero
+    sqv   $v29[0], -16(t0)              ; (slot)
+    addiu t0, t8, 768
+    lbu   v0, global_rspqarg+5(zero)    ; the tile
+    lui   t2, 0x3A00                    ; SET_PRIM_COLOR
+    lui   t3, 0x2E00                    ; SET_PRIM_DEPTH
+    lui   v1, 0x0A80                    ; a textured triangle, its long edge on the left
+    sll   v0, v0, 16
+    or    v1, v1, v0
+    lui   a0, 0x7FFF
+gs_same:
+    sw    t2, 0(t0)
+    sw    t3, 8(t0)
+    sw    v1, 16(t0)
+    sw    a0, 52(t0)                    ; W = 1: there is no perspective in a splat
+    addiu t0, t0, 112
+    bne   t0, t1, gs_same
+    nop
+    blez  s1, gs_end
+    srl   v1, v1, 16                    ; (slot) v1 = 128 + the tile: that byte of the command
+
+gs_block:
+    lw    t0, 1840(t8)                  ; the end of the list's room: never written past
+    addiu t1, s2, 1048                  ; 1048
+    sltu  t0, t0, t1
+    bne   t0, zero, gs_end
+    ; 3) the next eight numbers, then the eight records they name
+    addiu k0, t8, 1664                  ; (slot) where
+    addu  k1, s0, zero
+    jal   rspqk_dma_in
+    addiu v0, zero, 47                  ; (slot) 48 bytes (what was written to the RDP's list before has landed too when this returns)
+    jal   gs_hand                       ; so that part is the RDP's to draw
+    addiu s0, s0, 48                    ; 48
+    addiu a0, t8, 1664                  ; where
+    addiu a1, t8, 160
+    addiu a2, t8, 416
+gs_fetch:
+    lhu   k1, 0(a0)
+    addu  k0, a1, zero
+    addiu a1, a1, 32
+    addiu a0, a0, 2
+    sll   k1, k1, 5
+    addu  k1, k1, s3
+    jal   rspqk_dma_in_async
+    addiu v0, zero, 31                  ; (slot) 32 bytes
+    bne   a1, a2, gs_fetch
+    nop
+    jal   rspqk_dma_idle
+    nop
+
+    ; 4) THE CENTERS: x, y, z of the eight splats side by side into $v0 - $v2 ...
+    lsv   $v0[0], -128(t9)
+    lsv   $v0[2], -96(t9)
+    lsv   $v0[4], -64(t9)
+    lsv   $v0[6], -32(t9)
+    lsv   $v0[8], 0(t9)
+    lsv   $v0[10], 32(t9)
+    lsv   $v0[12], 64(t9)
+    lsv   $v0[14], 96(t9)
+    lsv   $v1[0], -126(t9)
+    lsv   $v1[2], -94(t9)
+    lsv   $v1[4], -62(t9)
+    lsv   $v1[6], -30(t9)
+    lsv   $v1[8], 2(t9)
+    lsv   $v1[10], 34(t9)
+    lsv   $v1[12], 66(t9)
+    lsv   $v1[14], 98(t9)
+    lsv   $v2[0], -124(t9)
+    lsv   $v2[2], -92(t9)
+    lsv   $v2[4], -60(t9)
+    lsv   $v2[6], -28(t9)
+    lsv   $v2[8], 4(t9)
+    lsv   $v2[10], 36(t9)
+    lsv   $v2[12], 68(t9)
+    lsv   $v2[14], 100(t9)
+    ; ... and through the matrix: 16.16 numbers, whole parts in $v8 - $v11, fractions in $v12 - $v15 (x, y, z, w)
+    vmudm $v8, $v0, $v4[4]
+    vmadh $v8, $v0, $v4[0]
+    vmadm $v8, $v1, $v4[5]
+    vmadh $v8, $v1, $v4[1]
+    vmadm $v8, $v2, $v4[6]
+    vmadh $v8, $v2, $v4[2]
+    vmadm $v8, $v3, $v4[7]
+    vmadh $v8, $v3, $v4[3]
+    vsar  $v12, $v12, 10
+    vmudm $v9, $v0, $v5[4]
+    vmadh $v9, $v0, $v5[0]
+    vmadm $v9, $v1, $v5[5]
+    vmadh $v9, $v1, $v5[1]
+    vmadm $v9, $v2, $v5[6]
+    vmadh $v9, $v2, $v5[2]
+    vmadm $v9, $v3, $v5[7]
+    vmadh $v9, $v3, $v5[3]
+    vsar  $v13, $v13, 10
+    vmudm $v10, $v0, $v6[4]
+    vmadh $v10, $v0, $v6[0]
+    vmadm $v10, $v1, $v6[5]
+    vmadh $v10, $v1, $v6[1]
+    vmadm $v10, $v2, $v6[6]
+    vmadh $v10, $v2, $v6[2]
+    vmadm $v10, $v3, $v6[7]
+    vmadh $v10, $v3, $v6[3]
+    vsar  $v14, $v14, 10
+    vmudm $v11, $v0, $v7[4]
+    vmadh $v11, $v0, $v7[0]
+    vmadm $v11, $v1, $v7[5]
+    vmadh $v11, $v1, $v7[1]
+    vmadm $v11, $v2, $v7[6]
+    vmadh $v11, $v2, $v7[2]
+    vmadm $v11, $v3, $v7[7]
+    vmadh $v11, $v3, $v7[3]
+    vsar  $v15, $v15, 10
+    sqv   $v11[0], 416(t8)          ; w: at or behind the eye when small
+    ; 1 / w as 2^23 / w in $v18 (high) and $v19 (low): the reciprocal table, right to about a thousandth
+    vmudn $v20, $v15, $v16[7]
+    vmadh $v20, $v11, $v16[7]
+    vsar  $v21, $v21, 8
+    vsar  $v22, $v22, 9
+    vrcph $v18, $v0, $v21[0]
+    vrcpl $v19, $v0, $v22[0]
+    vrcph $v18, $v0, $v21[1]
+    vrcpl $v19, $v1, $v22[1]
+    vrcph $v18, $v1, $v21[2]
+    vrcpl $v19, $v2, $v22[2]
+    vrcph $v18, $v2, $v21[3]
+    vrcpl $v19, $v3, $v22[3]
+    vrcph $v18, $v3, $v21[4]
+    vrcpl $v19, $v4, $v22[4]
+    vrcph $v18, $v4, $v21[5]
+    vrcpl $v19, $v5, $v22[5]
+    vrcph $v18, $v5, $v21[6]
+    vrcpl $v19, $v6, $v22[6]
+    vrcph $v18, $v6, $v21[7]
+    vrcpl $v19, $v7, $v22[7]
+    vrcph $v18, $v7, $v29[0]
+    ; x / w, then the picture's x in $v26 . $v27, and $v1 = how far the splat stands to the side (its x / its depth, 32768ths)
+    vmudl $v20, $v12, $v19
+    vmadm $v20, $v8, $v19
+    vmadn $v20, $v12, $v18
+    vmadh $v20, $v8, $v18
+    vsar  $v21, $v21, 10
+    vmudn $v1, $v21, $v17[4]
+    vmadh $v1, $v20, $v17[4]
+    vmudl $v22, $v21, $v16[1]
+    vmadm $v22, $v20, $v16[1]
+    vmadn $v22, $v21, $v16[0]
+    vmadh $v22, $v20, $v16[0]
+    vmadh $v26, $v3, $v17[0]            ; + 160
+    vsar  $v27, $v27, 10
+    ; the same for y: $v23 . $v24, $v2
+    vmudl $v20, $v13, $v19
+    vmadm $v20, $v9, $v19
+    vmadn $v20, $v13, $v18
+    vmadh $v20, $v9, $v18
+    vsar  $v21, $v21, 10
+    vmudn $v2, $v21, $v17[5]
+    vmadh $v2, $v20, $v17[5]
+    vmudl $v22, $v21, $v16[3]
+    vmadm $v22, $v20, $v16[3]
+    vmadn $v22, $v21, $v16[2]
+    vmadh $v22, $v20, $v16[2]
+    vmadh $v23, $v3, $v17[1]            ; + 120
+    vsar  $v24, $v24, 10
+    ; the depth, with the same scale as the 3D pipeline's
+    vmudl $v20, $v14, $v19
+    vmadm $v20, $v10, $v19
+    vmadn $v20, $v14, $v18
+    vmadh $v20, $v10, $v18
+    vsar  $v21, $v21, 10
+    vmudl $v22, $v21, $v16[5]
+    vmadm $v22, $v20, $v16[5]
+    vmadn $v22, $v21, $v16[4]
+    vmadh $v22, $v20, $v16[4]
+    vmadh $v22, $v3, $v17[2]            ; + 16384
+    sqv   $v22[0], 688(t8)
+
+    ; 5) THE AXES. Each of the three is turned into the eye's directions (right, down, away) and then into the picture:
+    ;    ex = focal / w x (right + side x away), ey the same with down. That is the projection's slope at the splat's center.
+    addu  a0, t9, zero                  ; a0 = the records, 6 bytes further on for each axis
+    addiu a1, t8, 432                   ; a1 = where ex and ey go, 64ths of a pixel
+    addiu a2, t8, 528
+    addiu t0, t8, 1664
+    lqv   $v13[0], 16(t0)               ; the eight sizes, focal x size x 128 each
+gs_axis:
+    lsv   $v8[0], -122(a0)
+    lsv   $v8[2], -90(a0)
+    lsv   $v8[4], -58(a0)
+    lsv   $v8[6], -26(a0)
+    lsv   $v8[8], 6(a0)
+    lsv   $v8[10], 38(a0)
+    lsv   $v8[12], 70(a0)
+    lsv   $v8[14], 102(a0)
+    lsv   $v9[0], -120(a0)
+    lsv   $v9[2], -88(a0)
+    lsv   $v9[4], -56(a0)
+    lsv   $v9[6], -24(a0)
+    lsv   $v9[8], 8(a0)
+    lsv   $v9[10], 40(a0)
+    lsv   $v9[12], 72(a0)
+    lsv   $v9[14], 104(a0)
+    lsv   $v10[0], -118(a0)
+    lsv   $v10[2], -86(a0)
+    lsv   $v10[4], -54(a0)
+    lsv   $v10[6], -22(a0)
+    lsv   $v10[8], 10(a0)
+    lsv   $v10[10], 42(a0)
+    lsv   $v10[12], 74(a0)
+    lsv   $v10[14], 106(a0)
+    vmulf $v20, $v8, $v31[0]
+    vmacf $v20, $v9, $v31[1]
+    vmacf $v20, $v10, $v31[2]           ; away
+    vmulf $v21, $v8, $v30[0]
+    vmacf $v21, $v9, $v30[1]
+    vmacf $v21, $v10, $v30[2]
+    vmacf $v21, $v20, $v1               ; right + side x away
+    vmulf $v22, $v8, $v30[4]
+    vmacf $v22, $v9, $v30[5]
+    vmacf $v22, $v10, $v30[6]
+    vmacf $v22, $v20, $v2               ; down + side x away
+    vmudm $v25, $v21, $v19
+    vmadh $v25, $v21, $v18
+    vmudm $v11, $v25, $v13              ; each by its own size
+    vmudm $v25, $v22, $v19
+    vmadh $v25, $v22, $v18
+    vmudm $v12, $v25, $v13
+    sqv   $v11[0], 0(a1)
+    sqv   $v12[0], 16(a1)
+    addiu a1, a1, 32
+    bne   a1, a2, gs_axis
+    addiu a0, a0, 6                     ; (slot)
+    lqv   $v11[0], 432(t8)              ; x1, y1, x2, y2, x3, y3
+    lqv   $v12[0], 448(t8)
+    lqv   $v13[0], 464(t8)
+    lqv   $v14[0], 480(t8)
+    lqv   $v15[0], 496(t8)
+    lqv   $v0[0], 512(t8)
+
+    ; 6) THE FOOTPRINT (the head of this file has the formulas).
+    ; xx + yy in $v8 . $v9 (32-bit whole numbers, high and low half: so are the next ones)
+    vmudh $v20, $v11, $v11
+    vmadh $v20, $v13, $v13
+    vmadh $v20, $v15, $v15
+    vmadh $v20, $v12, $v12
+    vmadh $v20, $v14, $v14
+    vmadh $v20, $v0, $v0
+    vsar  $v8, $v8, 8
+    vsar  $v9, $v9, 9
+    ; yy + e in $v21 . $v22
+    vmudh $v20, $v12, $v12
+    vmadh $v20, $v14, $v14
+    vmadh $v20, $v0, $v0
+    vmadh $v20, $v3, $v17[6]
+    vsar  $v21, $v21, 8
+    vsar  $v22, $v22, 9
+    ; 2^25 / h in $v10 . $v25: the reciprocal square root of yy + e
+    vrsqh $v10, $v0, $v21[0]
+    vrsql $v25, $v0, $v22[0]
+    vrsqh $v10, $v0, $v21[1]
+    vrsql $v25, $v1, $v22[1]
+    vrsqh $v10, $v1, $v21[2]
+    vrsql $v25, $v2, $v22[2]
+    vrsqh $v10, $v2, $v21[3]
+    vrsql $v25, $v3, $v22[3]
+    vrsqh $v10, $v3, $v21[4]
+    vrsql $v25, $v4, $v22[4]
+    vrsqh $v10, $v4, $v21[5]
+    vrsql $v25, $v5, $v22[5]
+    vrsqh $v10, $v5, $v21[6]
+    vrsql $v25, $v6, $v22[6]
+    vrsqh $v10, $v6, $v21[7]
+    vrsql $v25, $v7, $v22[7]
+    vrsqh $v10, $v7, $v29[0]
+    ; h = (yy + e) x that: 2^21 to the pixel, in $v28 . $v22
+    vmudl $v28, $v22, $v25
+    vmadm $v28, $v21, $v25
+    vmadn $v28, $v22, $v10
+    vmadh $v28, $v21, $v10
+    vsar  $v22, $v22, 10
+    ; xy in $v20 . $v21
+    vmudh $v20, $v11, $v12
+    vmadh $v20, $v13, $v14
+    vmadh $v20, $v15, $v0
+    vsar  $v20, $v20, 8
+    vsar  $v21, $v21, 9
+    ; xy / h, how far the top and the bottom lean out: 2^21 to the pixel, in $v18 . $v19
+    vmudl $v18, $v21, $v25
+    vmadm $v18, $v20, $v25
+    vmadn $v18, $v21, $v10
+    vmadh $v18, $v20, $v10
+    vsar  $v19, $v19, 10
+    ; the areas of the pairs of axes, 16ths of a square pixel: 1 x 2 in $v1, 1 x 3 in $v11, 2 x 3 in $v13
+    vsub  $v20, $v29, $v12
+    vmudh $v21, $v11, $v14
+    vmadh $v21, $v20, $v13
+    vsar  $v21, $v21, 8
+    vsar  $v2, $v2, 9
+    vmudn $v2, $v2, $v16[7]
+    vmadh $v1, $v21, $v16[7]
+    vmudh $v21, $v11, $v0
+    vmadh $v21, $v20, $v15
+    vsar  $v21, $v21, 8
+    vsar  $v2, $v2, 9
+    vmudn $v2, $v2, $v16[7]
+    vmadh $v11, $v21, $v16[7]
+    vsub  $v20, $v29, $v14
+    vmudh $v21, $v13, $v0
+    vmadh $v21, $v20, $v15
+    vsar  $v21, $v21, 8
+    vsar  $v2, $v2, 9
+    vmudn $v2, $v2, $v16[7]
+    vmadh $v13, $v21, $v16[7]
+    ; the sum of their squares and of what e adds: (w x h)^2 x 256 in $v20 . $v21
+    vmudh $v20, $v1, $v1
+    vmadh $v20, $v11, $v11
+    vmadh $v20, $v13, $v13
+    vmadh $v20, $v3, $v17[7]
+    vmadn $v20, $v9, $v17[6]
+    vmadh $v20, $v8, $v17[6]
+    vsar  $v20, $v20, 8
+    vsar  $v21, $v21, 9
+    ; 2^27 / (w x h) in $v8 . $v9
+    vrsqh $v8, $v0, $v20[0]
+    vrsql $v9, $v0, $v21[0]
+    vrsqh $v8, $v0, $v20[1]
+    vrsql $v9, $v1, $v21[1]
+    vrsqh $v8, $v1, $v20[2]
+    vrsql $v9, $v2, $v21[2]
+    vrsqh $v8, $v2, $v20[3]
+    vrsql $v9, $v3, $v21[3]
+    vrsqh $v8, $v3, $v20[4]
+    vrsql $v9, $v4, $v21[4]
+    vrsqh $v8, $v4, $v20[5]
+    vrsql $v9, $v5, $v21[5]
+    vrsqh $v8, $v5, $v20[6]
+    vrsql $v9, $v6, $v21[6]
+    vrsqh $v8, $v6, $v20[7]
+    vrsql $v9, $v7, $v21[7]
+    vrsqh $v8, $v7, $v29[0]
+    ; w x h, 2^19 to the square pixel, in $v11 . $v12
+    vmudl $v11, $v21, $v9
+    vmadm $v11, $v20, $v9
+    vmadn $v11, $v21, $v8
+    vmadh $v11, $v20, $v8
+    vsar  $v12, $v12, 10
+    ; w = that / h: 16.16 pixels in $v13 . $v14
+    vmudl $v13, $v12, $v25
+    vmadm $v13, $v11, $v25
+    vmadn $v13, $v12, $v10
+    vmadh $v13, $v11, $v10
+    vsar  $v13, $v13, 8
+    vsar  $v14, $v14, 9
+    vmudn $v14, $v14, $v31[3]
+    vmadh $v13, $v13, $v31[3]
+    ; WHAT PART OF ITS SIZE each is drawn in, $v15 (65,536ths), and 496 / that in $v0: the faint ones have their own. (t0 is still scratch + 1664)
+    lqv   $v0[0], 32(t0)                ; alpha x 2, + 1
+    lqv   $v15[0], 256(t0)
+    vlt   $v1, $v0, $v30[7]
+    lqv   $v0[0], 272(t0)
+    vmrg  $v15, $v15, $v30[3]
+    vmrg  $v0, $v0, $v31[6]
+    ; S a pixel = 31 texels / 2 x the drawn w: 1 / w = h / (w x h), then x $v0; 16.16 in $v11 . $v12
+    vmudl $v11, $v22, $v9
+    vmadm $v11, $v28, $v9
+    vmadn $v11, $v22, $v8
+    vmadh $v11, $v28, $v8
+    vsar  $v11, $v11, 8
+    vsar  $v12, $v12, 9
+    vmudn $v12, $v12, $v0
+    vmadh $v11, $v11, $v0
+    sqv   $v11[0], 592(t8)
+    sqv   $v12[0], 608(t8)
+    ; T a line = 31 texels / 2 x the drawn h: 1 / h x $v0 x 64, two times; 16.16 in $v20 . $v21
+    vmudn $v1, $v0, $v31[5]
+    vmudl $v20, $v25, $v1
+    vmadm $v20, $v10, $v1
+    vmadl $v20, $v25, $v1
+    vmadm $v20, $v10, $v1
+    vsar  $v20, $v20, 9
+    vsar  $v21, $v21, 10
+    sqv   $v20[0], 624(t8)
+    sqv   $v21[0], 640(t8)
+    ; the columns the splat can touch: x - (w + lean + 1) to x + (w + lean + 1)
+    vmudm $v0, $v18, $v31[4]
+    vabs  $v0, $v0, $v0
+    vadd  $v0, $v0, $v13
+    vadd  $v0, $v0, $v3
+    vsub  $v1, $v26, $v0
+    vadd  $v2, $v26, $v0
+    sqv   $v1[0], 704(t8)
+    sqv   $v2[0], 720(t8)
+    ; the drawn w
+    vmudl $v0, $v14, $v15
+    vmadm $v13, $v13, $v15
+    vsar  $v14, $v14, 10
+    ; the sides' slope, pixels a line = lean / h: 16.16 in $v1 . $v2
+    vmudl $v1, $v19, $v25
+    vmadm $v1, $v18, $v25
+    vmadn $v1, $v19, $v10
+    vmadh $v1, $v18, $v10
+    vsar  $v1, $v1, 8
+    vsar  $v2, $v2, 9
+    vmudn $v2, $v2, $v31[7]
+    vmadh $v1, $v1, $v31[7]
+    sqv   $v1[0], 528(t8)
+    sqv   $v2[0], 544(t8)
+    ; h as 16.16 in $v18 . $v22; the whole splat's top y - h and bottom y + h, quarter pixels: they decide whether it is drawn
+    vmudl $v18, $v22, $v31[4]
+    vmadm $v18, $v28, $v31[4]
+    vsar  $v18, $v18, 9
+    vsar  $v22, $v22, 10
+    vsubc $v9, $v24, $v22
+    vsub  $v8, $v23, $v18
+    vmudn $v9, $v9, $v31[7]
+    vmadh $v9, $v8, $v31[7]
+    sqv   $v9[0], 736(t8)
+    vaddc $v9, $v24, $v22
+    vadd  $v8, $v23, $v18
+    vmudn $v9, $v9, $v31[7]
+    vmadh $v9, $v8, $v31[7]
+    sqv   $v9[0], 752(t8)
+    ; the drawn h; its top line in $v28 . $v25, its bottom one in $v15 . $v22; both in quarter pixels, no bottom above the picture's first line
+    vmudl $v8, $v22, $v15
+    vmadm $v18, $v18, $v15
+    vsar  $v22, $v22, 10
+    vsubc $v25, $v24, $v22
+    vsub  $v28, $v23, $v18
+    vaddc $v22, $v24, $v22
+    vadd  $v15, $v23, $v18
+    vmudn $v8, $v25, $v31[7]
+    vmadh $v8, $v28, $v31[7]
+    sqv   $v8[0], 432(t8)
+    vmudn $v8, $v22, $v31[7]
+    vmadh $v8, $v15, $v31[7]
+    vge   $v8, $v8, $v29
+    sqv   $v8[0], 448(t8)
+    ; THE SIDES WHERE THE RDP STARTS THEM: on the whole line at or above the top. x + slope x (that line - y), less w, plus w
+    vsubc $v8, $v29, $v24
+    vsub  $v9, $v28, $v23
+    vmudl $v10, $v2, $v8
+    vmadm $v10, $v1, $v8
+    vmadn $v10, $v2, $v9
+    vmadh $v10, $v1, $v9
+    vsar  $v15, $v15, 10
+    vaddc $v15, $v27, $v15
+    vadd  $v10, $v26, $v10
+    vsubc $v8, $v15, $v14
+    vsub  $v9, $v10, $v13
+    sqv   $v9[0], 464(t8)
+    sqv   $v8[0], 480(t8)
+    vaddc $v8, $v15, $v14
+    vadd  $v9, $v10, $v13
+    sqv   $v9[0], 496(t8)
+    sqv   $v8[0], 512(t8)
+    ; T there: less than 0 by the part of a line above the top
+    vmudl $v8, $v21, $v25
+    vmadm $v8, $v20, $v25
+    vsar  $v9, $v9, 9
+    vsar  $v8, $v8, 10
+    vsubc $v8, $v29, $v8
+    vsub  $v9, $v29, $v9
+    sqv   $v9[0], 560(t8)
+    sqv   $v8[0], 576(t8)
+    ; S straight down = - slope x S a pixel (along the side S does not change)
+    vmudl $v8, $v2, $v12
+    vmadm $v8, $v1, $v12
+    vmadn $v8, $v2, $v11
+    vmadh $v8, $v1, $v11
+    vsar  $v9, $v9, 10
+    vsubc $v9, $v29, $v9
+    vsub  $v8, $v29, $v8
+    sqv   $v8[0], 656(t8)
+    sqv   $v9[0], 672(t8)
+
+    ; 7) THE COMMANDS of those that show, 112 bytes each, into the prepared places
+    addu  a0, zero, zero                ; a0 = 2 x the splat's place in the eight
+    addiu a1, t8, 160                   ; a1 = the splat's record
+    addiu a2, t8, 768                   ; a2 = the place
+    addu  a7, a2, zero                  ; a7 = the first place not yet in the list
+gs_emit:
+    addu  a3, t8, a0
+    lh    t0, 416(a3)                   ; w: in front of the eye?
+    lw    t1, 24(a1)                    ; the color; the empty record has none
+    slti  t0, t0, 5
+    bne   t0, zero, gs_next
+    lh    t2, 704(a3)                   ; (slot) its first column
+    beq   t1, zero, gs_next
+    lh    t3, 720(a3)                   ; (slot) its last
+    slt   t0, t2, s7
+    beq   t0, zero, gs_next             ; right of the band
+    slt   t0, s5, t3                    ; (slot)
+    beq   t0, zero, gs_next             ; left of it
+    lh    a4, 736(a3)                   ; (slot) the whole splat's top, quarter pixels
+    lh    a5, 752(a3)                   ; its bottom
+    lh    a6, 688(a3)                   ; the depth
+    slti  t0, a4, 764                   ; 191 lines
+    beq   t0, zero, gs_next             ; below the picture
+    slti  t0, a5, 5                     ; (slot)
+    bne   t0, zero, gs_next             ; above it
+    subu  t0, a5, a4                    ; (slot)
+    slti  t0, t0, 384                   ; 96 lines
+    beq   t0, zero, gs_next             ; 96 lines tall or more: too near to be drawn
+    lh    a5, 448(a3)                   ; (slot) what is drawn of it: the bottom
+    bltz  a6, gs_next
+    lh    a4, 432(a3)                   ; (slot) the top
+    sw    t1, 4(a2)
+    lhu   t0, 1696(a3)                  ; its alpha x 2, + 1: tested
+    srl   t1, t0, 1
+    beq   t1, zero, gs_next             ; none: not drawn
+    sb    t1, 7(a2)                     ; (slot)
+    andi  t0, t0, 1
+    lw    t1, 1888(t8)                  ; what is set
+    beq   t0, t1, gs_set                ; the same
+    sw    t0, 1888(t8)                  ; (slot)
+    subu  t1, a2, a7                    ; the splats before this one ...
+    beq   t1, zero, gs_mode
+    addu  k0, a7, zero                  ; (slot)
+    addu  k1, s2, zero
+    addiu v0, t1, -1
+    jal   rspqk_dma_out_async           ; ... go to the list
+    addu  s2, s2, t1                    ; (slot)
+gs_mode:
+    sll   k0, t0, 4                     ; then the modes
+    addu  k0, k0, t8
+    addiu k0, k0, 1856
+    addu  k1, s2, zero
+    addiu s2, s2, 16
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 15                  ; (slot)
+    addu  a7, a2, zero
+gs_set:
+    lbu   t1, 7(a2)
+    andi  a5, a5, 0x3FFF
+    slti  t1, t1, 57                    ; a faint one: the next tile
+    addu  t1, t1, v1
+    sb    t1, 17(a2)
+    andi  a4, a4, 0x3FFF
+    sh    a6, 12(a2)
+    sh    a5, 18(a2)                    ; YL
+    sh    a5, 20(a2)                    ; YM: the same, so the third edge is never used
+    sh    a4, 22(a2)                    ; YH
+    lh    t0, 496(a3)
+    lh    t1, 512(a3)
+    lh    t2, 528(a3)
+    lh    t3, 544(a3)
+    sh    t0, 24(a2)                    ; XL
+    sh    t1, 26(a2)
+    sh    t2, 28(a2)                    ; its slope
+    sh    t3, 30(a2)
+    lh    a4, 464(a3)
+    lh    a5, 480(a3)
+    sh    t2, 36(a2)                    ; the left side's slope
+    sh    t3, 38(a2)
+    sh    a4, 32(a2)                    ; XH: the left side
+    sh    a5, 34(a2)
+    sh    t0, 40(a2)                    ; XM: the right side
+    sh    t1, 42(a2)
+    sh    t2, 44(a2)                    ; its slope
+    sh    t3, 46(a2)
+    lh    t0, 560(a3)
+    lh    t1, 576(a3)
+    lh    t2, 592(a3)
+    lh    t3, 608(a3)
+    sh    t0, 50(a2)                    ; T
+    sh    t1, 66(a2)
+    sh    t2, 56(a2)                    ; S a pixel
+    sh    t3, 72(a2)
+    lh    t0, 624(a3)
+    lh    t1, 640(a3)
+    lh    t2, 656(a3)
+    lh    t3, 672(a3)
+    sh    t0, 82(a2)                    ; T along the side
+    sh    t1, 98(a2)
+    sh    t0, 90(a2)                    ; T straight down: the same
+    sh    t1, 106(a2)
+    sh    t2, 88(a2)                    ; S straight down
+    sh    t3, 104(a2)
+    addiu s4, s4, 1
+    addiu a2, a2, 112
+gs_next:
+    addiu a0, a0, 2
+    slti  t0, a0, 16
+    bne   t0, zero, gs_emit
+    addiu a1, a1, 32                    ; (slot)
+
+    ; 8) what was written goes to the list in RDRAM
+    addu  k0, a7, zero                  ; from the last change on
+    subu  t0, a2, k0
+    beq   t0, zero, gs_none
+    addu  k1, s2, zero                  ; (slot)
+    addiu v0, t0, -1
+    jal   rspqk_dma_out_async
+    addu  s2, s2, t0                    ; (slot)
+gs_none:
+    addiu s1, s1, -1
+    bne   s1, zero, gs_block
+    nop
+
+gs_end:
+    ; 9) THE END OF THE LIST: SYNC_PIPE, SYNC_TILE, SYNC_LOAD, so that what the CPU draws next never meets a splat on its way
+    addiu k0, t8, 1896
+    addu  k1, s2, zero
+    jal   rspqk_dma_out_async
+    addiu v0, zero, 23                  ; (slot)
+    addiu s2, s2, 24
+    lw    t0, global_rspqarg+12(zero)   ; the splats drawn and the list's bytes, for the lines on the screen
+    sw    s4, 736(t8)
+    subu  t0, s2, t0
+    sw    t0, 740(t8)
+    lw    k1, global_rspqarg+24(zero)
+    addiu k0, t8, 736
+    jal   rspqk_dma_out
+    addiu v0, zero, 7                   ; (slot) (waited: the list has landed too)
+gs_rest:
+    jal   gs_hand                       ; the rest to the RDP, as soon as it takes it
+    nop
+    bne   s6, s2, gs_rest
+    nop
+    lw    s0, 0(sp)
+    lw    s1, 4(sp)
+    lw    s2, 8(sp)
+    lw    s3, 12(sp)
+    lw    s4, 16(sp)
+    lw    s5, 20(sp)
+    lw    s6, 24(sp)
+    lw    s7, 28(sp)
+    lw    ra, 32(sp)
+    j     gs_out
+    addiu sp, sp, 40                    ; (slot)
+
+    ; THE HAND-OVER of what has landed, s6 to s2: the library's RspqRdpHand (rspq_kernel.n64rsp) with its two rules:
+    ; nothing is written while a START or an END is pending, and a START only goes to an RDP that has
+    ; fetched all it was given. When the list follows on from the last part handed, END alone moves on. Refused: s6 stays, and
+    ; the next call hands more at once. USES t0, t1.
+gs_hand:
+    beq   s6, s2, gs_hand9
+    mfc0  t0, $11                       ; (slot) DPC_STATUS
+    andi  t0, t0, 0x600
+    bne   t0, zero, gs_hand9
+    nop
+    mfc0  t0, $9                        ; DPC_END
+    beq   t0, s6, gs_hand5
+    nop
+    mfc0  t1, $10                       ; DPC_CURRENT
+    bne   t0, t1, gs_hand9
+    nop
+    mtc0  s6, $8                        ; DPC_START
+gs_hand5:
+    sw    zero, global_rspq_hdr+52(zero)  ; the RDP's last list is no longer the 3D pipeline's
+    mtc0  s2, $9                        ; DPC_END: the RDP reads it
+    addu  s6, s2, zero
+gs_hand9:
+    jr    ra
+    nop
+gs_out:
+  EndASM
+EndProcedure

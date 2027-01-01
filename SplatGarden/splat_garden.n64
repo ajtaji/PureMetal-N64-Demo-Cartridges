@@ -1,0 +1,108 @@
+; ======================================================================
+;  splat_garden.n64 - PureMetal tech demo: a garden of splats (Nintendo 64, 8 MB)
+; ======================================================================
+;  A walk through a garden at night that is made of 49,131 Gaussian splats. It walks by itself, once round in 65 seconds, and begins again.
+;  THE CARTRIDGE: the start, a title card of two pages, six seconds each, and then the tour for ever. The pictures are sg_garden.n64's.
+;  Without the Expansion Pak it says that it needs it, and stays there. What else cannot be set up, it names.
+;  Whoever moves the stick or presses a button on the controller in port 1 walks on from there: the stick turns and walks, C left and C right step aside. Start, or 15 seconds
+;  without a touch, and it goes back to its path and on. A controller is asked for its buttons and its stick, and for nothing else.
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "gs_ids.pmi"
+
+Procedure.i FileLen(n.i)
+  ProcedureReturn LpmCartFileLen(n)
+EndProcedure
+Procedure.i FileAt(n.i)
+  ProcedureReturn LpmCartFile(n)
+EndProcedure
+
+XIncludeFile "sg_garden.n64"
+ASM
+  .cartfile "sg_title.pmft"               ; 16: Lato 12
+EndASM
+
+#CARD = 120                               ; pictures a page of the title card stays
+#TEXT = 33 : #FOOT = 171                  ; the card's text begins and ends
+Global title.i
+Global Dim fontB.q[4096], Dim cardA.q[2048], Dim cardB.q[2048]        ; the title's font; the card's texts laid out
+
+; What picture i took steers the budget.
+Procedure.i Finished(i.i, k.i)
+  ProcedureReturn rdpUs
+EndProcedure
+
+; One line on an empty picture, and no more. When the RDP does not answer there is none.
+Procedure Trouble(code.i, what.s)
+  Protected fb.i, t.i = LpmCpuCount()
+  If code <> 13 And opened And small
+    Repeat : fb = LpmDisplayTryGet() : Until fb Or ((LpmCpuCount() - t) & $FFFFFFFF) > #WAIT
+    If fb
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, #WIDE, #HIGH)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If code = 12
+        LpmTextPrint(small, 128, 88, "^1This demo needs the Expansion Pak (8 MB).")
+      Else
+        LpmTextPrint(small, 128, 88, "^1This demo cannot start: " + what)
+      EndIf
+      If rq : LpmRspqRdpDetachShow(rq, fb) : Else : LpmRdpDetachShow(fb) : EndIf
+    EndIf
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+; The title card, two pages.
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i
+  For page = 0 To 1
+    For n = 1 To #CARD
+      fb = NextBuffer()
+      LpmRdpAttach(fb)
+      LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, #WIDE, #HIGH)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(13, 27, 243, 28)
+      LpmTextMode()
+      LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+      If page = 0
+        LpmTextPrint(title, 128, 10, "PureMetal tech demo: a garden of splats")
+        LpmTextDraw(@cardA[0], 13, #TEXT)
+      Else
+        LpmTextPrint(title, 128, 10, "How it is drawn")
+        LpmTextDraw(@cardB[0], 13, #TEXT)
+      EndIf
+      LpmTextPrint(small, 128, #FOOT, "^1PureMetal Forge   LibPureMetal64")
+      LpmRspqRdpDetachShow(rq, fb)
+      ends = ends + 1
+    Next
+  Next
+  LpmRspqWait(LpmRspqFence())
+EndProcedure
+
+Procedure Main()
+  Protected k.i, n.i, nl.s = Chr(10) + Chr(10)
+  Power()
+  SetUp()
+  k = FileLen(16)
+  If k > 0 And k <= 4096 * 8
+    LpmPiWait(LpmPiRead(FileAt(16), @fontB[0], (k + 7) & ~7))
+    title = LpmFontLoad(@fontB[0], k)
+  EndIf
+  LpmTextParams(230, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 0)
+  n = LpmTextLayout(@cardA[0], 2048 * 8, small, "A walk through a garden at night. The ground, the stones, the trees and the lamps are 49,131 soft splats." + nl + "The idea of the primitive:" + Chr(10) + "^13D Gaussian Splatting: Kerbl, Kopanas, Leimkühler and Drettakis, 2023.^0 None of their code or data is in it." + nl + "An AI-generated compiler and library test, written with Claude. The font: Lato.")
+  k = LpmTextLayout(@cardB[0], 2048 * 8, small, "^1The CPU^0 chooses a few thousand splats a picture and puts them in order, the farthest first." + nl + "^1The RSP^0 projects them. ^1The RDP^0 blends them over a dark mesh of triangles." + nl + "^1How many^0 depends on the time that the last pictures took. The line at the bottom shows both." + nl + "It walks by itself. Move the stick to walk around, C left and C right step aside. Start: back to the tour.")
+  If title = 0 Or n = 0 Or k = 0 : Trouble(11, "the title card") : EndIf
+  If #TEXT + LpmTextHeight(@cardA[0]) > #FOOT Or #TEXT + LpmTextHeight(@cardB[0]) > #FOOT : Trouble(11, "the title card's height") : EndIf
+  TitleCard()
+  StartAt(0)
+  Repeat
+    Picture()
+  ForEver
+EndProcedure
+
+Main()

@@ -1,0 +1,7 @@
+; ======================================================================
+;  gs_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's.
+#GS_CMD_SPLATS = 61               ; sg_splats.n64rsp
+; The code segments: the 3D pipeline has 4 - 9, 11 and 13.
+#GS_SEG_SPLATS = 10

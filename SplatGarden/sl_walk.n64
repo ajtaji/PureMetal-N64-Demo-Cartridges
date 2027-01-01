@@ -1,0 +1,100 @@
+; ======================================================================
+;  sl_walk.n64 - walking in the splat garden: the ground, the things one cannot walk through, one step
+; ======================================================================
+;  WHOLE NUMBERS ALONE, so that the PC (sl_make.py, class Walker), which makes the tour, walks the same way to the last bit. 65,536 is a meter; the
+;  garden's corner is (0, 0), its middle (27, 27) meters. A turn is 65,536.
+;  THE GROUND is a height every half meter and a straight course between them. One cannot stand in the water, nor where it is steeper
+;  than 0.6. THE THINGS are upright cylinders. The walker is one too, 0.4 meters in radius: in a thing's way it is put beside it, straight
+;  out from its middle, and so slides round it. Where the ground stops it, it goes along one side of the step only, or stays.
+;  The program sets slGround, slThings, slCount and slSine: the files that sv_level.py writes.
+; ======================================================================
+#SL_M = 65536
+#SL_GRID = 109                            ; the heights along a side
+CompilerIf Defined(SL_PLAYER, #PB_Constant) = 0
+  #SL_PLAYER = #SL_M * 4 / 10             ; (a program may set another)
+CompilerEndIf
+#SL_WATER = 4 * #SL_M - #SL_M * 45 / 100  ; heights are counted from 4 meters below zero
+#SL_STEEP = 614                           ; a slope of 0.6, 1,024ths
+#SL_FAR = 53 * #SL_M
+
+Global slGround.i, slThings.i, slCount.i, slSine.i
+Global slX.i, slZ.i, slY.i, slTurn.i      ; where one stands, the ground's height there, where one looks
+Global slMet.i, slTouched.i, slStopped.i  ; this step met a thing; steps that did; steps that the ground (or a narrow place) stopped
+
+; The ground's height at (x, z), or -1 where one cannot stand.
+Procedure.i SlHigh(x.i, z.i)
+  Protected p.i, fx.i, fz.i, a.i, b.i, c.i, d.i, gx.i, gz.i, y.i
+  If x < #SL_M Or z < #SL_M Or x >= #SL_FAR Or z >= #SL_FAR : ProcedureReturn -1 : EndIf
+  p = slGround + ((z >> 15) * #SL_GRID + (x >> 15)) * 2
+  fx = x & 32767 : fz = z & 32767
+  a = PeekW(p) : b = PeekW(p + 2) : c = PeekW(p + #SL_GRID * 2) : d = PeekW(p + #SL_GRID * 2 + 2)
+  gx = b - a + d - c : gz = c - a + d - b
+  If gx * gx + gz * gz > #SL_STEEP * #SL_STEEP : ProcedureReturn -1 : EndIf
+  y = ((a * (32768 - fx) + b * fx) * (32768 - fz) + (c * (32768 - fx) + d * fx) * fz) >> 24
+  If y < #SL_WATER : y = -1 : EndIf
+  ProcedureReturn y
+EndProcedure
+
+; The whole part of the square root of v, which is below 2^36.
+Procedure.i SlRoot(v.i)
+  Protected r.i, b.i = 1 << 34
+  While b > v : b = b >> 2 : Wend
+  While b
+    If v >= r + b : v = v - r - b : r = (r >> 1) + b : Else : r = r >> 1 : EndIf
+    b = b >> 2
+  Wend
+  ProcedureReturn r
+EndProcedure
+
+; Stand at (x, z), or beside the things that are there. 1, or 0 when that cannot be: then nothing has changed.
+Procedure.i SlPlace(x.i, z.i)
+  Protected n.i, p.i, r.i, dx.i, dz.i, q.i, far.i, ax.i, az.i, moved.i, turn.i, y.i
+  For turn = 1 To 4
+    moved = 0 : p = slThings
+    For n = 1 To slCount
+      r = PeekL(p + 8) + #SL_PLAYER : dx = x - PeekL(p) : dz = z - PeekL(p + 4)
+      If dx < r And dx > -r And dz < r And dz > -r
+        q = dx * dx + dz * dz
+        If q < r * r
+          far = SlRoot(q)
+          If far = 0 : dx = 1 : far = 1 : EndIf
+          ax = dx : If ax < 0 : ax = -ax : EndIf
+          az = dz : If az < 0 : az = -az : EndIf
+          ax = (ax * (r + 2) + far - 1) / far : az = (az * (r + 2) + far - 1) / far         ; rounded up: outside for sure
+          If dx < 0 : ax = -ax : EndIf
+          If dz < 0 : az = -az : EndIf
+          x = PeekL(p) + ax : z = PeekL(p + 4) + az : moved = 1
+        EndIf
+      EndIf
+      p = p + 16
+    Next
+    If moved = 0
+      y = SlHigh(x, z)
+      If y < 0 : ProcedureReturn 0 : EndIf
+      slX = x : slZ = z : slY = y
+      ProcedureReturn 1
+    EndIf
+    slMet = 1
+  Next
+  ProcedureReturn 0
+EndProcedure
+
+; v / 16,384, cut toward zero.
+Procedure.i SlPart(v.i)
+  If v < 0 : ProcedureReturn -((-v) >> 14) : EndIf
+  ProcedureReturn v >> 14
+EndProcedure
+
+; One picture of a twentieth of a second: the stick's turn, walk and aside, each -80 to 80. The most is 0.12 meters, and 5.7 degrees.
+Procedure SlStep(turn.i, walk.i, aside.i)
+  Protected s.i, c.i, x0.i = slX, z0.i = slZ, x.i, z.i
+  slTurn = (slTurn + turn * 13) & 65535
+  s = PeekW(slSine + (slTurn >> 6) * 2) : c = PeekW(slSine + (((slTurn >> 6) + 256) & 1023) * 2)
+  x = x0 + SlPart((walk * s + aside * c) * 98) : z = z0 + SlPart((walk * c - aside * s) * 98)
+  slMet = 0
+  If SlPlace(x, z) = 0
+    slStopped = slStopped + 1
+    If SlPlace(x, z0) = 0 : SlPlace(x0, z) : EndIf
+  EndIf
+  slTouched = slTouched + slMet
+EndProcedure

@@ -1,0 +1,48 @@
+; ======================================================================
+;  sv_walk.n64 - from a controller to a picture's camera: what a stick and two buttons mean, and how one who stands there sees
+; ======================================================================
+;  Between them lies sl_walk.n64: one step over the ground and round the things. WHOLE NUMBERS ALONE, as there.
+;  The PC (sv_level.py: hand) takes a stick the same way when it makes the tour.
+;  THE CONTROLLER: the stick to the sides turns, up and down walks; C left and C right step aside. A WORD holds it as it was sent: the
+;  buttons in the upper 16 bits, then the stick's x and y, 8 bits each.
+; ======================================================================
+#SV_DEAD = 8                              ; a stick so near its middle is at rest
+#SV_ASIDE = 60
+#SV_DOWN = 1144 : #SV_FLAT = 16344        ; one looks 4 degrees down: its sine and cosine, 16,384ths
+#SV_HIGH = 410                            ; the eye over the ground, 256ths of a meter
+
+Global hTurn.i, hWalk.i, hAside.i
+
+; One axis of the stick: 0 near the middle, at most 80 to each side.
+Procedure.i Axis(v.i)
+  v = v & 255 : If v > 127 : v = v - 256 : EndIf
+  If v > -#SV_DEAD And v < #SV_DEAD : ProcedureReturn 0 : EndIf
+  If v > 80 : v = 80 : EndIf
+  If v < -80 : v = -80 : EndIf
+  ProcedureReturn v
+EndProcedure
+
+; The word of a controller -> what SlStep wants.
+Procedure Hand(word.i)
+  Protected x.i = Axis(word >> 8)
+  hTurn = (x * x + 40) / 80 : If x > 0 : hTurn = -hTurn : EndIf         ; a small push turns a little; to the right is down in SlStep's turn
+  hWalk = Axis(word)
+  hAside = 0
+  If (word >> 16) & #LPM_PAD_C_LEFT : hAside = hAside + #SV_ASIDE : EndIf
+  If (word >> 16) & #LPM_PAD_C_RIGHT : hAside = hAside - #SV_ASIDE : EndIf
+EndProcedure
+
+; The sine of t, a turn being 65,536: straight between two of the table's 1,024.
+Procedure.i Sine(t.i)
+  Protected k.i = (t >> 6) & 1023, f.i = t & 63
+  ProcedureReturn (PeekW(slSine + k * 2) * (64 - f) + PeekW(slSine + ((k + 1) & 1023) * 2) * f + 32) >> 6
+EndProcedure
+
+; Where one stands -> the twelve numbers of a picture at at: the eye, 256ths of a meter from the garden's middle; forward, right, up, 16,384ths.
+Procedure Eye(at.i)
+  Protected s.i = Sine(slTurn), c.i = Sine(slTurn + 16384)
+  PokeL(at, (slX - 27 * #SL_M + 128) >> 8) : PokeL(at + 4, ((slY - 4 * #SL_M + 128) >> 8) + #SV_HIGH) : PokeL(at + 8, (slZ - 27 * #SL_M + 128) >> 8)
+  PokeL(at + 12, (s * #SV_FLAT + 8192) >> 14) : PokeL(at + 16, -#SV_DOWN) : PokeL(at + 20, (c * #SV_FLAT + 8192) >> 14)
+  PokeL(at + 24, -c) : PokeL(at + 28, 0) : PokeL(at + 32, s)
+  PokeL(at + 36, (s * #SV_DOWN + 8192) >> 14) : PokeL(at + 40, #SV_FLAT) : PokeL(at + 44, (c * #SV_DOWN + 8192) >> 14)
+EndProcedure

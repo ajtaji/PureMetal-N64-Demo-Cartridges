@@ -1,0 +1,1100 @@
+; ======================================================================
+;  sm_order.n64 - the chosen splats in order, farthest first, and for each whether it is tested against Z: two routines of VR4300 assembly,
+;  SplatCut and SplatOrder, and the order in plain language
+; ======================================================================
+;  THE ORDER
+;    A. THE KEY is the distance squared, in 32nds of a meter. With p the splat's place in its box and e the eye's from the box's corner,
+;       it is |e|^2 - 2 e.p + |p|^2. A record of 8 bytes holds the three parts of p at the bits 0, 22 and 44, and |p|^2. ONE dmult of p by a
+;       word with -2 ez, -2 ey, -2 ex at the same bits has -2 e.p in its bits 44 to 63. (Adding 2^43 first rounds away what the lower bits
+;       borrow.) The place in the order is the upper bits of this number as a single precision one: 128 places for every doubling,
+;       less than 1 % of the distance. No square root.
+;    B. BUCKETS, NOT COUNTS. Each place has a list of its own: the newcomer is put before the first. So a splat's 8 bytes (a NODE: number,
+;       alpha and size, then the next node) are written once, one after another, and read once, in order. Going through the splats from
+;       the last to the first leaves those of one place in the order they came in.
+;    C. THE LIST is written from its beginning to its end, 48 bytes for eight splats. Its lines of the cache, and the nodes', are made
+;       without reading memory first (cache 0xD): all of them is written.
+;  Only what needs it pays for more: a group near the eye (fading), splats that can be seen from behind (their normal), and the last
+;  splat of a group's part, which is only partly there (its alpha), so that a part grows without a jump.
+;  AND BESIDES
+;    1. THE CUT IS A ROUTINE OF ITS OWN, called before the dial is set: how many splats the picture can have is then known.
+;    2. THE Z TEST, SPLAT BY SPLAT. A splat is drawn without it when nothing of the dark mesh can be before it. Three things decide, from
+;       cheap to dear:
+;       - THE SPLAT ITSELF, known on the PC: it lies in the mesh's ground (bit 7 of its record). Nothing to work out here: the bit goes into the
+;         node with the alpha. The loop for a group that needs no more has 25 instructions.
+;       - THE GROUP AND THE GROUND. The PC has looked from everywhere one can stand, each 2 meters, for the nearest place from which the
+;         ground hides a splat of the group, for each eighth of the round: eight numbers. Farther away than that, all of it is tested.
+;       - THE THINGS THAT STAND UP, 28 stones and trunks. Each is four planes (sd_choose.n64): a splat that is over one of them, by its
+;         reach, is left of the thing, right of it, over it, or before it, and the thing cannot hide it. First a cell is held against all things in the
+;         picture, then each group against those that are left. Only the planes that go through the group's box are tried splat by splat, each with one
+;         dmult of the packed place, as the key: 12 instructions. So 14 + 12 for each plane tried, and only where a thing's edge is.
+;    3. THE LIST. The third row has alpha x 2, + 1 when the splat is tested. A splat's size is found by 7 bits of the node, not 8.
+;
+;  THE FRAME (an address in the cache), 32 bits each:
+;    0 the eye x y z (32nds of a meter)
+;    16 + 32 b: the sides of the picture, b 0 to 4: normal x y z (4,096ths), 0, the same without signs, 0
+;    176 the buckets (3,840 bytes)  180 the nodes (64 KB, at a multiple of 64 KB)  184 the records  188 the normals, 4 bytes each
+;    192 the sizes, 16 bits each    196 the list                               200 the jobs     204 how many, 1 or more
+;    208 ANSWER: splats in the list 212 of them tested against Z               216 - 224 the routine's own   228 ANSWER: splats looked at
+;    232 where SplatCut puts the groups that are left, 4 bytes each            236 the things   240 how many
+;    244 - 252 the routine's own    256 - 511 its list of planes: packed normal (64), least, where the next thing's planes begin
+;  A JOB, 64 bytes, a cell in the picture: 0 its groups; after SplatCut: its part of 232  4 how many  8 its part (65,536 is all)  12 its place
+;    in the sizes  16 its size (256ths)  20 the sides it crosses, a bit each  24 a tenth of its distance x 127  28 whether it can be near
+;    32 middle x y z (32nds)  44 ANSWER of SplatCut: groups left  48 ANSWER: their splats  52 ANSWER: those of groups that no side crosses
+;    56 its radius x 2,050  60 the longest reach of its splats x 2,048
+;  A GROUP, 48 bytes, 16 bits each: 0 the first splat  2 how many  4 middle x y z  10 half the box x y z  16 corner x y z (all 32nds)
+;    22 what is added before the part is cut to a whole number  24 how far a splat reaches  26 this many at least  28 1: has normals
+;    32 for each eighth of the round, how far its farthest corner may be from the eye (squared, / 128) before the ground can hide a splat of it
+;  A THING, 128 bytes: four planes of 32: 0 packed normal (64)  8 normal x y z (16 each, 2,048ths)  16 least  20 -1: + the reach  24 |normal|
+;
+;  THE CPU'S RULE FOR mult: none within the two instructions after an mflo. Only $f0 and $f2 are used of the FPU.
+; ======================================================================
+#SO_EMPTY = 49131
+#SO_KEYS = 1920
+#SO_KEY0 = 17280
+
+; The groups that are not wholly outside a side of the picture that their cell crosses. a0 the frame. Result a0: how many groups are left.
+ProcedureNaked.i SplatCut(frame.i)
+  ASM
+    daddiu sp, sp, -64
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sll   s2, a0, 0                     ; s2 = the frame
+    lw    s0, 200(s2)                   ; s0 = the job
+    lw    s1, 204(s2)
+    sll   s1, s1, 6
+    addu  s1, s1, s0                    ; s1 = behind the last job
+    lw    a1, 232(s2)                   ; a1 = where the next group goes
+    lw    s5, 0(s2)                     ; s5 - s7 = the eye
+    lw    s6, 4(s2)
+    lw    s7, 8(s2)
+cu_job:
+    lw    a0, 0(s0)                     ; a0 = the group
+    lw    s3, 4(s0)                     ; s3 = groups to go
+    lw    s4, 20(s0)                    ; s4 = the sides to look at
+    lw    a5, 16(s0)                    ; a5 = its size
+    sw    a1, 0(s0)
+    addu  a6, zero, zero                ; a6 = splats, a7 = those of whole groups
+    addu  a7, zero, zero
+cu_group:
+    lhu   a2, 2(a0)                     ; a2 = its splats
+    addu  a3, a2, zero                  ; a3 = the same, 0 when a side crosses it
+    beq   s4, zero, cu_left
+    lh    t0, 4(a0)                     ; (slot)
+    lh    t1, 6(a0)
+    lh    t2, 8(a0)
+    subu  t0, t0, s5                    ; t0 - t2 = the box's middle from the eye
+    subu  t1, t1, s6
+    subu  t2, t2, s7
+    lh    v0, 24(a0)
+    addu  t9, s4, zero
+    mult  v0, a5
+    addiu a4, s2, 16                    ; a4 = the side
+    mflo  at
+    sra   at, at, 8
+    sll   at, at, 12                    ; at = how far a splat reaches, 4,096ths of a 32nd
+cu_side:
+    andi  v0, t9, 1
+    beq   v0, zero, cu_side1
+    srl   t9, t9, 1                     ; (slot)
+    lw    v0, 0(a4)
+    lw    v1, 4(a4)
+    mult  v0, t0
+    mflo  t3
+    lw    v0, 8(a4)
+    nop
+    mult  v1, t1
+    mflo  v1
+    addu  t3, t3, v1
+    nop
+    mult  v0, t2
+    lw    v0, 16(a4)
+    mflo  v1
+    addu  t3, t3, v1                    ; t3 = the middle . normal
+    lh    t8, 10(a0)
+    mult  v0, t8
+    lw    v0, 20(a4)
+    mflo  t8
+    lh    v1, 12(a0)
+    nop
+    mult  v0, v1
+    lw    v0, 24(a4)
+    mflo  v1
+    addu  t8, t8, v1
+    lh    v1, 14(a0)
+    mult  v0, v1
+    mflo  v1
+    addu  t8, t8, v1                    ; t8 = half the box . |normal|
+    subu  v0, t3, t8
+    bgez  v0, cu_whole
+    addu  t3, t3, t8                    ; (slot)
+    addu  a3, zero, zero                ; this side crosses it
+cu_whole:
+    addu  t3, t3, at
+    bltz  t3, cu_next                   ; wholly outside
+    nop
+cu_side1:
+    bne   t9, zero, cu_side
+    addiu a4, a4, 32                    ; (slot)
+cu_left:
+    sw    a0, 0(a1)
+    addiu a1, a1, 4
+    addu  a6, a6, a2
+    addu  a7, a7, a3
+cu_next:
+    addiu s3, s3, -1
+    bne   s3, zero, cu_group
+    addiu a0, a0, 48                    ; (slot)
+    lw    v0, 0(s0)
+    subu  v0, a1, v0
+    srl   v0, v0, 2
+    sw    v0, 44(s0)
+    sw    a6, 48(s0)
+    sw    a7, 52(s0)
+    addiu s0, s0, 64
+    bne   s0, s1, cu_job
+    nop
+    lw    v0, 232(s2)
+    subu  a0, a1, v0
+    srl   a0, a0, 2
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    jr    ra
+    daddiu sp, sp, 64
+  EndASM
+EndProcedure
+
+; A SWITCH, set by who includes this, before it: #SM_UPRIGHT 1, no multiplication by a height that is 0 (below). 0 when it is not set. The numbers are the same.
+CompilerIf Defined(SM_UPRIGHT, #PB_Constant) = 0
+  #SM_UPRIGHT = 0
+CompilerEndIf
+
+; The list. a0 the frame, after SplatCut. Result a0: splats in the list.
+; WITH #SM_UPRIGHT. Three of a thing's four planes stand upright: left of it, right of it, before it. The middle number of their normal, at 10 and 26 of the plane, is 0. A cell's
+; middle then needs two products and not three, a group's middle and half its box four and not six, and the plane counted from
+; the box's corner two and not three: what is left out is a 0 that was added. The plane over the top goes the
+; whole way; for a group that way stands behind or_thing9's jump, at or_planeall, so that the upright ones fall through.
+ProcedureNaked.i SplatOrder(frame.i)
+  ASM
+    daddiu sp, sp, -80
+    sd    s0, 0(sp)
+    sd    s1, 8(sp)
+    sd    s2, 16(sp)
+    sd    s3, 24(sp)
+    sd    s4, 32(sp)
+    sd    s5, 40(sp)
+    sd    s6, 48(sp)
+    sd    s7, 56(sp)
+    sd    fp, 64(sp)
+    sll   s2, a0, 0                     ; s2 = the frame
+    lw    s3, 176(s2)
+    sw    zero, 228(s2)
+    ; the buckets empty: a line of the cache is made without reading memory first
+    addu  t0, s3, zero
+    addiu t1, s3, 3840
+or_clear:
+    cache 0xD, 0(t0)
+    sd    zero, 0(t0)
+    sd    zero, 8(t0)
+    addiu t0, t0, 16
+    bne   t0, t1, or_clear
+    nop
+    addiu s3, s3, -17280                ; s3 = the buckets less 2 x #SO_KEY0: a number's upper half x 2 is the offset
+    addiu s3, s3, -17280
+    lui   s4, 0x0003                    ; s4 = the mask of p: 6 bits at 0, 22 and 44
+    ori   s4, s4, 0xF000
+    dsll32 s4, s4, 0
+    lui   t0, 0x0FC0
+    ori   t0, t0, 0x003F
+    or    s4, s4, t0
+    addiu s5, zero, 0x0800              ; s5 = 2^43
+    dsll32 s5, s5, 0
+    lui   s1, 0xFFFF                    ; s1 = -65536: one number less, in a node
+    lw    t0, 180(s2)
+    addiu s6, t0, 16                    ; s6 = the next node (offset 0 means none)
+    addu  s7, s6, zero                  ; s7 = up to here the nodes' lines are made
+    lw    t1, 200(s2)
+    lw    t2, 204(s2)
+    sll   t2, t2, 6
+    addu  s0, t1, t2                    ; s0 = the job, from behind the last one down
+
+or_job:
+    addiu s0, s0, -64
+    lw    v0, 44(s0)
+    beq   v0, zero, or_jobend           ; none of its groups is in the picture
+    lw    v1, 0(s0)                     ; (slot)
+    sll   v0, v0, 2
+    addu  fp, v0, v1                    ; its groups, from behind the last one down
+    sw    fp, 252(s2)
+    lw    a2, 8(s0)                     ; a2 = the cell's part
+
+    ; 1) WHAT CAN STAND BEFORE THE CELL: the things of which it is not wholly over one plane. A bit each, at 244
+    lw    v0, 0(s2)
+    lw    t0, 32(s0)
+    lw    v1, 4(s2)
+    lw    t1, 36(s0)
+    lw    a3, 8(s2)
+    lw    t2, 40(s0)
+    subu  t0, t0, v0                    ; t0 - t2 = its middle from the eye
+    subu  t1, t1, v1
+    subu  t2, t2, a3
+    lw    a4, 236(s2)                   ; a4 = the thing
+    lw    a5, 240(s2)
+    sll   a5, a5, 7
+    addu  a5, a5, a4                    ; a5 = behind the last one
+    lw    a6, 56(s0)
+    lw    a7, 60(s0)
+    addu  t8, zero, zero                ; t8 = the bits
+    beq   a4, a5, or_cell9
+    addiu t9, zero, 1                   ; (slot) t9 = this thing's bit
+or_cell:
+    addiu a3, a4, 128
+  EndASM
+CompilerIf #SM_UPRIGHT
+  ASM
+or_cell1:
+    lh    v0, 8(a4)
+    lh    v1, 10(a4)
+    mult  v0, t0
+    lw    t3, 20(a4)
+    mflo  v0
+    and   t3, t3, a7
+    addu  t3, t3, a6                    ; its radius, and the reach
+    beq   v1, zero, or_cell3            ; upright
+    lh    a0, 12(a4)                    ; (slot)
+    mult  v1, t1
+    mflo  v1
+    addu  v0, v0, v1
+or_cell3:
+    lw    a1, 16(a4)
+    mult  a0, t2
+    addu  t3, t3, a1
+    mflo  v1
+    addu  v0, v0, v1
+    slt   v0, t3, v0
+  EndASM
+CompilerElse
+  ASM
+or_cell1:
+    lh    v0, 8(a4)
+    lh    v1, 10(a4)
+    mult  v0, t0
+    lw    t3, 20(a4)
+    mflo  v0
+    and   t3, t3, a7
+    addu  t3, t3, a6                    ; its radius, and the reach
+    mult  v1, t1
+    lh    a0, 12(a4)
+    mflo  v1
+    addu  v0, v0, v1
+    lw    a1, 16(a4)
+    mult  a0, t2
+    addu  t3, t3, a1
+    mflo  v1
+    addu  v0, v0, v1
+    slt   v0, t3, v0
+  EndASM
+CompilerEndIf
+  ASM
+    bne   v0, zero, or_cell2            ; wholly over this plane: not before it
+    addiu a4, a4, 32                    ; (slot)
+    bne   a4, a3, or_cell1
+    nop
+    or    t8, t8, t9
+or_cell2:
+    addu  a4, a3, zero
+    bne   a4, a5, or_cell
+    sll   t9, t9, 1                     ; (slot)
+or_cell9:
+    sw    t8, 244(s2)
+
+or_group:
+    lw    v0, 252(s2)
+    addiu v0, v0, -4
+    lw    a0, 0(v0)                     ; a0 = the group
+    sw    v0, 252(s2)
+    lh    t0, 4(a0)
+    lw    v0, 0(s2)
+    lh    t1, 6(a0)
+    lw    v1, 4(s2)
+    lh    t2, 8(a0)
+    lw    a3, 8(s2)
+    subu  t0, t0, v0                    ; t0 - t2 = the box's middle from the eye
+    subu  t1, t1, v1
+    subu  t2, t2, a3
+
+    ; 2) HOW MANY OF ITS SPLATS: t9 whole ones and one of which a3 256ths are there
+    lhu   v0, 2(a0)
+    lhu   v1, 22(a0)
+    mult  v0, a2
+    lh    t3, 26(a0)
+    mflo  a3
+    addu  a3, a3, v1
+    srl   t9, a3, 16
+    andi  a3, a3, 0xFFFF
+    srl   a3, a3, 8
+    slt   v1, t9, v0
+    bne   v1, zero, or_some
+    nop
+    addu  t9, v0, zero                  ; all of them
+    addu  a3, zero, zero
+or_some:
+    slt   v1, t9, t3
+    beq   v1, zero, or_enough
+    nop
+    addu  t9, t3, zero                  ; the few that are always there
+    addu  a3, zero, zero
+or_enough:
+    sltu  v1, zero, a3
+    addu  t3, t9, v1                    ; t3 = splats to look at
+    beq   t3, zero, or_next
+    nop
+    lw    v0, 228(s2)
+    sw    t3, 248(s2)
+    addu  v0, v0, t3
+    sw    v0, 228(s2)
+
+    ; 3) WHAT CAN HIDE THE GROUP. a1 = 128: all of it is tested. fp = the end of the list of planes that go through it
+    lh    v0, 16(a0)
+    lw    a4, 0(s2)
+    lh    v1, 18(a0)
+    lw    a5, 4(s2)
+    lh    t3, 20(a0)
+    lw    a6, 8(s2)
+    subu  a4, a4, v0                    ; e, the eye from the box's corner
+    subu  a5, a5, v1
+    subu  a6, a6, t3
+    sw    a4, 216(s2)
+    sw    a5, 220(s2)
+    sw    a6, 224(s2)
+    addiu fp, s2, 256
+    ; the ground: is the farthest corner farther than it may be in this eighth of the round?
+    sra   a5, t0, 31
+    xor   v0, t0, a5
+    subu  v0, v0, a5                    ; |x|
+    sra   a5, t2, 31
+    xor   v1, t2, a5
+    subu  v1, v1, a5                    ; |z|
+    slt   a4, zero, t0
+    slt   a5, zero, t2
+    sll   a5, a5, 1
+    or    a4, a4, a5
+    slt   a5, v1, v0
+    sll   a5, a5, 2
+    or    a4, a4, a5                    ; the eighth
+    sll   a4, a4, 1
+    addu  a4, a4, a0
+    lh    a5, 10(a0)
+    lh    a6, 14(a0)
+    addu  v0, v0, a5
+    addu  v1, v1, a6
+    mult  v0, v0
+    lhu   a5, 32(a4)
+    mflo  v0
+    lw    a1, 244(s2)                   ; a1 = the things that are left, a bit each
+    lw    a4, 236(s2)                   ; a4 = the thing
+    mult  v1, v1
+    mflo  v1
+    addu  v0, v0, v1
+    srl   v0, v0, 7
+    sltu  v0, a5, v0
+    bne   v0, zero, or_tested
+    nop
+    beq   a1, zero, or_hidden
+    lh    v0, 24(a0)                    ; (slot)
+    lw    v1, 16(s0)
+    mult  v0, v1
+    mflo  v0
+    sra   v0, v0, 8
+    sll   v0, v0, 11
+    sw    v0, 212(s2)                   ; how far a splat reaches, 2,048ths
+or_thing:
+    andi  v0, a1, 1
+    beq   v0, zero, or_thing9
+    srl   a1, a1, 1                     ; (slot)
+    addiu v0, s2, 448
+    sltu  v0, fp, v0
+    beq   v0, zero, or_tested           ; twelve planes and more: no room for another thing's
+    addu  a5, fp, zero                  ; (slot) a5 = this thing's first plane in the list
+    addu  a6, a4, zero                  ; a6 = its plane
+    addiu a7, a4, 128
+  EndASM
+CompilerIf #SM_UPRIGHT
+  ASM
+or_plane:
+    lh    v0, 8(a6)
+    lh    v1, 10(a6)
+    mult  v0, t0
+    lh    t3, 12(a6)
+    bne   v1, zero, or_planeall         ; over the top
+    mflo  t8                            ; (slot)
+    lh    v0, 24(a6)
+    lh    t9, 10(a0)
+    mult  t3, t2
+    lh    t3, 14(a0)
+    mflo  v1
+    addu  t8, t8, v1                    ; t8 = the middle . normal
+    lh    v1, 28(a6)
+    mult  v0, t9
+    nop
+    mflo  t9
+    nop
+    nop
+    mult  v1, t3
+    lw    v1, 16(a6)
+    lw    t3, 212(s2)
+    mflo  v0
+    addu  t9, t9, v0                    ; t9 = half the box . |normal|
+or_planeon:
+  EndASM
+CompilerElse
+  ASM
+or_plane:
+    lh    v0, 8(a6)
+    lh    v1, 10(a6)
+    mult  v0, t0
+    lh    t3, 12(a6)
+    mflo  t8
+    lh    v0, 24(a6)
+    lh    t9, 10(a0)
+    mult  v1, t1
+    mflo  v1
+    addu  t8, t8, v1
+    nop
+    mult  t3, t2
+    lh    t3, 12(a0)
+    mflo  v1
+    addu  t8, t8, v1                    ; t8 = the middle . normal
+    lh    v1, 26(a6)
+    mult  v0, t9
+    lh    v0, 28(a6)
+    mflo  t9
+    nop
+    nop
+    mult  v1, t3
+    lh    t3, 14(a0)
+    mflo  v1
+    addu  t9, t9, v1
+    lw    v1, 16(a6)
+    mult  v0, t3
+    lw    t3, 212(s2)
+    mflo  v0
+    addu  t9, t9, v0                    ; t9 = half the box . |normal|
+  EndASM
+CompilerEndIf
+  ASM
+    lw    v0, 20(a6)
+    and   v0, v0, t3
+    addu  v1, v1, v0                    ; v1 = what a splat must be over
+    subu  v0, t8, t9
+    slt   v0, v1, v0
+    bne   v0, zero, or_thing8           ; all of the group is over it: the thing hides none
+    addu  v0, t8, t9                    ; (slot)
+    slt   v0, v1, v0
+    beq   v0, zero, or_plane9           ; none of it is: this plane helps no splat
+    ld    t8, 0(a6)                     ; (slot)
+    sd    t8, 0(fp)
+    lh    v0, 8(a6)
+    lw    t3, 216(s2)
+    mult  v0, t3
+    lh    t8, 10(a6)
+    mflo  v0
+    addu  v1, v1, v0
+  EndASM
+CompilerIf #SM_UPRIGHT
+  ASM
+    beq   t8, zero, or_planeup          ; upright: the corner's height does not count
+    lh    v0, 12(a6)                    ; (slot)
+    lw    t9, 220(s2)
+    mult  t8, t9
+    mflo  t8
+    addu  v1, v1, t8
+or_planeup:
+  EndASM
+CompilerElse
+  ASM
+    lw    t9, 220(s2)
+    mult  t8, t9
+    lh    v0, 12(a6)
+    mflo  t8
+    addu  v1, v1, t8
+  EndASM
+CompilerEndIf
+  ASM
+    lw    t3, 224(s2)
+    mult  v0, t3
+    mflo  v0
+    addu  v1, v1, v0                    ; the same counted from the box's corner
+    sw    v1, 8(fp)
+    addiu fp, fp, 16
+or_plane9:
+    addiu a6, a6, 32
+    bne   a6, a7, or_plane
+    nop
+    beq   a5, fp, or_tested             ; no plane helps any splat: all of the group may be behind it
+    nop
+or_skip1:
+    sw    fp, 12(a5)
+    addiu a5, a5, 16
+    bne   a5, fp, or_skip1
+    nop
+    j     or_thing9
+    nop
+or_thing8:
+    addu  fp, a5, zero
+or_thing9:
+    bne   a1, zero, or_thing
+    addiu a4, a4, 128                   ; (slot)
+    j     or_hidden
+    nop
+  EndASM
+CompilerIf #SM_UPRIGHT
+  ASM
+or_planeall:                            ; the plane over the top: from its first product on
+    lh    v0, 24(a6)
+    lh    t9, 10(a0)
+    mult  v1, t1
+    mflo  v1
+    addu  t8, t8, v1
+    nop
+    mult  t3, t2
+    lh    t3, 12(a0)
+    mflo  v1
+    addu  t8, t8, v1                    ; t8 = the middle . normal
+    lh    v1, 26(a6)
+    mult  v0, t9
+    lh    v0, 28(a6)
+    mflo  t9
+    nop
+    nop
+    mult  v1, t3
+    lh    t3, 14(a0)
+    mflo  v1
+    addu  t9, t9, v1
+    lw    v1, 16(a6)
+    mult  v0, t3
+    lw    t3, 212(s2)
+    mflo  v0
+    addu  t9, t9, v0                    ; t9 = half the box . |normal|
+    b     or_planeon
+    nop
+  EndASM
+CompilerEndIf
+  ASM
+or_tested:
+    addiu fp, s2, 256                   ; no list
+    addiu a1, zero, 128
+or_hidden:
+
+    ; 4) IS IT NEAR THE EYE? t8 = 2: with normals, + 1: near
+    lh    t8, 28(a0)
+    lw    v0, 28(s0)
+    beq   v0, zero, or_notnear
+    sll   t8, t8, 1                     ; (slot)
+    bgez  t0, or_near1
+    nop
+    subu  t0, zero, t0
+or_near1:
+    lh    v1, 10(a0)
+    subu  v1, t0, v1
+    slti  v1, v1, 56                    ; the box less than 1.75 meters away, on each axis
+    beq   v1, zero, or_notnear
+    nop
+    bgez  t1, or_near2
+    nop
+    subu  t1, zero, t1
+or_near2:
+    lh    v1, 12(a0)
+    subu  v1, t1, v1
+    slti  v1, v1, 56
+    beq   v1, zero, or_notnear
+    nop
+    bgez  t2, or_near3
+    nop
+    subu  t2, zero, t2
+or_near3:
+    lh    v1, 14(a0)
+    subu  v1, t2, v1
+    slti  v1, v1, 56
+    beq   v1, zero, or_notnear
+    nop
+    ori   t8, t8, 1
+or_notnear:
+
+    ; 5) WHAT ALL ITS SPLATS SHARE
+    lw    t3, 248(s2)
+    lw    t0, 216(s2)
+    lw    t1, 220(s2)
+    lw    t2, 224(s2)
+    mult  t0, t0
+    dsll32 v0, t0, 12                   ; ex at bit 44
+    mflo  a7
+    dsll  v1, t1, 22                    ; ey at bit 22
+    daddu v0, v0, v1
+    mult  t1, t1
+    daddu v0, v0, t2                    ; ez at bit 0
+    mflo  v1
+    addu  a7, a7, v1
+    dsll  v0, v0, 1
+    mult  t2, t2
+    dsubu a6, zero, v0                  ; a6 = -2 e, packed the other way round than p
+    mflo  v1
+    addu  a7, a7, v1                    ; a7 = |e|^2
+    lhu   v0, 0(a0)
+    lw    v1, 184(s2)
+    sll   a5, v0, 3
+    addu  a5, a5, v1                    ; the group's first record
+    addu  v0, v0, t3
+    addiu v0, v0, -1                    ; the last splat's number
+    sll   t9, v0, 16
+    lw    v1, 12(s0)
+    or    t9, t9, v1
+    or    t9, t9, a1                    ; t9 = number << 16 | 128 when all are tested | the size's place
+    sll   a4, t3, 3
+    addu  v0, s6, a4                    ; the nodes end here at most
+    addu  a4, a4, a5
+    addiu a4, a4, -8                    ; a4 = the record, from the last one down
+    addiu a5, a5, -8                    ; a5 = the one before the first
+or_make:
+    sltu  v1, s7, v0
+    beq   v1, zero, or_made
+    nop
+    cache 0xD, 0(s7)
+    j     or_make
+    addiu s7, s7, 16                    ; (slot)
+or_made:
+    bne   a3, zero, or_slow             ; the one that is partly there comes first
+    nop
+    bne   t8, zero, or_slow
+    addiu a3, zero, 256                 ; (slot)
+or_which:
+    addiu v0, s2, 256
+    bne   fp, v0, or_mid
+    nop
+
+    ; 6) THE LOOP. 25 instructions a splat
+or_fast:
+    ld    t0, 0(a4)
+    addiu a4, a4, -8
+    and   t1, t0, s4                    ; p
+    dmult t1, a6
+    dsrl32 t2, t0, 18                   ; |p|^2
+    andi  t0, t0, 0xFF80                ; its alpha << 8, and 128 when it lies in the ground
+    or    t0, t0, t9
+    mflo  t1
+    daddu t1, t1, s5
+    dsra32 t1, t1, 12                   ; -2 e.p
+    addu  t2, t2, t1
+    addu  t2, t2, a7                    ; the distance squared
+    mtc1  t2, $f0
+    sw    t0, 0(s6)                     ; the node
+    cvt.s.w $f0, $f0
+    mfc1  t2, $f0
+    addu  t9, t9, s1
+    srl   t2, t2, 16                    ; its place
+    sll   t2, t2, 1
+    addu  t2, t2, s3
+    lhu   t1, 0(t2)                     ; who was first there
+    sh    s6, 0(t2)
+    sh    t1, 4(s6)                     ; ... is the next one now
+    bne   a4, a5, or_fast
+    addiu s6, s6, 8                     ; (slot)
+
+or_next:
+    lw    v0, 252(s2)
+    lw    v1, 0(s0)
+    bne   v0, v1, or_group
+    nop
+or_jobend:
+    lw    v0, 200(s2)
+    bne   s0, v0, or_job
+    nop
+    j     or_out
+    nop
+
+    ; 7) THE SAME WITH PLANES TO TRY: 26 instructions, and 12 for each plane tried
+or_mid:
+    ld    t0, 0(a4)
+    addiu a4, a4, -8
+    and   t1, t0, s4                    ; p
+    dmult t1, a6
+    dsrl32 t2, t0, 18
+    andi  t0, t0, 0xFF80
+    or    t0, t0, t9
+    addiu a1, s2, 256                   ; a1 = the plane
+    mflo  v0
+    daddu v0, v0, s5
+    dsra32 v0, v0, 12
+    addu  t2, t2, v0
+    addu  t2, t2, a7
+    mtc1  t2, $f0
+or_mid1:
+    ld    v1, 0(a1)
+    dmult t1, v1
+    lw    t3, 8(a1)
+    lw    v0, 12(a1)                    ; where the next thing's planes begin
+    addiu a1, a1, 16
+    mflo  v1
+    daddu v1, v1, s5
+    dsra32 v1, v1, 12                   ; p . normal
+    slt   v1, t3, v1
+    bne   v1, zero, or_mid2             ; over this plane: that thing does not hide it
+    nop
+    bne   a1, v0, or_mid1
+    nop
+    j     or_mid3
+    ori   t0, t0, 128                   ; (slot) over none of its planes: tested
+or_mid2:
+    bne   v0, fp, or_mid1
+    addu  a1, v0, zero                  ; (slot)
+or_mid3:
+    cvt.s.w $f0, $f0
+    sw    t0, 0(s6)
+    mfc1  t2, $f0
+    addu  t9, t9, s1
+    srl   t2, t2, 16
+    sll   t2, t2, 1
+    addu  t2, t2, s3
+    lhu   t1, 0(t2)
+    sh    s6, 0(t2)
+    sh    t1, 4(s6)
+    bne   a4, a5, or_mid
+    addiu s6, s6, 8                     ; (slot)
+    j     or_next
+    nop
+
+    ; 8) THE SAME FOR A SPLAT WITH MORE TO IT
+or_slow:
+    ld    t0, 0(a4)
+    and   t1, t0, s4
+    dmult t1, a6
+    dsrl32 t2, t0, 18
+    dsrl  t0, t0, 8
+    andi  t0, t0, 0xFF                  ; t0 = its alpha
+    mflo  t1
+    daddu t1, t1, s5
+    dsra32 t1, t1, 12
+    addu  t2, t2, t1
+    addu  t2, t2, a7                    ; t2 = the distance squared
+    mtc1  t2, $f0
+    andi  v0, t8, 1
+    beq   v0, zero, or_far
+    nop
+    cvt.s.w $f2, $f0
+    sqrt.s $f2, $f2
+    trunc.w.s $f2, $f2
+    mfc1  v0, $f2                       ; the distance, 32nds
+    nop
+    addiu v0, v0, -22                   ; nothing up to 0.7 meters, all of it from 1.7 on
+    blez  v0, or_skip
+    slti  v1, v0, 33                    ; (slot)
+    bne   v1, zero, or_ramp
+    nop
+    addiu v0, zero, 32
+or_ramp:
+    mult  t0, v0
+    mflo  t0
+    srl   t0, t0, 5
+or_far:
+    andi  v0, t8, 2
+    beq   v0, zero, or_faces
+    nop
+    ld    t1, 0(a4)
+    srl   v0, t9, 16
+    sll   v0, v0, 2
+    lw    v1, 188(s2)
+    addu  v0, v0, v1                    ; v0 = its normal, 127 is 1
+    lw    v1, 216(s2)
+    andi  t3, t1, 63
+    subu  v1, v1, t3
+    lb    t3, 0(v0)
+    nop
+    mult  v1, t3
+    lw    v1, 220(s2)
+    dsrl  t3, t1, 22
+    mflo  a1
+    andi  t3, t3, 63
+    subu  v1, v1, t3
+    lb    t3, 1(v0)
+    nop
+    mult  v1, t3
+    lw    v1, 224(s2)
+    dsrl32 t3, t1, 12
+    mflo  t1
+    addu  a1, a1, t1
+    andi  t3, t3, 63
+    subu  v1, v1, t3
+    lb    t3, 2(v0)
+    nop
+    mult  v1, t3
+    mflo  t1
+    addu  a1, a1, t1                    ; (e - p) . normal
+    lw    v1, 24(s0)
+    addu  a1, a1, v1                    ; a splat at the edge still shows its near half
+    bltz  a1, or_skip                   ; turned away
+    nop
+or_faces:
+    nop
+    mult  t0, a3                        ; what of it is there
+    mflo  t0
+    srl   t0, t0, 8
+    beq   t0, zero, or_skip
+    sll   t0, t0, 8                     ; (slot)
+    or    t0, t0, t9
+    ld    t1, 0(a4)
+    addiu a1, s2, 256
+    andi  v0, t1, 128                   ; lies in the ground?
+    beq   a1, fp, or_slow3              ; no planes to try
+    or    t0, t0, v0                    ; (slot)
+    and   t1, t1, s4
+or_slow1:
+    ld    v1, 0(a1)
+    dmult t1, v1
+    lw    t3, 8(a1)
+    lw    v0, 12(a1)
+    addiu a1, a1, 16
+    mflo  v1
+    daddu v1, v1, s5
+    dsra32 v1, v1, 12
+    slt   v1, t3, v1
+    bne   v1, zero, or_slow2
+    nop
+    bne   a1, v0, or_slow1
+    nop
+    j     or_slow3
+    ori   t0, t0, 128                   ; (slot)
+or_slow2:
+    bne   v0, fp, or_slow1
+    addu  a1, v0, zero                  ; (slot)
+or_slow3:
+    sw    t0, 0(s6)
+    cvt.s.w $f0, $f0
+    mfc1  t2, $f0
+    nop
+    srl   t2, t2, 16
+    sll   t2, t2, 1
+    addu  t2, t2, s3
+    lhu   t1, 0(t2)
+    sh    s6, 0(t2)
+    sh    t1, 4(s6)
+    addiu s6, s6, 8
+or_skip:
+    addiu a4, a4, -8
+    addu  t9, t9, s1
+    beq   a4, a5, or_next
+    addiu a3, zero, 256                 ; (slot) the others are there wholly
+    bne   t8, zero, or_slow
+    nop
+    j     or_which
+    nop
+
+    ; 9) THE LIST, from the farthest place down
+or_out:
+    lw    v0, 176(s2)
+    lw    t8, 180(s2)                   ; t8 = the nodes
+    lw    t9, 192(s2)                   ; t9 = the sizes
+    lw    a5, 196(s2)                   ; a5 = where the next number goes: its size 16 bytes on, its alpha 32
+    addu  a6, a5, zero
+    cache 0xD, 0(a5)
+    cache 0xD, 16(a5)
+    cache 0xD, 32(a5)
+    addiu v1, v0, -2                    ; v1 = the place before the last one to look at
+    addiu v0, v0, 3838                  ; v0 = the place
+    addu  a0, zero, zero                ; a0 = how many are tested
+or_scan:
+    lhu   t0, 0(v0)
+    beq   t0, zero, or_scan1
+    addiu v0, v0, -2                    ; (slot)
+    addu  t0, t0, t8
+or_chain:
+    lw    t1, 0(t0)
+    lhu   t0, 4(t0)                     ; the next one of this place
+    srl   t2, t1, 16
+    sh    t2, 0(a5)
+    andi  t2, t1, 0x7F
+    sll   t2, t2, 1
+    addu  t2, t2, t9
+    lhu   t2, 0(t2)
+    srl   t1, t1, 7
+    andi  t1, t1, 0x1FF                 ; its alpha x 2, + 1 when it is tested
+    sh    t2, 16(a5)
+    sh    t1, 32(a5)
+    andi  t1, t1, 1
+    addu  a0, a0, t1
+    addiu a5, a5, 2
+    andi  t2, a5, 15
+    beq   t2, zero, or_block
+    nop
+or_more:
+    bne   t0, zero, or_chain
+    addu  t0, t0, t8                    ; (slot)
+or_scan1:
+    bne   v0, v1, or_scan
+    nop
+    sw    a0, 212(s2)
+    subu  t0, a5, a6                    ; how many: eight for 48 bytes, and two bytes each in the last block
+    addiu t1, zero, 48
+    divu  t0, t1
+    mflo  t2
+    mfhi  t3
+    sll   t2, t2, 3
+    srl   t3, t3, 1
+    addu  t2, t2, t3
+    j     or_fill
+    nop
+or_block:
+    addiu a5, a5, 32
+    cache 0xD, 0(a5)
+    cache 0xD, 16(a5)
+    cache 0xD, 32(a5)
+    j     or_more
+    nop
+
+    ; 10) the last block filled up with the empty splat, and the list to memory, where the RSP reads it
+or_fill:
+    sw    t2, 208(s2)
+    andi  t0, a5, 15
+    beq   t0, zero, or_full
+    ori   t1, zero, 49131               ; (slot) #SO_EMPTY
+or_fill1:
+    sh    t1, 0(a5)
+    sh    zero, 16(a5)
+    sh    zero, 32(a5)
+    addiu a5, a5, 2
+    andi  t0, a5, 15
+    bne   t0, zero, or_fill1
+    nop
+    addiu a5, a5, 32
+or_full:
+    beq   a6, a5, or_done
+    nop
+or_line:
+    cache 0x19, 0(a6)
+    addiu a6, a6, 16
+    bne   a6, a5, or_line
+    nop
+or_done:
+    addu  a0, t2, zero
+    ld    s0, 0(sp)
+    ld    s1, 8(sp)
+    ld    s2, 16(sp)
+    ld    s3, 24(sp)
+    ld    s4, 32(sp)
+    ld    s5, 40(sp)
+    ld    s6, 48(sp)
+    ld    s7, 56(sp)
+    ld    fp, 64(sp)
+    jr    ra
+    daddiu sp, sp, 80
+  EndASM
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SAME IN PLAIN LANGUAGE, another way: each distance from the three differences themselves, its place by halving, a counting sort; and
+;  each splat against every plane of every thing in the picture, with no cell, group or list of planes in between.
+;  It reads the same frame, with its own list at list, and leaves its counts in plListed, plTested, plLooked. keys, items: room for 8,192 x 8
+;  bytes each. It makes the same list; the demo does not call it.
+; ----------------------------------------------------------------------
+Global plListed.i, plTested.i, plLooked.i
+Global Dim plCount.i[#SO_KEYS + 1]
+
+; The place of distance squared d: 128 for every doubling, 0 at 256.
+Procedure.i Place(d.i)
+  Protected m.i = 0
+  While d >= 512 : m = m + 128 : d = d >> 1 : Wend
+  ProcedureReturn m + ((d - 256) >> 1)
+EndProcedure
+
+Procedure Plain(f.i, list.i, keys.i, items.i)
+  Protected j.i, g.i, job.i, gr.i, b.i, k.i, n.i, at.i, x.i, y.i, z.i, s.i, whole.i, part.i, all.i, i.i, num.i, d.i, r.q, rx.i, ry.i, rz.i, cnt.i, a.i, v.i, near.i, ok.i, size.i, nr.i, te.i, all_.i, up.i, reach.i, u.i, vx.i, vy.i, vz.i
+  Protected ex.i = PeekL(f), ey.i = PeekL(f + 4), ez.i = PeekL(f + 8)
+  plLooked = 0 : plTested = 0
+  For k = 0 To #SO_KEYS : plCount[k] = 0 : Next
+  For j = 0 To PeekL(f + 204) - 1
+    job = PeekL(f + 200) + j * 64 : size = PeekW(PeekL(f + 192) + PeekL(job + 12) * 2) & $FFFF
+    For g = 0 To PeekL(job + 44) - 1
+      gr = PeekL(PeekL(job) + g * 4)
+      x = PeekW(gr + 4) - ex : y = PeekW(gr + 6) - ey : z = PeekW(gr + 8) - ez
+      cnt = PeekW(gr + 2) & $FFFF
+      s = cnt * PeekL(job + 8) + (PeekW(gr + 22) & $FFFF)
+      whole = s >> 16 : part = (s & $FFFF) >> 8
+      If whole >= cnt : whole = cnt : part = 0 : EndIf
+      If whole < PeekW(gr + 26) : whole = PeekW(gr + 26) : part = 0 : EndIf
+      all = whole : If part : all = all + 1 : EndIf
+      plLooked = plLooked + all
+      If x < 0 : x = -x : EndIf
+      If y < 0 : y = -y : EndIf
+      If z < 0 : z = -z : EndIf
+      near = Bool(PeekL(job + 28) <> 0 And x - PeekW(gr + 10) < 56 And y - PeekW(gr + 12) < 56 And z - PeekW(gr + 14) < 56)
+      ; the ground: the eighth of the round, and the farthest corner in it
+      all_ = Bool(PeekW(gr + 4) > ex) + Bool(PeekW(gr + 8) > ez) * 2 + Bool(x > z) * 4
+      x = x + PeekW(gr + 10) : z = z + PeekW(gr + 14)
+      all_ = Bool(((x * x + z * z) >> 7) > (PeekW(gr + 32 + all_ * 2) & $FFFF))
+      reach = ((PeekW(gr + 24) * PeekL(job + 16)) >> 8) * 2048
+      x = ex - PeekW(gr + 16) : y = ey - PeekW(gr + 18) : z = ez - PeekW(gr + 20)
+      num = PeekW(gr) & $FFFF
+      For i = 0 To all - 1
+        r = PeekQ(PeekL(f + 184) + num * 8)
+        rx = x - (r & 63) : ry = y - ((r >> 22) & 63) : rz = z - ((r >> 44) & 63)
+        d = rx * rx + ry * ry + rz * rz
+        a = (r >> 8) & 255
+        ok = 1
+        If near
+          v = 0 : While (v + 1) * (v + 1) <= d And v < 54 : v = v + 1 : Wend
+          v = v - 22
+          If v <= 0 : ok = 0 : Else : a = (a * v) >> 5 : EndIf
+        EndIf
+        If PeekW(gr + 28) And ok
+          nr = PeekL(f + 188) + num * 4
+          If rx * PeekB(nr) + ry * PeekB(nr + 1) + rz * PeekB(nr + 2) + PeekL(job + 24) < 0 : ok = 0 : EndIf
+        EndIf
+        If i = whole : a = (a * part) >> 8 : EndIf
+        If ok And a > 0
+          te = all_ | ((r >> 7) & 1)
+          If te = 0                       ; each thing: is the splat over none of its four planes?
+            vx = -rx : vy = -ry : vz = -rz
+            up = PeekL(f + 236)
+            For u = 1 To PeekL(f + 240)
+              te = 1
+              For b = 0 To 3
+                at = up + b * 32
+                If PeekW(at + 8) * vx + PeekW(at + 10) * vy + PeekW(at + 12) * vz > PeekL(at + 16) + (reach & PeekL(at + 20)) : te = 0 : Break : EndIf
+              Next
+              If te : Break : EndIf
+              up = up + 128
+            Next
+          EndIf
+          a = a * 2 + te : plTested = plTested + te
+          k = #SO_KEYS - 1 - Place(d)
+          PokeL(keys + n * 4, k) : PokeL(items + n * 8, num) : PokeW(items + n * 8 + 4, size) : PokeW(items + n * 8 + 6, a)
+          plCount[k + 1] = plCount[k + 1] + 1
+          n = n + 1
+        EndIf
+        num = num + 1
+      Next
+    Next
+  Next
+  For k = 1 To #SO_KEYS : plCount[k] = plCount[k] + plCount[k - 1] : Next
+  plListed = n
+  For i = 0 To n - 1
+    k = PeekL(keys + i * 4) : d = plCount[k] : plCount[k] = d + 1
+    at = list + (d >> 3) * 48 + (d & 7) * 2
+    PokeW(at, PeekL(items + i * 8)) : PokeW(at + 16, PeekW(items + i * 8 + 4)) : PokeW(at + 32, PeekW(items + i * 8 + 6))
+  Next
+  While n & 7
+    at = list + (n >> 3) * 48 + (n & 7) * 2
+    PokeW(at, #SO_EMPTY) : PokeW(at + 16, 0) : PokeW(at + 32, 0)
+    n = n + 1
+  Wend
+EndProcedure
