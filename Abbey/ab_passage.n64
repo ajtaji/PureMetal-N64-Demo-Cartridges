@@ -1,0 +1,668 @@
+; ======================================================================
+;  ab_passage.n64 - the passage, the second act: normal maps, lit pixel by pixel by eight colored lamps
+; ======================================================================
+;  CREDITS. Bump mapping: James Blinn, "Simulation of Wrinkled Surfaces", 1978; the half vector: James Blinn, 1977; normals kept in a texture:
+;  Mark Peercy, John Airey and Brian Cabral, "Efficient Bump Mapping Hardware", 1997; the picture lit from buffers of normals and depth: Takafumi
+;  Saito and Tokiichiro Takahashi, "Comprehensible Rendering of 3-D Shapes", 1990. Independent implementations from the ideas as published.
+;
+;  WHAT A PICTURE TAKES
+;    A  the normals in the world with their depth, 320 x 176 x 32 bits; the stone's own color, into the picture        triangles: RSP, then RDP
+;    B  the pixel light: normals, depth and stone in, the lit picture out (ab_pixel.n64rsp)                            RSP
+;    C  the lamps' glows, the lines                                                                                    RDP
+;  TWO PICTURES UNDER WAY (PaPicture): while the RDP draws A of the next one the RSP does B of this one; then C. The CPU makes the picture after
+;  the next ready meanwhile. B IS QUEUED BEFORE THE END OF A'S TARGET, for the reason ab_main.n64 gives for its own.
+;  THE PICTURE is the court's lens, and 176 of its 216 lines: 20 dark ones above and 20 below.
+;  THE STONE NEEDS NO DEPTH: the passage is one hollow box, so no part of it hides another; the arch comes after it, and of its two parts that an
+;  eye sees, the front and the inside, neither hides the other. The curtain before the arch and its bar do need it (ab_curtain.n64).
+;
+;  THE MEMORY beside the court's own (ab_main.n64), so that both acts stay loaded:
+;    $802F0000  the passage's meshes, below $80318000          $A0340000  its texels, a lamp's glow first
+;    $A0700000  the normals, two of 320 x 216 x 32, $60000 apart. Their depth is at half their address + $180000 (PaSetFixed): the court's two
+;    $A02C4000  three sets, $2000 each: + 0 the light's numbers, + $100 the lamps, + $200 the tiles' lists, + $1E00 the RSP's clocks: + 0 the light
+;               ("NRML", groups lit, start, end), + 24 the normals' triangles done, + 32 the stone's (clock, DPC_END each)
+;    $A02CA000  where the passage stands, for the 3D pipeline
+;  Its frame blocks are in the court's place: a set belongs to one act at a time.
+; ======================================================================
+#PA_TOP = 20 : #PA_LINES = 176
+#PA_MID = 88.0                            ; the picture's middle line
+#PA_MESHES = $802F0000 : #PA_MESHES_END = $80318000                    ; (from there on the fourth act's: ab_four.n64)
+#PA_ART = $A0340000 : #PA_ART_BYTES = 73472 : #PA_ART_ROOM = $20000
+#PA_NORMALS = $A0700000 : #PA_ROOM = $60000
+#PA_AT = $A02C4000 : #PA_SET = $2000
+#PA_LAMPS_AT = $A02C4100
+#PA_LISTS = $A02C4200
+#PA_SUMS = $A02C5E00
+#PA_OBJECT = $A02CA000
+#PP = 9                                   ; the matrix slot of its projection
+#PA_LAMPS = 8
+#PA_HIGH = 44500 : #PA_LOW = 41000         ; THE LOAD (PaLoad), microseconds: three fields are 50,100
+#PA_WAY = 22784.0                         ; the way through a pixel: a length of 1 (ab_pixel.n64rsp)
+#PA_PLACE = 511.75                        ; a lamp's place from the eye: a meter
+#PA_BRIGHT = 7                            ; the picture is the stone x the light x this, held at full
+#PA_REACH = 0.9                           ; where a lamp's light stops, of its radius: its fall-off is 0.04 there
+#PA_NEAR_BY = 2.6                         ; a slab nearer than this, meters, has its pictures at full size
+#PA_GRAY = $B0B0B0                        ; the stone in the view of the light alone
+#PA_GLOW = 0.13                           ; half a lamp's glow, meters
+#PA_PICTURES = 9 : #PA_SLOTS = 400 : #PA_DRAWS = 64 : #PA_REC = 48
+; what a mesh is, x 16, and the pictures (ab_passage.py)
+#PK_LEAVES = 0 : #PK_ARCADE = 2 : #PK_BRICK = 4 : #PK_FLOWERS = 6 : #PK_UPPER = 8 : #PK_LOWER = 10 : #PK_PANEL = 12 : #PK_FLOOR = 14 : #PK_CEILING = 15
+#PS_LEAVES = 16 : #PS_ARCADE = 17 : #PS_BRICK = 18 : #PS_FLOWERS = 19 : #PK_END = 20 : #PK_ENDTOP = 21 : #PK_DOOR = 22 : #PK_ARCH = 23 : #PK_INSIDE = 24
+#PT_BRICK = 0 : #PT_LEAVES = 1 : #PT_ARCADE = 2 : #PT_FLOWERS = 3 : #PT_COBBLE = 4 : #PT_COFFER = 5 : #PT_DOOR = 6 : #PT_ROSE = 7
+
+Global Dim paMesh.i[#PA_SLOTS], Dim paRecs.i[(#PA_PICTURES * 5 + 1) * 6], Dim paColors.i[12], Dim paFlat.i[6]
+Global Dim paNMesh.i[#PA_DRAWS * 3], Dim paNFace.i[#PA_DRAWS * 3], Dim paNRec.i[#PA_DRAWS * 3], Dim paNs.i[3]
+Global Dim paSMesh.i[#PA_DRAWS * 3], Dim paSRec.i[#PA_DRAWS * 3], Dim paSs.i[3]
+Global Dim paFrustum.l[48], Dim paBox.l[6], Dim paTiles.q[3 * 880]
+Global Dim paX.d[#PA_LAMPS], Dim paY.d[#PA_LAMPS], Dim paZ.d[#PA_LAMPS]                   ; where the lamps of the last set made are, from the eye
+Global Dim orbX.i[3 * #PA_LAMPS], Dim orbY.i[3 * #PA_LAMPS], Dim orbZ.i[3 * #PA_LAMPS], Dim orbH.i[3 * #PA_LAMPS]
+Global paPasses.i = 4, paEasy.i           ; the passes of each of the curtain's steps (PaLoad)
+Global paLeft.i, paFrontUs.i, paLightUs.i, paClothUs.i
+; paLeft: the lamps left out of a full list
+
+XIncludeFile "nm_lights.n64"                             ; ListRect, ListsClear, ListsOut: the lists of 20 x 22 tiles
+
+Declare PaTwo(c.i, light.i, shade.i)
+XIncludeFile "ab_curtain.n64"
+
+; ----------------------------------------------------------------------
+;  LOADING
+; ----------------------------------------------------------------------
+Procedure PaRec(k.i, at.i, w.i, h.i, fmt.i, shift.i)
+  Protected p.i = @paRecs[0] + k * #PA_REC
+  PokeI(p, #PA_ART + at) : PokeI(p + 8, w) : PokeI(p + 16, h) : PokeI(p + 24, w) : PokeI(p + 32, fmt) : PokeI(p + 40, shift)
+EndProcedure
+
+; The five records of picture k, whose table is at t (ab_passage.py): 0 the normals (a panel's upper half), 1 a panel's lower half, 2 the normals
+; at half size, 3 the stone, 4 the stone at half size. The small ones take the same coordinates, which the RDP halves for them.
+Procedure PaTextures(k.i, t.i)
+  Protected w.i = PeekL(t), h.i = PeekL(t + 4), r.i = k * 5, wrap.i = #LPM_TEX_WRAP, high.i = h
+  If k >= #PT_DOOR : wrap = 0 : EndIf
+  If k >= #PT_ROSE : high = 32 : EndIf
+  PaRec(r, PeekL(t + 8), w, high, #LPM_TEX_IA16 | wrap, 0)
+  PaRec(r + 1, PeekL(t + 8) + 4096, w, high, #LPM_TEX_IA16 | wrap, 0)
+  PaRec(r + 2, PeekL(t + 12), w >> 1, h >> 1, #LPM_TEX_IA16 | wrap, LpmRdpTexShift(1, 1))
+  PaRec(r + 3, PeekL(t + 16), w, h, #LPM_TEX_I4 | wrap, 0)
+  PaRec(r + 4, PeekL(t + 20), w >> 1, h >> 1, #LPM_TEX_I4 | wrap, LpmRdpTexShift(1, 1))
+EndProcedure
+
+; The mesh whose head is at head of the file at f, made at at. It, or 0.
+Procedure.i PaPiece(f.i, head.i, at.i)
+  Protected p.i, i.i
+  If LpmMeshBegin(at, #PA_MESHES_END - at, 3) = 0 : ProcedureReturn 0 : EndIf                   ; (#SQ is 32, the file has 256ths: so the shift is 3)
+  p = f + PeekL(head + 8)
+  For i = 1 To PeekL(head)
+    If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), (PeekL(p + 16) >> 8) & $FFFFFF, PeekW(p + 12), PeekW(p + 14)) < 0 : ProcedureReturn 0 : EndIf
+    p = p + 20
+  Next
+  p = f + PeekL(head + 12)
+  For i = 1 To PeekL(head + 4)
+    If LpmMeshTriangle(PeekW(p) & $FFFF, PeekW(p + 2) & $FFFF, PeekW(p + 4) & $FFFF) = 0 : ProcedureReturn 0 : EndIf
+    p = p + 6
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; A place on the way from 0 to 255, as the RDP takes a color's part.
+Procedure.i PaPart(v.d)
+  Protected n.i = LpmT3dTrunc(v + 0.5)
+  If n < 0 : n = 0 : EndIf
+  If n > 255 : n = 255 : EndIf
+  ProcedureReturn n
+EndProcedure
+
+; THE RDP TURNS THE NORMAL MAP INTO THE WORLD. A texel is two numbers, I and A, 0 to 1 for a surface leaning -1 to 1 along its two ways, T (across)
+; and B (down). The normal in the world is N + T x (2 I - 1) + B x (2 A - 1), not yet of length 1. N, T and B are the same for a whole flat
+; wall, so that is a constant and two steps from it. As a color, 127.5 + 89.25 x each part:
+;     C0 = the color at I = 0, A = 0         C1 = C0 + 178.5 B          C2 = C1 + 178.5 T
+;     first cycle   (C2 - C1) x I + C0       second cycle   (C1 - C0) x A + the first's
+; with C0 in the vertices, C1 the primitive color and C2 the environment's. The RDP takes the A of the second cycle from the alpha the first one
+; passed on, so one texture is read once. Here C1 and C2 of the six ways a surface can face.
+Procedure PaFaces()
+  Protected k.i, i.i, p.i = ?paFacing, n.d, t.d, b.d, c0.d, c1.i, c2.i, sh.i
+  For k = 0 To 5
+    c1 = 0 : c2 = 0 : paFlat[k] = 0
+    For i = 0 To 2
+      n = PeekL(p + i * 4) : t = PeekL(p + 12 + i * 4) : b = PeekL(p + 24 + i * 4)
+      c0 = 127.5 + 89.25 * (n - t - b) : sh = 16 - i * 8
+      paFlat[k] = paFlat[k] | (PaPart(127.5 + 89.25 * n) << sh)            ; without a map: the wall's own normal
+      c1 = c1 | (PaPart(c0 + 178.5 * b) << sh)
+      c2 = c2 | (PaPart(c0 + 178.5 * (b + t)) << sh)
+    Next
+    paColors[k * 2] = c1 : paColors[k * 2 + 1] = c2
+    p = p + 36
+  Next
+EndProcedure
+
+; The part of the light's numbers that never changes, in each set. The rest of it is zero first, the lists too: ListsOut writes the second half of
+; a list only when it is used, so what memory held at the start would stay in the others.
+Procedure PaSetFixed(b.i)
+  Protected i.i
+  For i = 0 To 47 : PokeW(b + 48 + i * 2, PeekW(?paLightFixed + i * 2)) : Next
+  For i = 0 To 7 : PokeW(b + 144 + i * 2, PeekW(?paEverywhere + i * 2)) : PokeW(b + 160 + i * 2, PeekW(?paDither + i * 2)) : Next
+  PokeL(b + 216, $180000)                            ; the depth's place, from half the normals' address
+EndProcedure
+
+Procedure PaConstants()
+  Protected c.i, i.i, b.i
+  For c = 0 To 2
+    b = #PA_AT + c * #PA_SET
+    For i = 0 To $1DFC Step 4 : PokeL(b + i, 0) : Next
+    PaSetFixed(b)
+    For i = 0 To 60 Step 4 : PokeL(#PA_SUMS + c * #PA_SET + i, 0) : Next
+  Next
+EndProcedure
+
+; The whole act. Its meshes' file waits in the normals' place, which nothing uses yet. 1, or 0.
+Procedure.i LoadPassage()
+  Protected f.i = #PA_NORMALS, head.i, k.i, n.i, m.i, at.i = #PA_MESHES
+  If LoadFile(7, f, #PA_ROOM) = 0 Or PeekL(f) <> $50415353 Or PeekL(f + 4) <> #PA_PICTURES : ProcedureReturn 0 : EndIf
+  For k = 0 To #PA_PICTURES - 1 : PaTextures(k, f + 16 + k * 32) : Next
+  For k = 0 To PeekL(f + 8) - 1
+    head = f + 16 + (#PA_PICTURES + k) * 32 : n = PeekL(head + 16)
+    If n < 0 Or n >= #PA_SLOTS : ProcedureReturn 0 : EndIf
+    m = PaPiece(f, head, at) : If m = 0 : ProcedureReturn 0 : EndIf
+    paMesh[n] = m : at = (at + LpmMeshUsed() + 15) & ~15
+  Next
+  If LoadFile(8, #PA_ART, #PA_ART_ROOM) <> #PA_ART_BYTES : ProcedureReturn 0 : EndIf
+  LpmT3dPerspective(#PP, 2.0 * 57.2957795 * LpmT3dAtan2(#PA_MID, #CAM_F), 320.0 / 176.0, #CAM_NEAR * #SQ, #CAM_FAR * #SQ)
+  LpmT3dIdentity(#M) : LpmT3dObject(#PA_OBJECT, #M)
+  PaRec(#PA_PICTURES * 5, #CU_ART, 64, 64, #LPM_TEX_I4 | #LPM_TEX_WRAP, 0)                    ; the curtain's picture
+  PaFaces()
+  PaConstants()
+  ProcedureReturn CuMake()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE NEXT PICTURE'S NUMBERS
+; ----------------------------------------------------------------------
+; A draw of set c's normals: mesh slot n, the way it faces, its texture's record (- 1: no map, the normals run from corner to corner).
+Procedure PaAddN(c.i, n.i, face.i, r.i)
+  Protected i.i = c * #PA_DRAWS + paNs[c]
+  If paMesh[n] = 0 Or paNs[c] >= #PA_DRAWS : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf
+  paNMesh[i] = paMesh[n] : paNFace[i] = face : paNRec[i] = r : paNs[c] = paNs[c] + 1
+EndProcedure
+
+; And one of its stone. The record says the picture too, and so the two colors.
+Procedure PaAddS(c.i, n.i, r.i)
+  Protected i.i = c * #PA_DRAWS + paSs[c]
+  If paMesh[n] = 0 Or paSs[c] >= #PA_DRAWS : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf
+  paSMesh[i] = paMesh[n] : paSRec[i] = r : paSs[c] = paSs[c] + 1
+EndProcedure
+
+; Is a box in view? Its corners in meters.
+Procedure.i PaInView(x0.d, y0.d, z0.d, x1.d, y1.d, z1.d)
+  paBox[0] = LpmT3dTrunc(x0 * 256.0) : paBox[1] = LpmT3dTrunc(y0 * 256.0) : paBox[2] = LpmT3dTrunc(z0 * 256.0)
+  paBox[3] = LpmT3dTrunc(x1 * 256.0) : paBox[4] = LpmT3dTrunc(y1 * 256.0) : paBox[5] = LpmT3dTrunc(z1 * 256.0)
+  ProcedureReturn LpmT3dFrustumBox(@paFrustum[0], @paBox[0])
+EndProcedure
+
+; Every run of the slabs in mask, a bit each: a run is one mesh of each kind, however long. hit: what is in view, 1 the left wall, 2 the right one,
+; 4 the floor, 8 the ceiling. half_: 0 the pictures at full size, 1 at half. What has one texture comes together: a load less.
+Procedure PaRuns(c.i, mask.i, hit.i, half_.i)
+  Protected a.i, b.i, r.i, s.i, t.i, n.i = half_ * 2, m.i = 3 + half_
+  While mask >> a
+    If (mask >> a) & 1
+      b = a : While (mask >> (b + 1)) & 1 : b = b + 1 : Wend
+      r = a * 4 + b
+      For t = 0 To 3                                 ; leaves, arcade, brick, flowers
+        For s = 0 To 1
+          If (hit >> s) & 1 : PaAddN(c, (t * 2 + s) * 16 + r, s, PeekL(?paBands + t * 4) * 5 + n) : EndIf
+        Next
+        If hit & 3 : PaAddS(c, (#PS_LEAVES + t) * 16 + r, PeekL(?paBands + t * 4) * 5 + m) : EndIf
+      Next
+      For s = 0 To 1
+        If (hit >> s) & 1
+          t = (#PT_ROSE + s) * 5
+          If half_
+            PaAddN(c, (#PK_PANEL + s) * 16 + r, s, t + 2)
+          Else
+            PaAddN(c, (#PK_UPPER + s) * 16 + r, s, t) : PaAddN(c, (#PK_LOWER + s) * 16 + r, s, t + 1)
+          EndIf
+          PaAddS(c, (#PK_PANEL + s) * 16 + r, t + m)
+        EndIf
+      Next
+      If hit & 4 : PaAddN(c, #PK_FLOOR * 16 + r, 4, #PT_COBBLE * 5 + n) : PaAddS(c, #PK_FLOOR * 16 + r, #PT_COBBLE * 5 + m) : EndIf
+      If hit & 8 : PaAddN(c, #PK_CEILING * 16 + r, 5, #PT_COFFER * 5 + n) : PaAddS(c, #PK_CEILING * 16 + r, #PT_COFFER * 5 + m) : EndIf
+      a = b
+    EndIf
+    a = a + 1
+  Wend
+EndProcedure
+
+; The draws of set c: the arch first, which saves the pixels behind it, then the slabs and the ends. In the stone the arch is the last (above).
+Procedure PaChoose(c.i)
+  Protected k.i, e.i, n.i, z.d, d.d, near_.i, all.i, hit.i, arch.i = -1, front_.i
+  paNs[c] = 0 : paSs[c] = 0
+  If PaInView(-1.8, 0.0, -0.25, 1.8, 3.45, 0.25)
+    d = ez : If d < 0.0 : d = -d : front_ = 1 : EndIf
+    arch = 0 : If d - 0.25 > #PA_NEAR_BY : arch = 1 : EndIf
+    If d > 0.25 : PaAddN(c, #PK_ARCH * 16 + front_, 2 + front_, #PT_BRICK * 5 + arch * 2) : Else : front_ = -1 : EndIf
+  EndIf
+  For k = 0 To 3
+    z = 6.0 - k * 3
+    d = 0.0 : If ez > z : d = ez - z : ElseIf ez < z - 3.0 : d = z - 3.0 - ez : EndIf
+    If d < #PA_NEAR_BY : near_ = near_ | (1 << k) : EndIf
+    n = 0
+    If PaInView(-1.8, 0.0, z - 3.0, -1.8, 3.45, z) : n = 1 : EndIf
+    If PaInView(1.8, 0.0, z - 3.0, 1.8, 3.45, z) : n = n | 2 : EndIf
+    If PaInView(-1.8, 0.0, z - 3.0, 1.8, 0.0, z) : n = n | 4 : EndIf
+    If PaInView(-1.8, 3.45, z - 3.0, 1.8, 3.45, z) : n = n | 8 : EndIf
+    If n : all = all | (1 << k) : hit = hit | n : EndIf
+  Next
+  ; every wall in the same runs, so that two of them have the same vertices where they meet
+  PaRuns(c, all & near_, hit, 0)
+  PaRuns(c, all & ~near_, hit, 1)
+  For e = 0 To 1
+    z = 6.0 - e * 12
+    If PaInView(-1.8, 0.0, z, 1.8, 3.45, z)
+      n = 1 - ((near_ >> (e * 3)) & 1)
+      PaAddN(c, #PK_END * 16 + e, 3 - e, #PT_BRICK * 5 + n * 2) : PaAddN(c, #PK_ENDTOP * 16 + e, 3 - e, #PT_FLOWERS * 5 + n * 2) : PaAddN(c, #PK_DOOR * 16 + e, 3 - e, #PT_DOOR * 5 + n * 2)
+      PaAddS(c, #PK_END * 16 + e, #PT_BRICK * 5 + 3 + n) : PaAddS(c, #PK_ENDTOP * 16 + e, #PT_FLOWERS * 5 + 3 + n) : PaAddS(c, #PK_DOOR * 16 + e, #PT_DOOR * 5 + 3 + n)
+    EndIf
+  Next
+  If arch >= 0
+    PaAddN(c, #PK_INSIDE * 16, 0, -1) : PaAddS(c, #PK_INSIDE * 16, #PT_BRICK * 5 + 3 + arch)
+    If front_ >= 0 : PaAddS(c, #PK_ARCH * 16 + front_, #PT_BRICK * 5 + 3 + arch) : EndIf
+  EndIf
+EndProcedure
+
+; A number to the nearest whole one, into 16 bits.
+Procedure PaWord(at.i, v.d)
+  If v < 0.0 : PokeW(at, LpmT3dTrunc(v - 0.5) & $FFFF) : Else : PokeW(at, LpmT3dTrunc(v + 0.5) & $FFFF) : EndIf
+EndProcedure
+
+; The camera's part of the light's numbers at b (ab_pixel.n64rsp lists them), from view v. The way through the middle of the picture's pixel (x, y) is
+; ahead + right x (x + 0.5 - 160) / F - up x (y + 0.5 - 88) / F. The first tile's first pixel is left pixels left of the picture's middle and up_ above it; columns tiles across.
+Procedure PaWays(b.i, v.i, left.d, up_.d, columns.i)
+  Protected a.i, i.i, r.d, u.d, h.d, right.i, down.i
+  For a = 0 To 2
+    r = LpmT3dM(v, 0, a) * (#PA_WAY / #CAM_F) : u = LpmT3dM(v, 1, a) * (#PA_WAY / #CAM_F) : h = -LpmT3dM(v, 2, a) * #PA_WAY
+    For i = 0 To 7
+      PaWord(b + a * 16 + i * 2, r * ((i >> 1) * 2 + (i & 1) * 8))      ; the elements: pixels 0 8 2 10 4 12 6 14
+    Next
+    PaWord(b + 144 + a * 2, -u * 2.0)
+    PaWord(b + 176 + a * 2, h - r * left + u * up_)
+    right = LpmT3dTrunc(r * 16.0) : down = LpmT3dTrunc(u * -8.0)
+    PokeW(b + 184 + a * 2, right & $FFFF)                               ; 16 pixels to the right
+    PokeW(b + 192 + a * 2, (down - (columns - 1) * right) & $FFFF)      ; 8 down and back to the row's first
+  Next
+EndProcedure
+
+; The least and the most c / z a sphere of radius r at (c, z) is seen at, in pixels, as the first and the last tile of size pixels, or - 1.
+; Its two tangents through the eye. A sphere that reaches the eye takes everything.
+Procedure.i PaSpan(c.d, z.d, r.d, mid.d, size.d, tiles_.i)
+  Protected d.d = z * z - r * r, q.d, lo.d, hi.d, a.i, b.i
+  If z <= r Or d < 0.01 : ProcedureReturn tiles_ - 1 : EndIf
+  q = r * LpmT3dSqrt(c * c + d)
+  lo = mid + (c * z - q) / d * #CAM_F : hi = mid + (c * z + q) / d * #CAM_F
+  If hi < 0.0 Or lo >= size * tiles_ : ProcedureReturn -1 : EndIf
+  If lo > 0.0 : a = LpmT3dTrunc(lo / size) : EndIf
+  b = tiles_ - 1 : If hi < size * tiles_ : b = LpmT3dTrunc(hi / size) : EndIf
+  ProcedureReturn (a << 8) | b
+EndProcedure
+
+; The lamps of set c at the act's clock: moved, put into the lists of the tiles they can reach, written for the RSP; and where their glows are.
+Procedure PaLampsMove(c.i)
+  Protected i.i, a.i, p.i, at.i, j.i, h.i, v.i = #V + c, x.d, y.d, z.d, vx.d, vy.d, vz.d, r.d, l.i = @paTiles[0] + c * 7040, x0.i, x1.i, y0.i, y1.i
+  Protected Dim w.d[3]
+  ListsClear(l)
+  For i = 0 To #PA_LAMPS - 1
+    p = ?paLamps + i * 40 : at = #PA_LAMPS_AT + c * #PA_SET + i * 16 : j = c * #PA_LAMPS + i
+    For a = 0 To 2
+      x = ((PeekW(p + 12 + a * 2) & $FFFF) + PeekW(p + 18 + a * 2) * now) & $FFFF
+      w[a] = (PeekW(p + a * 2) + PeekW(p + 6 + a * 2) * LpmT3dSin(x * 0.0000958737992)) * 0.01
+    Next
+    x = w[0] - ex : y = w[1] - ey : z = w[2] - ez
+    paX[i] = x : paY[i] = y : paZ[i] = z
+    PaWord(at, x * #PA_PLACE) : PaWord(at + 2, y * #PA_PLACE) : PaWord(at + 4, z * #PA_PLACE) : PokeW(at + 6, PeekW(p + 24))
+    For a = 0 To 2
+      h = PeekW(p + 26 + a * 2) * 128 : PokeW(at + 8 + a * 2, h)
+    Next
+    PokeW(at + 14, PeekW(p + 32))
+    vx = x * LpmT3dM(v, 0, 0) + y * LpmT3dM(v, 0, 1) + z * LpmT3dM(v, 0, 2)
+    vy = x * LpmT3dM(v, 1, 0) + y * LpmT3dM(v, 1, 1) + z * LpmT3dM(v, 1, 2)
+    vz = -(x * LpmT3dM(v, 2, 0) + y * LpmT3dM(v, 2, 1) + z * LpmT3dM(v, 2, 2))
+    orbH[j] = 0
+    If vz > 0.55                                     ; its glow: a point of the picture, how large, how deep
+      h = LpmT3dTrunc(#PA_GLOW * #CAM_F / vz) : If h < 2 : h = 2 : EndIf
+      If h > 60 : h = 60 : EndIf
+      x = 160.0 + vx * #CAM_F / vz : y = #PA_MID - vy * #CAM_F / vz
+      If x > -60.0 And x < 380.0 And y > -60.0 And y < 236.0
+        orbX[j] = LpmT3dTrunc(x) : orbY[j] = LpmT3dTrunc(y) : orbH[j] = h
+        orbZ[j] = LpmT3dTrunc(32767.0 * #CAM_FAR / (#CAM_FAR - #CAM_NEAR) * (1.0 - #CAM_NEAR / vz))
+      EndIf
+    EndIf
+    r = 64.0 * #PA_REACH / PeekW(p + 24)
+    If vz > -r
+      x0 = PaSpan(vx, vz, r, 160.0, 16.0, 20) : y0 = PaSpan(-vy, vz, r, #PA_MID, 8.0, 22)
+      If x0 >= 0 And y0 >= 0
+        x1 = x0 & 255 : x0 = x0 >> 8 : y1 = y0 & 255 : y0 = y0 >> 8
+        paLeft = paLeft + ListRect(l + y0 * 320 + x0 * 16, x1 - x0 + 1, y1 - y0 + 1, i * 16)
+      EndIf
+    EndIf
+  Next
+  ListsOut(l, #PA_LISTS + c * #PA_SET)
+EndProcedure
+
+; Set c from the camera (ex .. pitch) and the clock.
+Procedure PaMake(c.i)
+  Protected cp.d, dx.d, dy.d, dz.d, v.i = #V + c
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(v, ex * #SQ, ey * #SQ, ez * #SQ, (ex + dx) * #SQ, (ey + dy) * #SQ, (ez + dz) * #SQ, 0.0, 1.0, 0.0)
+  ; in 256ths of a meter, because the test takes boxes of whole numbers
+  LpmT3dFrustumBasis(@paFrustum[0], ex * 256.0, ey * 256.0, ez * 256.0, LpmT3dM(v, 0, 0), LpmT3dM(v, 0, 1), LpmT3dM(v, 0, 2), LpmT3dM(v, 1, 0), LpmT3dM(v, 1, 1), LpmT3dM(v, 1, 2), -LpmT3dM(v, 2, 0), -LpmT3dM(v, 2, 1), -LpmT3dM(v, 2, 2), 160.0 / #CAM_F, #PA_MID / #CAM_F, #CAM_NEAR * 256.0, #CAM_FAR * 256.0)
+  s_view[c] = view
+  PaWays(#PA_AT + c * #PA_SET, v, 159.5, #PA_MID - 0.5, 20)
+  PaLampsMove(c)
+  PaChoose(c)
+  cuSeen[c] = PaInView(-1.8, 0.0, 0.2, 0.1, 3.1, 1.3)
+  CuWind(c)
+EndProcedure
+
+; The passage's load controller, once a picture, from the whole time of its last step: over #PA_HIGH microseconds the curtain's steps take two passes in place of
+; four, 1.9 ms less; after #EASY pictures under #PA_LOW four again. With two the cloth gives more: its edges stretch up to 1.4 times, not 1.2.
+Procedure PaLoad()
+  If wholeAct <> 1 : ProcedureReturn : EndIf         ; (behind a door the last step is still another act's)
+  If wholeUs > #PA_HIGH
+    paEasy = 0 : paPasses = 2
+  ElseIf wholeUs < #PA_LOW
+    paEasy = paEasy + 1 : If paEasy >= #EASY : paEasy = 0 : paPasses = #CU_PASSES : EndIf
+  Else
+    paEasy = 0
+  EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+; The walls of set c into the normals (PaFaces); maps 0: as if they were flat, one color for each way a wall faces.
+Procedure PaWalls(c.i, fr.i, maps.i)
+  Protected i.i, m.i, f.i = -1, r.i = -1, h.i, k.i, first.i = c * #PA_DRAWS
+  If maps
+    LpmRdpCombiner2(#LPM_CC_ENV, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_SHADE, #LPM_CC_COMBINED_ALPHA, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Else
+    LpmT3dTexture(0)
+    LpmRdpCombiner2(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  EndIf
+  LpmT3dRdpFlush(rq)
+  For i = first To first + paNs[c] - 1
+    If paNRec[i] < 0 : Continue : EndIf              ; (inside the arch there is no map: PaDrawNormals)
+    m = 0
+    If paNFace[i] <> f
+      f = paNFace[i] : m = 1
+      If maps
+        k = paColors[f * 2] : LpmRdpPrimColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)
+        k = paColors[f * 2 + 1] : LpmRdpEnvColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)
+      Else
+        k = paFlat[f] : LpmRdpPrimColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)
+      EndIf
+    EndIf
+    If maps And paNRec[i] <> r
+      r = paNRec[i] : m = 1
+      h = LpmRdpLoadTextures(@paRecs[0] + r * #PA_REC, 1)
+      If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+    If m : LpmT3dRdpFlush(rq) : EndIf
+    If LpmT3dDrawObject(rq, fr, #PA_OBJECT, paNMesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+EndProcedure
+
+; The normals of set c, in the world, as colors of 32 bits. HALF AND HALF takes the walls two times, each time one half of the picture.
+Procedure PaDrawNormals(c.i)
+  Protected fr.i = #FRAMES + c * #SET, i.i = c * #PA_DRAWS + paNs[c] - 1, v.i = s_view[c]
+  LpmT3dTexture(0)
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  LpmRdpDepth(#LPM_Z_ON)
+  If v = 2
+    LpmRdpScissor(0, 0, 160, #PA_LINES) : PaWalls(c, fr, 0)
+    LpmRdpScissor(160, 0, 320, #PA_LINES) : PaWalls(c, fr, 1)
+    LpmRdpScissor(0, 0, 320, #PA_LINES)
+  Else
+    PaWalls(c, fr, Bool(v <> 1))
+  EndIf
+  If paNs[c]
+    If paNRec[i] < 0                                 ; inside the arch: the normals run from corner to corner (it is the last)
+      LpmT3dTexture(0)
+      LpmRdpCombiner2(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, fr, #PA_OBJECT, paNMesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+  EndIf
+  CuSend(c)                                          ; the RDP has the walls to fill meanwhile
+  CuNormals(c, fr)
+EndProcedure
+
+; A stone's two colors, mixed by its picture: $RRGGBB. In the view of the light alone everything is the same gray.
+Procedure PaTwo(c.i, light.i, shade.i)
+  If s_view[c] = 4 : light = #PA_GRAY : shade = #PA_GRAY : EndIf
+  LpmRdpPrimColour((light >> 16) & 255, (light >> 8) & 255, light & 255, 255) : LpmRdpEnvColour((shade >> 16) & 255, (shade >> 8) & 255, shade & 255, 255)
+EndProcedure
+
+; The stone's own color.
+Procedure PaDrawStone(c.i, b.i)
+  Protected i.i, p.i = -1, r.i = -1, h.i, fr.i = #FRAMES + c * #SET + $300, first.i = c * #PA_DRAWS
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpOtherModes(#LPM_RDP_1CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+  LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  For i = first To first + paSs[c] - 1
+    If paSRec[i] <> r
+      r = paSRec[i]
+      If r / 5 <> p
+        p = r / 5
+        PaTwo(c, PeekL(?paStones + p * 8), PeekL(?paStones + p * 8 + 4))
+      EndIf
+      h = LpmRdpLoadTextures(@paRecs[0] + r * #PA_REC, 1)
+      If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+      LpmT3dRdpFlush(rq)
+    EndIf
+    If LpmT3dDrawObject(rq, fr, #PA_OBJECT, paSMesh[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+  CuStone(c, b, fr + $600)
+  LpmT3dTexture(0)
+EndProcedure
+
+; A of set c: its normals with their depth (buffers b), and its stone right behind, into the picture fb itself. No end of a target between the
+; two, because the library lets nothing follow such an end before its interrupt.
+Procedure PaScene(c.i, b.i, fb.i)
+  Protected s.i = #PA_SUMS + c * #PA_SET, f.i = #FRAMES + c * #SET
+  s_fb[c] = fb
+  LpmT3dLights(0)
+  LpmT3dViewport(0, 0, 320, #PA_LINES)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f, #PP, #V + c)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_BACK)           ; the stone's triangles carry no color: fewer bytes for the RDP
+  LpmT3dFrame(f + $300, #PP, #V + c)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_FRONT)
+  LpmT3dFrame(f + $600, #PP, #V + c)                 ; the curtain's back
+  LpmT3dFlags(#T3D_F_Z)
+  LpmT3dFrame(f + $900, #PP, #V + c)                 ; both its sides, without colors
+  LpmRdpAttachTarget(#PA_NORMALS + b * #PA_ROOM, 320, #PA_LINES, 32, 320)
+  LpmRdpZBuffer(#ZBUFFER + b * $30000) : LpmRdpZClear()
+  PaDrawNormals(c)
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (s + 24) & $1FFFFFFF, 0, 0)
+  LpmRdpAttachTarget(fb + #PA_TOP * 640, 320, #PA_LINES, 16, 320)
+  PaDrawStone(c, b)
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (s + 32) & $1FFFFFFF, 0, 0)                            ; and how much the triangles wrote
+EndProcedure
+
+; B of set c: the picture fb lit, 22 rows of 20 tiles. The view of the normals needs no light: its sums say so.
+Procedure PaLight(c.i, b.i, fb.i)
+  Protected n.i = (#PA_AT + c * #PA_SET) & $1FFFFFFF
+  If s_view[c] = 3
+    n = #PA_SUMS + c * #PA_SET : PokeL(n + 4, 0) : PokeL(n + 8, 0) : PokeL(n + 12, 0) : PokeL(n, $4E524D4C)
+    ProcedureReturn
+  EndIf
+  PokeL(#PA_SUMS + c * #PA_SET, 0)                   ; (PaEnded looks whether the RSP has written there)
+  LpmRspqCmd7(rq, #AB_CMD_PIXEL, n, n + $100, (22 << 16) | (20 << 8) | #PA_LAMPS, n + $1E00, (fb + #PA_TOP * 640) & $1FFFFFFF, n + $200, (#PA_NORMALS + b * #PA_ROOM) & $1FFFFFFF)
+EndProcedure
+
+; The lamps themselves: a glow each, behind whatever stands before it. The depth buffer is the scene's, and the picture's line 0 would be
+; #PA_TOP of its lines before it (PaFront). Nothing is written there: the glows only read it.
+Procedure PaGlows(c.i)
+  Protected i.i, j.i, x.i, y.i, h.i, p.i
+  If LpmRdpLoadTexture(#PA_ART, 32, 32, #LPM_TEX_IA8) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  LpmRdpDepth(#LPM_Z_TEST)
+  For i = 0 To #PA_LAMPS - 1
+    j = c * #PA_LAMPS + i : h = orbH[j] : x = orbX[j] : y = orbY[j]
+    If h > 0 And x + h > 0 And x - h < 320 And y + h > 0 And y - h < #PA_LINES
+      y = y + #PA_TOP : p = ?paLamps + i * 40
+      LpmRdpPrimDepth(orbZ[j] & $7FFF)
+      LpmRdpPrimColour(PeekW(p + 26), PeekW(p + 28), PeekW(p + 30), 255)
+      LpmRdpTextureRectSub(x - h, y - h, x + h, y + h, 0, 0, 16384 / h, 16384 / h)
+    EndIf
+  Next
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpBlender(0)
+EndProcedure
+
+; The normals of buffer b themselves, as they are, over the picture's stone: three lines of 32 bits at a time fill the RDP's texture memory.
+Procedure PaShowNormals(b.i)
+  Protected y.i, h.i = 3, at.i = #PA_NORMALS + b * #PA_ROOM
+  LpmRdpTmemReset()                                  ; the texture memory may still hold an earlier picture's under this address
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  While y < #PA_LINES
+    If y + h > #PA_LINES : h = #PA_LINES - y : EndIf
+    If LpmRdpLoadTextureSub(at, 320, 0, y, 320, h, #LPM_TEX_RGBA32) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, #PA_TOP + y, 320, #PA_TOP + y + h, 0, y * 32, 1024, 1024)
+    y = y + h
+  Wend
+EndProcedure
+
+; C of set c, whose depth is in buffer b, recorded into memory before the step, while the CPU would wait for the screen; 0: it did not fit. The
+; target attached must have the size of a whole picture. The dark lines cover what a glow puts above and below the scene. THE DEPTH TEST IS
+; SWITCHED OFF FIRST: a mode carries it on until it is, and the lines stand where the depth's address runs on into other memory.
+Procedure.i PaFront(c.i, b.i)
+  Protected a.i = LpmCpuCount(), f.i, s.s
+  If LpmRdpBlockBegin(@frontMem[0], #BLOCK_BYTES) = 0 : ProcedureReturn 0 : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpZBuffer(#ZBUFFER + b * $30000 - #PA_TOP * 640)
+  If s_view[c] = 3 : PaShowNormals(b) : Else : PaGlows(c) : EndIf
+  If s_view[c] = 2 : LpmRdpModeFlat(255, 208, 64, 255) : LpmRdpFillRect(159, #PA_TOP, 161, #PA_TOP + #PA_LINES) : EndIf
+  Darken(#PA_TOP, #PA_TOP + #PA_LINES, s_dark[c])
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpFillRect(0, 0, 320, #PA_TOP) : LpmRdpFillRect(0, #PA_TOP + #PA_LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  HoShow()
+  Select s_view[c]
+    Case 0 : s = "^1Normal maps^0"
+    Case 1 : s = "^1Without the maps^0"
+    Case 2 : s = "^1Off and on^0"
+    Case 3 : s = "^1The normals^0"
+    Case 4 : s = "^1The light alone^0"
+  EndSelect
+  LpmTextPrint(small, 20, 215, s + "  " + Str(#PA_LAMPS) + " lamps  " + Tenth((LpmDisplayFps100() + 5) / 10) + " fps  late " + Str(late))
+  LpmTextPrint(small, 20, 226, "CPU " + Tenth(cpuUs / 100) + "  light " + Tenth(paLightUs / 100) + "  cloth " + Tenth(paClothUs / 100) + "  all " + Tenth(wholeUs / 100) + " ms")
+  f = LpmRdpBlockEnd()
+  paFrontUs = Us(LpmCpuCount() - a)
+  ProcedureReturn f
+EndProcedure
+
+Procedure PaStarted()
+  If still : CuBack() : EndIf                        ; (the RSP rests)
+  startAt = LpmCpuCount() : waited = 0
+  startClock = PeekL(#CLOCK) & $FFFFFF : drawnBase = drawn
+  Buffers()
+  HoAsk()                                            ; the controller: Prepare takes its answer, later in this step
+EndProcedure
+
+; The step that has ended (the RDP rests): its times. cpuUs has the recording of its front too, which was before its start.
+Procedure PaEnded()
+  Protected n.i, s.i = #PA_SUMS + ((picture + 2) % 3) * #PA_SET
+  cpuUs = Us(cpuDone - startAt - waited) + paFrontUs
+  wholeUs = Us(cpuDone - startAt) : wholeAct = 1
+  n = Us(drawnAt - startAt) : If n > wholeUs : wholeUs = n : EndIf
+  If drawn - drawnBase <> ends Or PeekL(s) <> $4E524D4C : phaseErrs = phaseErrs + 1 : EndIf
+  paLightUs = Clocks(PeekL(s + 8), PeekL(s + 12))
+  n = #CU_CLOCKS + (picture % 3) * $20 : paClothUs = Clocks(PeekL(n), PeekL(n + #CU_STEPS * 8 + 4))                ; (the next picture's)
+  n = (PeekL(#PA_SUMS + (picture % 3) * #PA_SET + 36) & $FFFFFF) - (#LISTS & $FFFFFF)
+  If n > t_wrote : t_wrote = n : EndIf
+EndProcedure
+
+; The first picture's A, before there is a picture to light.
+Procedure PaFirst()
+  Protected a.i
+  nextFb = NextBuffer(1)
+  PaStarted()
+  LpmRdpAttach(nextFb)
+  PaScene(picture % 3, picture & 1, nextFb)
+  a = EndTarget()
+  Prepare()
+  WaitDrawn(a)
+  WaitDrawn(EndTarget())
+EndProcedure
+
+; TWO PICTURES UNDER WAY: one step. This picture is number picture; its A was drawn in the step before. more 0: no next one.
+; The RDP reports three ends: the next picture's A, its normals' target taken off with nothing drawn, this picture.
+Procedure PaPicture(more.i)
+  Protected c.i = picture % 3, b.i = picture & 1, fb.i = nextFb, a.i, f.i
+  NextBuffer(0)
+  LpmRdpAttach(fb)
+  f = PaFront(c, b)
+  If more : nextFb = NextBuffer(1) : EndIf
+  PaStarted()
+  If more
+    PaScene((picture + 1) % 3, 1 - b, nextFb)
+    PaLight(c, b, fb)
+    a = EndTarget()
+    Prepare()
+    WaitDrawn(a)
+    WaitDrawn(EndTarget())
+  Else
+    PaLight(c, b, fb) : WaitRsp()
+  EndIf
+  Finish(c, f, fb)
+  ends = 3 : If more = 0 : ends = 1 : EndIf
+EndProcedure
+
+DataSection
+; The six ways a surface can face: its normal, the way across it, the way down it (ab_passage.py: FRAMES).
+paFacing:
+  Data.l 1, 0, 0, 0, 0, -1, 0, -1, 0
+  Data.l -1, 0, 0, 0, 0, 1, 0, -1, 0
+  Data.l 0, 0, 1, 1, 0, 0, 0, -1, 0
+  Data.l 0, 0, -1, -1, 0, 0, 0, -1, 0
+  Data.l 0, 1, 0, 1, 0, 0, 0, 0, 1
+  Data.l 0, -1, 0, 1, 0, 0, 0, 0, -1
+; The pictures of a wall's four bands, as PaRuns counts them.
+paBands:
+  Data.l #PT_LEAVES, #PT_ARCADE, #PT_BRICK, #PT_FLOWERS
+; The stone's two colors, light and dark, of each picture.
+paStones:
+  Data.l $D6BA96, $3C2C24, $DEC8A8, $3E3028, $E6D2B0, $3A2C22, $DEC8A8, $3E3028, $BEC0C8, $2E303C
+  Data.l $AAA0AA, $282430, $B48250, $2C1A10, $ECDCBC, $42342A, $ECDCBC, $42342A
+; The lamps' ways, 20 numbers each: the middle x y z, the swing x y z (hundredths of a meter); the phase x y z, the speed x y z (65,536ths of a
+; turn, and of a turn a picture); 64 / the radius, red green blue (0 - 255), the highlight (32,767 is 1); 3 unused.
+paLamps:
+  Data.w -118, 150, 480, 28, 70, 75, 0, 9000, 30000, 330, 410, 300, 24, 255, 150, 70, 12451, 0, 0, 0
+  Data.w 118, 170, 350, 28, 75, 80, 9000, 0, 20000, 360, 440, 330, 24, 90, 150, 255, 12451, 0, 0, 0
+  Data.w -118, 160, 210, 28, 75, 80, 20000, 30000, 0, 300, 420, 380, 24, 90, 255, 120, 12451, 0, 0, 0
+  Data.w 105, 140, 60, 35, 70, 95, 7000, $A410, 11000, 360, 450, 320, 24, 255, 80, 160, 12451, 0, 0, 0
+  Data.w -105, 170, -90, 35, 75, 90, 14000, 25000, 9000, 390, 380, 310, 24, 255, 225, 160, 12451, 0, 0, 0
+  Data.w 118, 160, -230, 28, 75, 80, 3000, 8000, 27000, 330, 430, 350, 24, 255, 150, 60, 12451, 0, 0, 0
+  Data.w -118, 150, -370, 28, 70, 80, $ABE0, 18000, 2000, 360, 400, 370, 24, 120, 140, 255, 12451, 0, 0, 0
+  Data.w 110, 170, -490, 30, 75, 70, 0, 5000, $C350, 330, 440, 420, 24, 170, 120, 255, 12451, 0, 0, 0
+paLightFixed:                                        ; the numbers + 48 to + 143 (ab_pixel.n64rsp); 26541 is #PA_REACH squared
+  Data.w 32767, 152, 351, 14, -22228, 26541, 0, 0
+  Data.w $1FFC, 16384, -2, 4096, 16384, $8000, $FC00, 512
+  Data.w 30445, -27864, 11298, 32767, 256, 2, 736, 0
+  Data.w $7C00, 16, 512, #PA_BRIGHT, 2, $1000, $80, $8000
+  Data.w 0, 0, 128, 128, 0, 0, 128, 128
+  Data.w 192, 192, 64, 64, 192, 192, 64, 64
+paEverywhere:                                        ; + 144: the step of two rows (PaWays), the light everywhere r g b
+  Data.w 0, 0, 0, 0, 800, 820, 1150, 0
+paDither:                                            ; + 160
+  Data.w 0, 512, 768, 256, 0, 0, 0, 1
+EndDataSection

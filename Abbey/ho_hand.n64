@@ -1,0 +1,303 @@
+; ======================================================================
+;  ho_hand.n64 - a demo that walks by itself gives the walk to whoever takes the controller, and goes on with its tour when nobody holds it any more
+; ======================================================================
+;  For any demo with a tour and with a walker that its walls stop. Nothing of a demo is in here: no picture, no size, no map.
+;  FOUR STATES
+;    #HO_TOUR     the tour's pictures, one after the other
+;    #HO_VISITOR  the controller in port 1. It begins when the stick is #HO_TOUCH or more from the middle, or a button is down, in two reads one after the other
+;    #HO_BACK     15 seconds after the last touch, or at once by Start: along the demo's ways to the tour. Then the heading of the tour's nearest picture
+;    #HO_JOIN     the tour's places and what is left of the difference, which goes to nothing. Then the tour
+;  WHOLE NUMBERS ALONE. A place is x and z in the demo's own measure; a heading is
+;  65,536 a turn: 0 looks along +z, a quarter turn along +x. A stick to the right makes it less. A WORD is what a controller sends: the buttons in the upper 16 bits, the
+;  stick's x and y, 8 bits each.
+;  THE DEMO CALLS  HoStart(i)     the tour begins with its picture i
+;                  HoAsk()        a picture is begun: the controller is asked, which takes about a millisecond; nobody waits for it here
+;                  HoNext(wait)   once for every picture, and every few fields while one stays on the screen: one step. Behind it HoWhere says where one stands.
+;                                 wait 1: the answer is waited for. A visitor's always is, the tour can take it a picture later
+;                  HoShow()       in every picture: the short line, through HoLine
+;                  HoNews()       1 when the line on the screen is not the one that it should be
+;  THE DEMO SUPPLIES (its own file, behind this one)
+;    HoTourLength()   the tour's pictures             HoTour(i)        hoX, hoZ, hoTurn = the place and the heading of its picture i, for any i
+;    HoTourWord(i)    the stick that it has there, or 0                HoMayJoin(i)     0: nobody may join it there
+;    HoWhere()        hoX, hoZ, hoTurn = where one stands              HoPut(x, z, turn)   stand there; 0 when that cannot be: then nothing has changed
+;    HoStep(word)     one picture's step, never through anything       HoWay(x, z)      the heading from there to the tour; -1 on it, within #HO_NEAR; -2 no way is known
+;    HoLine(text)     draws that line                 #HO_NEAR         how near to the tour is on it
+;  and may define #HO_PUSH, the stick that walks back.
+;  A CONTROLLER IS SENT ONE COMMAND, the one that reads its buttons and its stick. None there is none touched.
+;
+; ======================================================================
+#HO_TOUR = 0 : #HO_VISITOR = 1 : #HO_BACK = 2 : #HO_JOIN = 3
+#HO_TOUCH = 16                            ; of 80: less is a worn stick
+#HO_IDLE = 15                             ; seconds without a touch
+#HO_SHOWN = 5                             ; seconds that the visitor's line stays, and seconds of rest until it is back
+#HO_FADE = 10                             ; pictures in which the walk of before goes out
+#HO_SHRINK = 40                           ; pictures in which the difference goes to nothing
+#HO_TURN = 546                            ; 3 degrees: what of a turn may be left then
+#HO_STICK = 51                            ; the most that the way back turns: 2.3 degrees a picture with the free walk's stick
+#HO_TRIED = 10                            ; seconds: less than four times #HO_NEAR gone in them is no way
+CompilerIf Defined(HO_PUSH, #PB_Constant) = 0
+  #HO_PUSH = 72
+CompilerEndIf
+
+Declare.i HoTourLength()
+Declare HoTour(i.i)
+Declare.i HoTourWord(i.i)
+Declare.i HoMayJoin(i.i)
+Declare HoWhere()
+Declare.i HoPut(x.i, z.i, turn.i)
+Declare HoStep(word.i)
+Declare.i HoWay(x.i, z.i)
+Declare HoLine(text.s)
+
+Global hoState.i, hoAt.i                  ; the state; in TOUR the picture of the tour that the last HoNext gave
+Global hoX.i, hoZ.i, hoTurn.i             ; the answers of HoTour and HoWhere
+Global hoTicket.i, hoWord.i, hoBefore.i   ; the read under way; the last word and the one before
+Global hoTouches.i, hoArmed.i             ; touched reads one after the other; 1 once nothing was touched since the demo has the walk
+Global hoSecond.i, hoTouchedAt.i, hoTakenAt.i     ; the clock, in fields
+Global hoLast.i, hoFrom.i, hoFade.i       ; the word of the last step; the one that goes out, and how much of it is left
+Global hoPushX.i, hoPushY.i, hoAim.i      ; the way back: its stick; the tour's picture where it ends, or -1
+Global hoMarkX.i, hoMarkZ.i, hoMarkAt.i
+Global hoPhase.i, hoGo.i, hoLeft.i, hoRestX.i, hoRestZ.i, hoRestTurn.i    ; joining: how far the tour is, in 16ths of a picture, and how fast; what is left of the difference
+Global hoText.i, hoShown.i                ; the line that there should be and the one that is
+
+; ----------------------------------------------------------------------
+;  NUMBERS
+; ----------------------------------------------------------------------
+; The difference of two headings, -32,768 to 32,767.
+Procedure.i HoWrap(d.i)
+  ProcedureReturn ((d + 32768) & 65535) - 32768
+EndProcedure
+
+; v x a / b, cut toward 0.
+Procedure.i HoPart(v.i, a.i, b.i)
+  If v < 0 : ProcedureReturn -(((-v) * a) / b) : EndIf
+  ProcedureReturn (v * a) / b
+EndProcedure
+
+; The whole part of the square root of v, below 2^32.
+Procedure.i HoRoot(v.i)
+  Protected r.i = 0, b.i = 1 << 30
+  While b
+    If v >= r + b : v = v - r - b : r = (r >> 1) + b : Else : r = r >> 1 : EndIf
+    b = b >> 2
+  Wend
+  ProcedureReturn r
+EndProcedure
+
+; The heading that looks along (dx, dz), to a quarter of a degree.
+Procedure.i HoHeading(dx.i, dz.i)
+  Protected x.i = dx, z.i = dz, r.i, a.i
+  If x < 0 : x = -x : EndIf
+  If z < 0 : z = -z : EndIf
+  If x = 0 And z = 0 : ProcedureReturn 0 : EndIf
+  If x <= z : r = (x << 10) / z : Else : r = (z << 10) / x : EndIf
+  a = (r * (8192 + (((1024 - r) * 2848) >> 10))) >> 10
+  If x > z : a = 16384 - a : EndIf
+  If dz < 0 : a = 32768 - a : EndIf
+  If dx < 0 : a = -a : EndIf
+  ProcedureReturn a & 65535
+EndProcedure
+
+; v, but no further from was than less down and more up.
+Procedure.i HoEased(was.i, v.i, less.i, more.i)
+  If v > was + more : ProcedureReturn was + more : EndIf
+  If v < was - less : ProcedureReturn was - less : EndIf
+  ProcedureReturn v
+EndProcedure
+
+; A stick's axis out of a word, in bits 0 to 7 of v.
+Procedure.i HoAxis(v.i)
+  v = v & 255 : If v > 127 : v = v - 256 : EndIf
+  ProcedureReturn v
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CONTROLLER
+; ----------------------------------------------------------------------
+; The clock: the display's fields.
+Procedure.i HoClock()
+  ProcedureReturn LpmDisplayFrames()
+EndProcedure
+
+Procedure HoAsk()
+  If hoTicket = 0 : hoTicket = LpmPadReadAsync() : EndIf
+EndProcedure
+
+; A new word.
+Procedure.i HoGot(w.i)
+  hoTicket = 0
+  hoBefore = hoWord : hoWord = w
+  ProcedureReturn 1
+EndProcedure
+
+; The answer. 1 when there is a new one.
+Procedure.i HoTake(wait.i)
+  Protected t.i
+  If hoTicket = 0 : ProcedureReturn 0 : EndIf
+  t = LpmCpuCount()
+  While LpmPadReadDone() = 0
+    If wait = 0 Or ((LpmCpuCount() - t) & $FFFFFFFF) > 234375 : ProcedureReturn 0 : EndIf        ; (5 ms: then it is taken when it comes)
+  Wend
+  ProcedureReturn HoGot(((LpmPadButtons(0) & $FF7F) << 16) | ((LpmPadStickX(0) & 255) << 8) | (LpmPadStickY(0) & 255))
+EndProcedure
+
+Procedure.i HoTouched(word.i)
+  Protected x.i = HoAxis(word >> 8), y.i = HoAxis(word)
+  ProcedureReturn Bool((word >> 16) <> 0 Or x >= #HO_TOUCH Or x <= -#HO_TOUCH Or y >= #HO_TOUCH Or y <= -#HO_TOUCH)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE FOUR STATES
+; ----------------------------------------------------------------------
+Procedure HoStart(i.i)
+  hoState = #HO_TOUR : hoAt = i - 1
+  hoTouches = 0 : hoArmed = 0 : hoWord = 0 : hoBefore = 0 : hoLast = 0 : hoFade = 0 : hoText = 1 : hoShown = 0
+  hoSecond = (LpmDisplayRefresh100() + 50) / 100
+EndProcedure
+
+; To the visitor: what the last step had goes out.
+Procedure HoVisit()
+  hoState = #HO_VISITOR : hoTakenAt = HoClock() : hoFade = #HO_FADE : hoFrom = hoLast
+EndProcedure
+
+; To the way back.
+Procedure HoLeave()
+  hoState = #HO_BACK : hoTouches = 0
+  hoPushX = 0 : hoPushY = 0 : hoAim = -1
+  HoWhere() : hoMarkX = hoX : hoMarkZ = hoZ : hoMarkAt = HoClock()
+EndProcedure
+
+Procedure HoVisitor()
+  Protected x.i = HoAxis(hoWord >> 8), y.i = HoAxis(hoWord)
+  If hoFade
+    x = x + HoPart(HoAxis(hoFrom >> 8), hoFade, #HO_FADE) : y = y + HoPart(HoAxis(hoFrom), hoFade, #HO_FADE)
+    If x > 80 : x = 80 : EndIf
+    If x < -80 : x = -80 : EndIf
+    If y > 80 : y = 80 : EndIf
+    If y < -80 : y = -80 : EndIf
+    hoFade = hoFade - 1
+  EndIf
+  hoLast = (hoWord & $FFFF0000) | ((x & 255) << 8) | (y & 255)
+  HoStep(hoLast)
+EndProcedure
+
+; The tour's place at hoPhase, 16ths of a picture: hoX, hoZ, hoTurn.
+Procedure HoTourPhase()
+  Protected i.i = hoPhase >> 4, f.i = hoPhase & 15, n.i = HoTourLength(), x.i, z.i, t.i
+  HoTour(i % n)
+  If f = 0 : ProcedureReturn : EndIf
+  x = hoX : z = hoZ : t = hoTurn
+  HoTour((i + 1) % n)
+  hoX = x + HoPart(hoX - x, f, 16) : hoZ = z + HoPart(hoZ - z, f, 16)
+  hoTurn = (t + HoPart(HoWrap(hoTurn - t), f, 16)) & 65535
+EndProcedure
+
+Procedure HoJoining()
+  If hoGo < 16 : hoGo = hoGo + 1 : EndIf               ; the tour does not start at once: 1 to 16 sixteenths of its steps
+  hoPhase = hoPhase + hoGo : hoLeft = hoLeft - 1
+  HoTourPhase()
+  HoPut(hoX + HoPart(hoRestX, hoLeft, #HO_SHRINK), hoZ + HoPart(hoRestZ, hoLeft, #HO_SHRINK), (hoTurn + HoPart(hoRestTurn, hoLeft, #HO_SHRINK)) & 65535)
+  hoAt = (hoPhase >> 4) % HoTourLength()
+  hoLast = HoTourWord(hoAt)
+  If hoLeft = 0 : hoState = #HO_TOUR : EndIf           ; (8 + 136 + 24 x 16 is a whole number of pictures)
+EndProcedure
+
+; The tour's nearest picture where one may join it.
+Procedure.i HoNearest(x.i, z.i)
+  Protected i.i, n.i = HoTourLength(), d.i, least.i = -1, at.i = 0
+  For i = 0 To n - 1
+    If HoMayJoin(i)
+      HoTour(i)
+      d = (hoX - x) * (hoX - x) + (hoZ - z) * (hoZ - z)
+      If least < 0 Or d < least : least = d : at = i : EndIf
+    EndIf
+  Next
+  ProcedureReturn at
+EndProcedure
+
+Procedure HoReturn()
+  Protected x.i, z.i, t.i, h.i, d.i, a.i, px.i, py.i = 0, known.i = 1
+  HoWhere() : x = hoX : z = hoZ : t = hoTurn
+  If hoAim < 0 And HoClock() - hoMarkAt >= #HO_TRIED * hoSecond
+    d = (x - hoMarkX) * (x - hoMarkX) + (z - hoMarkZ) * (z - hoMarkZ)
+    If d < 16 * #HO_NEAR * #HO_NEAR                    ; it gets nowhere: it is a visitor's for another 15 seconds
+      hoState = #HO_VISITOR : hoTouchedAt = HoClock() : hoTakenAt = hoTouchedAt : hoFade = 0 : hoWord = 0
+      ProcedureReturn
+    EndIf
+    hoMarkX = x : hoMarkZ = z : hoMarkAt = HoClock()
+  EndIf
+  h = t
+  If hoAim < 0
+    h = HoWay(x, z)
+    If h = -1 : hoAim = HoNearest(x, z) : EndIf
+    If h = -2 : h = t : known = 0 : EndIf
+  EndIf
+  If hoAim >= 0 : HoTour(hoAim) : h = hoTurn : EndIf
+  d = HoWrap(h - t) : a = d : If a < 0 : a = -a : EndIf
+  If hoAim < 0 And known And a <= 8192 : py = #HO_PUSH : EndIf        ; more than 45 degrees off it turns on the spot
+  If hoAim >= 0 And hoPushY = 0 And a <= #HO_TURN
+    hoPhase = hoAim * 16 + 8 : hoGo = 0 : hoLeft = #HO_SHRINK : hoState = #HO_JOIN
+    HoTourPhase()
+    hoRestX = x - hoX : hoRestZ = z - hoZ : hoRestTurn = HoWrap(t - hoTurn)
+    HoJoining()
+    ProcedureReturn
+  EndIf
+  px = HoRoot(a >> 1) : If px > #HO_STICK : px = #HO_STICK : EndIf
+  If d > 0 : px = -px : EndIf
+  hoPushX = HoEased(hoPushX, px, 8, 8) : hoPushY = HoEased(hoPushY, py, 18, 6)
+  hoLast = ((hoPushX & 255) << 8) | (hoPushY & 255)
+  HoStep(hoLast)
+EndProcedure
+
+Procedure HoNext(wait.i)
+  Protected got.i, new.i = 0, c.i
+  got = HoTake(wait | Bool(hoState = #HO_VISITOR)) : c = HoClock()
+  If got
+    If HoTouched(hoWord) : hoTouches = hoTouches + 1 : hoTouchedAt = c : Else : hoTouches = 0 : hoArmed = 1 : EndIf
+  EndIf
+  If hoState = #HO_VISITOR
+    new = ((hoWord & ~hoBefore) >> 16) & #LPM_PAD_START : If got = 0 : new = 0 : EndIf
+    If new
+      HoLeave() : hoArmed = 0                          ; and not before everything was let go does a touch count again
+    ElseIf c - hoTouchedAt >= #HO_IDLE * hoSecond
+      HoLeave()
+    EndIf
+  ElseIf hoArmed And hoTouches >= 2
+    HoVisit()
+  EndIf
+  Select hoState
+    Case #HO_TOUR
+      hoAt = (hoAt + 1) % HoTourLength() : HoTour(hoAt) : HoPut(hoX, hoZ, hoTurn) : hoLast = HoTourWord(hoAt)
+    Case #HO_VISITOR
+      HoVisitor()
+    Case #HO_BACK
+      HoReturn()
+    Case #HO_JOIN
+      HoJoining()
+  EndSelect
+  If hoState = #HO_TOUR
+    hoText = 1
+  ElseIf hoState <> #HO_VISITOR
+    hoText = 3
+  ElseIf c - hoTakenAt < #HO_SHOWN * hoSecond Or c - hoTouchedAt >= #HO_SHOWN * hoSecond
+    hoText = 2
+  ElseIf HoTouched(hoWord)                             ; it goes only while somebody walks: a rest changes the picture no more than it must
+    hoText = 0
+  EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE SHORT LINE
+; ----------------------------------------------------------------------
+Procedure HoShow()
+  Select hoText
+    Case 1 : HoLine("Move the stick to walk around")
+    Case 2 : HoLine("You are walking. Start: back to the tour")
+    Case 3 : HoLine("Back to the path. Move the stick to walk")
+  EndSelect
+  hoShown = hoText
+EndProcedure
+
+Procedure.i HoNews()
+  ProcedureReturn Bool(hoShown <> hoText)
+EndProcedure

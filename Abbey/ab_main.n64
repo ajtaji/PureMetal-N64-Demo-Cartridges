@@ -1,0 +1,701 @@
+; ======================================================================
+;  ab_main.n64 - PureMetal tech demo: a wet court at night, shadow maps, screen-space reflections and Forward+ in one picture (Nintendo 64)
+; ======================================================================
+;  WHAT IT IS. A court after rain. A lantern swings on its chain; what it shines on throws a shadow that swings with it, and the wet ground
+;  mirrors the court, its lights and those shadows. Small colored lamps fly about and light the stone near them. It needs the Expansion Pak (8 MB).
+;
+;  FOUR ACTS: the court, the passage (ab_passage.n64), the long hall (ab_hall.n64) and the court again, from its other side and with more in it (ab_four.n64). All are loaded all the time
+;  but for the hall's tiles, which lie over the passage's normals. The tour goes through all (ab_tour.n64); ShowStep changes them behind a dark door.
+;  THE FOURTH ACT'S foOn is 1 while its things stand in the court; all steps here are the court's, and what it adds to them stands behind "If foOn".
+;
+;  CREDITS. Shadow maps: Lance Williams, "Casting Curved Shadows on Curved Surfaces", 1978; the softened comparison: William Reeves, David
+;  Salesin and Robert Cook, 1987. Screen-space reflections: Tiago Sousa, Nickolay Kasyan and Nicolas Schulz, "Secrets of CryENGINE 3
+;  Graphics Technology" (Crytek), 2011; the march in the picture's own space: Morgan McGuire and Michael Mara, 2014. Forward+: Takahiro Harada,
+;  Jay McKee and Jason C. Yang, "Forward+: Bringing Deferred Lighting to the Next Level", 2012; the lamps' spans of depth: Ola Olsson, Markus
+;  Billeter and Ulf Assarsson, "Clustered Deferred and Forward Shading", 2012. Independent implementations from the ideas as published. The font: Lato (OFL.txt).
+;  Mega textures: James Lambert, "megatextures", 2023: ab_hall.n64 has the credit in full.
+;
+;  WHAT A PICTURE TAKES
+;    A  the wet picture (the ground's height and grain), the court with its depth, the lantern's map        triangles: RSP, then RDP
+;    B  the comparison of the depths, and its answers softened; the lamps listed, the stone near them lit     RSP
+;    C  the shade over the court; the lamps' light laid over it; what shines
+;       drawn again; the small pictures of that, for the next picture's E                                  RDP
+;    D  the depth read, the mirrored rays followed                                                          RSP
+;    E  what the rays hit, its color from the small pictures of the picture before                          RSP
+;    F  the reflections over the ground, the lines                                                          RDP
+;  C COMES BEFORE THE SMALL PICTURES ARE MADE: the ground mirrors the shaded court. D needs only the depth, so it may run beside C.
+;  E TAKES ITS COLORS FROM THE PICTURE BEFORE, a twentieth of a second old: so it too needs nothing of C, and the RSP does D and E while the
+;  RDP draws C. Where the rays go and how strong they are is this picture's own. The camera's turn since then is taken off (Look,
+;  s_side, s_down): what is left is under a place of the small picture, in the mean. What that picture did not have yet at its sides fades out.
+;  One picture after a jump of the camera mirrors the old view.
+;
+;  TWO WAYS TO ORDER THEM
+;    ONE AFTER ANOTHER (DrawAlone): A B C D E F, each waited for: for comparison.
+;    TWO PICTURES UNDER WAY (DrawPicture), the demo's own: while the RDP draws A of the next picture, the RSP does B of this one; then C
+;    beside D and E; then F. So there are two of everything that lives from A to F: depth, map, shade, wet picture, mirror. The CPU makes
+;    the picture after the next ready meanwhile: three sets of numbers.
+;    B IS QUEUED BEFORE THE END OF A'S TARGET, D AND E BEFORE THE END OF C'S: the queue hands an end over only when the RDP rests, and the
+;    RSP would wait for it. For the same reason the small pictures' commands go through the 3D pipeline's buffers.
+;  THE COURT'S LOAD (Load; the passage has PaLoad). Over 48 ms a step: first the map is drawn for every second picture only, then the rays take fewer steps, 16 to 8.
+;
+;  THE CONTROLLER (ab_walk.n64, ho_hand.n64). Stick: walk, turn. C left / right: aside. A or Z: the next view. Start: back to the tour.
+;  THE VIEWS: 0 shadows, lamps and reflections   1 shadows   2 the reflections alone   3 none   4 none on the left, all on the right
+;             5 shadows and lamps.  The passage has its own five, the hall its own four, the fourth act four of the court's (ab_tour.n64, nextView).
+;
+;  THE MEMORY MAP (8 MB; $A addresses are the uncached view, $8 the cached one):
+;    $80000400  the program and its variables, below $80140000            $80140000  the meshes, some twice, below $801A0000
+;    $A01A0000  the 3D pipeline's work area                               $801C0000  the stack's 256 KB, down from $80200000
+;    $A0200000  three pictures of 320 x 240 x 16                          $A0280000  three sets of numbers, $5000 each (below)
+;    $A0290000  the textures        $A02A0000  the RSP program            $A02B0000  the colors drawn beside the map: nobody looks at them
+;    $A02C0000  the lamps (ab_lamps.n64)                              $802D0000  the tour's places, the free ground and the ways (ab_walk.n64)
+;    $A0400000  the 3D pipeline's two buffers of RDP commands, 512 KB      $A0500000  the depth, two of 320 x 240 x 16, $30000 apart
+;    $A0560000  the map, two of 160 x 160 x 16, $10000 apart              $A0580000  the comparison's answers
+;    $A0590000  the shade, two of 160 x 108 bytes, $8000 apart            $A0600000  the small pictures, one for each picture buffer
+;    $A0650000  the wet picture, two, $18000 apart                        $A0680000  1 / distance, half size      $A0690000  the hits
+;    $A06A0000  the reflections, two, $10000 apart                        $A06C0000  their strength, two, $8000 apart
+;    $A0700000  free (the court's file while it is read; then the passage's normals, and over
+;               them the long hall's tiles; what else the hall has for itself lies from $A0360000 to $A03C0000: ab_hall.n64)
+;    The passage has places of its own beside these: ab_passage.n64 lists them, ab_curtain.n64 the curtain's, from $A06D0000 to $A0700000.
+;    The fourth act's too: ab_four.n64. Its meshes lie behind the passage's, its texels behind the passage's, its sets from $A02CC000 on, its windows from $A0700000 on.
+;    $A03C0000  the library's own memory, to $A0400000. The last 4 KB of the 8 MB stay untouched.
+;    A SET: + 0 the comparison's numbers, 256 bytes; + $1000 the rows' numbers, 108 x 32; + $1F00 the resolve's; + $2000 five frame
+;    blocks: the wet picture, the court, the map, what shines, the same over the shade; + $3000 two object blocks; + $3800 the RSP's clocks:
+;    + 0 the comparison (start, end, counts, "SHAD"), + 32 the blur, + 48 the depth read, + 56 the march, + 64 the resolve (start, end each),
+;    + 72 the court's triangles done, + 80 the map's, + 88 the step's last commands copied (clock, DPC_END each); + $4000 the lamps' numbers, jobs and sums
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "ab_ids.pmi"
+XIncludeFile "ab_ids2.pmi"
+XIncludeFile "ao_engine.n64"
+XIncludeFile "gh_physics.n64"
+
+ASM
+  .rspfile "ab_prog.n64rsp"               ; cartridge file 0
+  .cartfile "ab_small.pmft"               ; 1: Lato 11
+  .cartfile "ab_title.pmft"               ; 2: Lato 14
+  .cartfile "ab_scene.bin"                ; 3: the court's meshes
+  .cartfile "ab_art.bin"                  ; 4: the textures
+  .cartfile "ab_lamps.bin"                ; 5: the lamps' ways and numbers
+  .cartfile "ab_walk.bin"                 ; 6: where a visitor may walk, and the way back
+  .cartfile "ab_pass.bin"                 ; 7: the passage's meshes
+  .cartfile "ab_pass_art.bin"             ; 8: its normal maps, its stone, a lamp's glow
+  .cartfile "ab_hall.bin"                 ; 9: the hall's lamps, its slabs and its beam
+  .cartfile "ab_hall.mtx"                 ; 10: its paint
+  .cartfile "ab_four.bin"                 ; 11: the fourth act's carving and meshes
+  .cartfile "ab_wall.mtx"                 ; 12: its painted wall
+  .cartfile "ab_sdf.bin"                  ; 13: 3D distance-field inscriptions
+  .rspfile "ab_prog2.n64rsp"              ; 14: the fifth act's RSP program (shafts, SSAO, chrome, particles)
+  .cartfile "ab_nave.bin"                 ; 15: the fifth act's ruined sanctuary, Utah Teapot and textures
+EndASM
+#FILE_SDF = 13 : #FILE_PROG2 = 14 : #FILE_NAVE = 15 : #FILE_VISIT = 16 : #FILE_WALL_TBL = 17 : #FILE_HPAINT = 16
+
+  Procedure.i FileAt(n.i) : ProcedureReturn LpmCartFile(n) : EndProcedure
+  Procedure.i FileLen(n.i) : ProcedureReturn LpmCartFileLen(n) : EndProcedure
+
+#MESHES = $80150000 : #MESHES_END = $801A0000                          ; between the program and its stack
+#WORK = $A01A0000 : #WORK_ROOM = $10000
+#PICTURES = $A0200000 : #PICTURES_END = $A0270800
+#POOL2 = $A07C0000 : #POOL2_END = $A07FF000                             ; the display library's second pool: never used at this size
+#SET = $5000
+#NUMBERS = $A0280000
+#ROWS = $A0281000
+#RESOLVE = $A0281F00
+#FRAMES = $A0282000
+#OBJECTS = $A0283000
+#STAMPS = $A0283800
+#CONSTANTS = $A0283C00                    ; the march's: in the first set's spare bytes
+#ART = $A0290000 : #ART_BYTES = 17408
+#PROG = $A02A0000 : #PROG_ROOM = $10000
+#UNSEEN = $A02B0000
+#LISTS = $A0400000 : #LISTS_ROOM = $80000                 ; (the library takes no more than 2 x 255 KB: Buffers)
+#ZBUFFER = $A0500000
+#MAP = $A0560000
+#DARK = $A0580000
+#SHADE = $A0590000
+#SMALL = $A0600000 : #SMALL_ROOM = $18000
+#WET = $A0650000
+#DEPTHS = $A0680000
+#HITS = $A0690000
+#MIRROR = $A06A0000
+#STRONG = $A06C0000
+#SPARE = $A0700000
+#CLOCK = $A4100010                        ; the RCP's own clock, 62.5 MHz, 24 bits (DPC_CLOCK): the RSP reads the same one
+
+#P = 0 : #LP = 1 : #M = 2                 ; matrix slots: the camera's projection, the lantern's, a thing's place
+#V = 3 : #LV = 6                          ; three each, one a set: the camera's view, the lantern's
+#SQ = 32.0                                ; a meter in the 3D pipeline's units
+#PIVOT_Y = 6.3 : #PIVOT_Z = -2.0 : #CHAIN = 2.9                        ; where the lantern hangs (ab_assets.py)
+#LEVEL = 115                              ; the water's level, of 255
+#GLOWS = 5
+#MOST_MESHES = 120                        ; the court's, and the hall's slabs behind them
+#PACE = 3                                 ; fields every picture stays
+#TIME_HIGH = 48000 : #TIME_LOW = 45000 : #EASY = 40                     ; THE LOAD, microseconds: three fields are 50,100
+#STEPS_LEAST = 8 : #STEPS_MOST = 16
+#BLOCK_BYTES = 16384
+#ALL_STEPS = 2047
+#CARD = 130                               ; pictures a page of the title card stays
+
+Global rq.i, small.i, title.i, steps.i, drawErrs.i, phaseErrs.i, meshed.i
+Global Dim fontA.q[3072], Dim fontB.q[4096]
+Global Dim frontMem.q[#BLOCK_BYTES / 8], Dim shrinkMem.q[#BLOCK_BYTES * 3 / 8], Dim shrinkFor.i[3], Dim shrinks.i[3], Dim recs.i[12]
+Global Dim frustum.l[48], Dim lightFrustum.l[48], Dim shineFrustum.l[48]
+Global courtMeshes.i                      ; the court's own; meshes is more when the fourth act's things stand in it (ab_four.n64, FoStands)
+Global meshes.i, Dim mesh.i[#MOST_MESHES], Dim meshTex.i[#MOST_MESHES], Dim meshTris.i[#MOST_MESHES], Dim meshKind.i[#MOST_MESHES]
+Global ex.d, ey.d, ez.d, yaw.d, pitch.d   ; the eye, meters; degrees: yaw 0 looks north, 90 east; pitch up
+Global now.i                              ; the court's clock: twentieths of a second
+Global view.i, march.i = #STEPS_MOST, grade.i, easy.i, stale.i, mapNow.i
+; what Prepare chose for a set
+Global Dim fence.i[3], Dim s_view.i[3], Dim s_first.i[3], Dim s_fresh.i[3], Dim s_map.i[3], Dim s_fb.i[3], Dim s_side.i[3], Dim s_down.i[3]
+Global Dim s_act.i[3], Dim s_dark.i[3]
+Global Dim lampX.d[3], Dim lampY.d[3], Dim lampZ.d[3], Dim litX.d[3], Dim litY.d[3], Dim litZ.d[3]
+Global Dim glow.i[3 * #GLOWS * 3]
+Global made.i, picture.i, sent.i, turn.i, nextFb.i, ends.i
+Global act.i, dark.i                      ; the act and the door's dark of the last picture made ready
+Global wholeAct.i, door.i                 ; the act whose step wholeUs is; steps since a door that do not count as late
+Global still.i                            ; 1: the camera, the clock and the load stand still
+Global drawn.i, drawnAt.i, drawnBase.i, Dim drawnClock.i[16]
+Global startAt.i, startClock.i, cpuDone.i, waited.i, cpuUs.i, wholeUs.i, t_buffer.i, t_wrote.i, tris.i, mapTris.i, threeFields.i
+Global late.i, counted.i, t_whole.i, t_wholeMost.i, t_cpu.i, t_cpuMost.i
+
+Procedure Ran(k.i, ok.i)
+  If ok : steps = steps | (1 << k) : EndIf
+EndProcedure
+
+; The DP interrupt, after the library's own work: the RDP has reached the end of something.
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+  drawnClock[drawn & 15] = PeekL(#CLOCK) & $FFFFFF
+  drawn = drawn + 1
+EndProcedure
+
+Procedure.i Us(ticks_.i)
+  ProcedureReturn (ticks_ & $FFFFFFFF) * 64 / 3000
+EndProcedure
+
+; From one of the RCP's clocks to a later one, in microseconds.
+Procedure.i Clocks(a.i, b.i)
+  ProcedureReturn ((b - a) & $FFFFFF) * 2 / 125
+EndProcedure
+
+Global foOn.i, Dim foMarch.i[3]            ; the fourth act's: its things stand in the court; the steps of a set's rays (ab_four.n64)
+Declare FoMake(c.i)
+Declare FoBlack(c.i)
+Declare FoSight(c.i)
+Declare FoCloth(c.i)
+Declare FoBanner(c.i)
+Declare FoText(c.i)
+Declare FoShadow(c.i)
+Declare FoChoose(c.i)
+Declare FoPaint(c.i)
+Declare FoDarkness(c.i)
+Declare FoLay(c.i, b.i)
+Declare FoFrames(c.i)
+Declare FoWindow(c.i, b.i)
+Declare FoLight(c.i, b.i)
+XIncludeFile "ab_engine.n64"
+Declare.i LoadFile(n.i, at.i, room.i)
+XIncludeFile "ab_lamps.n64"
+XIncludeFile "ab_court.n64"
+XIncludeFile "ab_tour.n64"
+XIncludeFile "ab_walk.n64"
+Declare PaMake(c.i)
+Declare PaLoad()
+Declare HaMake(c.i)
+Declare HaCost()
+Declare NaMake(c.i)
+Declare NaLoad()
+
+; ----------------------------------------------------------------------
+;  THE NEXT PICTURE'S NUMBERS
+; ----------------------------------------------------------------------
+; The court's load controller, once a picture, from the whole time of the last one that has ended. Grade 0: everything new for every picture;
+; 1: every second picture takes the map, and the lantern's place, of the one before it; from 2 on a step of the march less each.
+Procedure Load()
+  If wholeAct = 0                                    ; (behind a door the last step is still the passage's)
+    If wholeUs > #TIME_HIGH
+      easy = 0 : If grade < 1 + #STEPS_MOST - #STEPS_LEAST : grade = grade + 1 : EndIf
+    ElseIf wholeUs < #TIME_LOW
+      easy = easy + 1 : If easy > #EASY And grade > 0 : grade = grade - 1 : easy = 0 : EndIf
+    Else
+      easy = 0
+    EndIf
+  EndIf
+  march = #STEPS_MOST : If grade > 1 : march = #STEPS_MOST + 1 - grade : EndIf
+  If grade : stale = 1 - stale : Else : stale = 0 : EndIf
+EndProcedure
+
+; Set c made from the camera (ex .. pitch), the clock and the view.
+Procedure MakeSet(c.i)
+  Protected old.i = (c + 2) % 3
+  If foOn : FoSight(c) : EndIf                       ; (what it costs, and so what gives way)
+  If stale = 0 : mapNow = 1 - mapNow : EndIf
+  s_fresh[c] = 1 - stale : s_map[c] = mapNow : s_view[c] = view
+  Moves(c, old)
+  Look(c)
+  If foOn : FoMake(c) : Else : Pick(c) : EndIf
+EndProcedure
+
+; A picture further: where one is, the view, the act, how dark the door makes it. Whoever takes the walk at a door walks out of the dark.
+Procedure Onward()
+  Protected was.i = act
+  HoNext(0) : Walker()                               ; (the tour may take the controller's answer a picture later, a visitor waits for it)
+  act = ActOf(hoAt)
+  If hoState = #HO_TOUR : dark = DoorDark(hoAt) : ElseIf dark > 0 : dark = dark - 1 : EndIf
+  If act <> was : stale = 1 : EndIf                  ; (a court behind a door has no map of a picture before: Load makes this 0)
+EndProcedure
+
+; Everything the next picture needs before a command of it can be written.
+Procedure Prepare()
+  Protected c.i = made % 3, t.i = LpmCpuCount(), was.i = act, state.i = hoState
+  LpmRspqWait(fence[c])                              ; the RSP is done with this set
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  If still = 0
+    Onward()
+    now = now + 1
+    If act = 4 : NaLoad() : ElseIf act = 2 : HaCost() : ElseIf act = 1 : PaLoad() : ElseIf act = 0 : Load() : EndIf         ; (the fourth act's count decides before: FoSight)
+  EndIf
+  s_act[c] = act : s_dark[c] = dark
+  If act = was Or (act < 2 And was < 2)              ; (into the hall, the fourth act, the sanctuary and out of them the resources change hands: ShowStep makes the set, when all rests)
+    If act = 4 : NaMake(c) : ElseIf act = 2 : HaMake(c) : ElseIf act = 1 : PaMake(c) : Else : MakeSet(c) : EndIf
+  EndIf
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+; Waits until the RDP has finished every picture handed over, and, show 1, a buffer is free: that one.
+Procedure.i NextBuffer(show.i)
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_VI)
+    If LpmRdpFramesDone() >= sent
+      If show = 0 : ProcedureReturn 0 : EndIf
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The target attached ends: the end's number, for WaitDrawn. The library hands the commands over in it, and waits there when the RSP has not
+; yet taken the ones before: so it is outside the CPU's own time, as every wait is.
+Procedure.i EndTarget()
+  Protected a.i = LpmCpuCount(), t.i = LpmRdpDetachTarget()
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+  ProcedureReturn t
+EndProcedure
+
+; Waits until the RDP has reached the end t (EndTarget), outside the CPU's own time.
+Procedure WaitDrawn(t.i)
+  Protected a.i = LpmCpuCount()
+  LpmRdpTargetDone(t)
+  sent = sent + 1
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+EndProcedure
+
+; Waits until the RSP has done everything queued so far.
+Procedure WaitRsp()
+  Protected a.i = LpmCpuCount()
+  LpmRspqWait(LpmRspqFence())
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+EndProcedure
+
+Procedure.s Tenth(v.i)
+  ProcedureReturn Str(v / 10) + "." + Str(v % 10)
+EndProcedure
+
+; The door's dark over the picture's lines y0 to y1: black, a part of it.
+Procedure Darken(y0.i, y1.i, dark_.i)
+  If dark_ = 0 : ProcedureReturn : EndIf
+  LpmRdpModeFlat(0, 0, 0, dark_ * 255 / #DOOR_DARK)
+  LpmRdpFillRect(0, y0, 320, y1)
+EndProcedure
+
+; The lines, in a black bar under the picture: the figures are those of the last picture that has ended.
+Procedure HeadUp(c.i)
+  Protected a.s, v.i = s_view[c], rays_.i = march
+  If foOn : rays_ = foMarch[c] : EndIf
+  If v = 4 : LpmRdpModeFlat(255, 208, 64, 255) : LpmRdpFillRect(159, 0, 161, #AB_LINES) : EndIf
+  Darken(0, #AB_LINES, s_dark[c])
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpFillRect(0, #AB_LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  HoShow()
+  Select v
+    Case 0 : a = "^1Shadows, lamps, reflections^0" : If foOn : a = "^1All seven techniques^0" : EndIf
+    Case 1 : a = "^1Shadows^0"
+    Case 2 : a = "^1The reflections alone^0"
+    Case 3 : a = "^1None^0"
+    Case 4 : a = "^1Off and on^0"
+    Case 5 : a = "^1Shadows and lamps^0"
+  EndSelect
+  LpmTextPrint(small, 20, 215, a + "  " + Tenth((LpmDisplayFps100() + 5) / 10) + " fps  late " + Str(late))
+  LpmTextPrint(small, 20, 226, "CPU " + Tenth(cpuUs / 100) + "  all " + Tenth(wholeUs / 100) + " ms  rays " + Str(rays_) + " steps  " + Str(tris) + " triangles")
+EndProcedure
+
+; F of set c, recorded into memory while the RSP and the RDP are busy with what comes before it; 0: it did not fit. The target attached has
+; the size of a whole picture: a block keeps it.
+Procedure.i Front(c.i, b.i)
+  Protected v.i = s_view[c]
+  If LpmRdpBlockBegin(@frontMem[0], #BLOCK_BYTES) = 0 : ProcedureReturn 0 : EndIf
+  If v = 0 : Lay(c, b, 0, 0) : ElseIf v = 2 : Lay(c, b, 0, 1) : ElseIf v = 4 : Lay(c, b, 160, 0) : EndIf
+  LpmRdpDepth(#LPM_Z_OFF)
+  HeadUp(c)
+  ProcedureReturn LpmRdpBlockEnd()
+EndProcedure
+
+; B, D and E of set c into the RSP's queue.
+Procedure Compare(c.i, b.i)
+  Protected s.i = #STAMPS + c * #SET
+  LpmRspqCmd7(rq, #AB_CMD_COMPARE, (#NUMBERS + c * #SET) & $1FFFFFFF, (#ZBUFFER + b * $30000) & $1FFFFFFF, (#MAP + s_map[c] * $10000) & $1FFFFFFF, #DARK & $1FFFFFFF, s & $1FFFFFFF, 0, 0)
+  ; sixteen darks of 63 x 128 together: the shade x 128 is the sum of four x this / 65,536
+  LpmRspqCmd7(rq, #AB_CMD_BLUR, #DARK & $1FFFFFFF, (#SHADE + b * $8000) & $1FFFFFFF, (#SH_STEP << 23) | (#SH_DARKEST * 128 * 65536 / (4 * 4 * #SH_FULL)), (s + 32) & $1FFFFFFF, 0, 0, 0)
+EndProcedure
+
+Procedure Rays(c.i, b.i)
+  Protected s.i = (#STAMPS + c * #SET) & $1FFFFFFF, r.i = (#ROWS + c * #SET) & $1FFFFFFF
+  LpmRspqCmd7(rq, #AB_CMD_DEPTH, (#ZBUFFER + b * $30000) & $1FFFFFFF, #DEPTHS & $1FFFFFFF, r, s + 48, 0, 0, 0)
+  LpmRspqCmd7(rq, #AB_CMD_MARCH, #DEPTHS & $1FFFFFFF, #HITS & $1FFFFFFF, r, s_first[c], s + 56, #CONSTANTS & $1FFFFFFF, 0)
+EndProcedure
+
+; The colors come from the small pictures of picture buffer fb; what stands at a place now stood side places on and down rows lower in that
+; picture. The side goes into each place's x, so that the fade at the picture's sides counts from the sides of THAT picture: what it did not
+; have is not mirrored, and no place is taken from the other end of a row.
+Procedure Resolve(c.i, b.i, fb.i, side.i, down.i)
+  Protected p.i = #RESOLVE + c * #SET, k.i
+  For k = 0 To 7 : PokeW(p + 112 + k * 2, (k + side) & $FFFF) : Next
+  If fb = 0 : fb = s_fb[c] : EndIf                   ; (the very first picture: there is none before it)
+  PokeL(p + 8, (#WET + b * $18000) & $1FFFFFFF) : PokeL(p + 16, (#SMALL + BufferOf(fb) * #SMALL_ROOM + down * 320) & $1FFFFFFF)
+  PokeL(p + 20, (#MIRROR + b * $10000) & $1FFFFFFF) : PokeL(p + 24, (#STRONG + b * $8000) & $1FFFFFFF)
+  LpmRspqCmd(rq, #AB_CMD_RESOLVE, p & $1FFFFFFF, 0, 0)
+EndProcedure
+
+; The small pictures of set c's picture, into their own image: the target attached from here on. Through the pipeline's buffers: nothing waits.
+Procedure SmallOnes(c.i)
+  Protected i.i = BufferOf(s_fb[c]), a.i
+  LpmRdpAttachTarget(#SMALL + i * #SMALL_ROOM, 160, 270, 16, 160)
+  a = ShrinkOf(i)
+  If a : If LpmRdpBlockRun(a) = 0 : drawErrs = drawErrs + 1 : EndIf : EndIf
+  a = LpmCpuCount()
+  LpmT3dRdpFlush(rq)                                 ; (it may wait too: EndTarget)
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (#STAMPS + c * #SET + 88) & $1FFFFFFF, 0, 0)       ; and how much the whole step wrote
+EndProcedure
+
+; A of set c: three targets, one over the other, the map's the last. No end of a target between them, because the library lets nothing follow
+; such an end before its interrupt.
+Procedure Scene(c.i, b.i, fb.i)
+  s_fb[c] = fb : tris = 0
+  Frames(c)
+  If foOn : FoFrames(c) : FoCloth(c) : EndIf
+  DrawWet(c, b)
+  DrawCourt(c, b, fb)
+  DrawMap(c)
+EndProcedure
+
+; The court's target and the wet picture's off again, with nothing drawn since.
+Procedure SceneOff()
+  WaitDrawn(EndTarget())
+  WaitDrawn(EndTarget())
+EndProcedure
+
+; The window's two targets off again, with nothing drawn since (ab_four.n64).
+Procedure WindowOff()
+  If foOn = 0 : ProcedureReturn : EndIf
+  WaitDrawn(EndTarget())
+  WaitDrawn(EndTarget())
+EndProcedure
+
+; The last of a picture: F, and the end that shows it.
+Procedure Finish(c.i, f.i, fb.i)
+  If f : If LpmRdpBlockRun(f) = 0 : drawErrs = drawErrs + 1 : EndIf : Else : drawErrs = drawErrs + 1 : EndIf
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[c] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+EndProcedure
+
+Procedure Started()
+  startAt = LpmCpuCount() : waited = 0
+  startClock = PeekL(#CLOCK) & $FFFFFF : drawnBase = drawn
+  Buffers()
+  HoAsk()                                            ; the controller: Prepare takes its answer, later in this step
+EndProcedure
+
+; The step that has ended (the RDP rests): its times.
+Procedure Ended()
+  Protected n.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt) : wholeAct = foOn * 3
+  n = Us(drawnAt - startAt) : If n > wholeUs : wholeUs = n : EndIf
+  If drawn - drawnBase <> ends : phaseErrs = phaseErrs + 1 : EndIf
+  n = (PeekL(#STAMPS + ((picture + 2) % 3) * #SET + 92) & $FFFFFF) - (#LISTS & $FFFFFF)
+  If n > t_wrote : t_wrote = n : EndIf
+EndProcedure
+
+; ONE AFTER ANOTHER: picture number picture, every part waited for before the next begins.
+Procedure DrawAlone()
+  Protected c.i = picture % 3, b.i = picture & 1, fb.i = NextBuffer(1), a.i, f.i
+  Started()
+  LpmRdpAttach(fb)
+  Scene(c, b, fb)
+  ShineFrame(c)
+  a = EndTarget()
+  f = Front(c, b)
+  WaitDrawn(a)
+  SceneOff()
+  If foOn : FoWindow(c, b) : WindowOff() : FoChoose(c) : EndIf
+  WaitRsp()
+  Compare(c, b) : LampWork(c) : WaitRsp()
+  If foOn : FoLight(c, b) : WaitRsp() : EndIf
+  Shine(c, b)
+  SmallOnes(c)
+  WaitDrawn(EndTarget())
+  Rays(c, b) : WaitRsp()
+  Resolve(c, b, s_fb[c], 0, 0) : WaitRsp()
+  Finish(c, f, fb)
+  ends = 5 + foOn * 2
+EndProcedure
+
+; The first picture's A, before there is a picture to go on with.
+Procedure FirstScene()
+  Protected a.i
+  nextFb = NextBuffer(1)
+  Started()
+  LpmRdpAttach(nextFb)
+  Scene(picture % 3, picture & 1, nextFb)
+  a = EndTarget()
+  Prepare()
+  WaitDrawn(a)
+  SceneOff()
+  If foOn : FoWindow(picture % 3, picture & 1) : WindowOff() : EndIf
+EndProcedure
+
+; TWO PICTURES UNDER WAY: one step. This picture is number picture; its A was drawn in the step before. more 0: no next one.
+; The RDP reports five ends: the next picture's A, its two other targets taken off with nothing drawn, the small pictures, this picture.
+Procedure DrawPicture(more.i)
+  Protected c.i = picture % 3, b.i = picture & 1, d.i = (picture + 1) % 3, fb.i = nextFb, a.i, f.i
+  If more : nextFb = NextBuffer(1) : Else : NextBuffer(0) : EndIf
+  Started()
+  LpmRdpAttach(fb)
+  If more
+    Scene(d, 1 - b, nextFb)
+    ShineFrame(c)
+    Compare(c, b)
+    LampWork(c)
+    If foOn : FoLight(c, b) : EndIf
+    a = EndTarget()
+    f = Front(c, b)
+    Prepare()
+    If foOn : FoChoose(c) : EndIf
+    WaitDrawn(a)
+    SceneOff()
+  Else
+    ShineFrame(c)
+    f = Front(c, b)
+    Compare(c, b) : LampWork(c)
+    If foOn : FoLight(c, b) : FoChoose(c) : EndIf
+    WaitRsp()
+  EndIf
+  Shine(c, b)
+  If foOn And more : FoWindow(d, 1 - b) : EndIf
+  SmallOnes(c)
+  Rays(c, b)
+  Resolve(c, b, s_fb[(c + 2) % 3], s_side[c], s_down[c])
+  WaitDrawn(EndTarget())
+  If more : WindowOff() : EndIf
+  Finish(c, f, fb)
+  ends = 5 + foOn * 2 : If more = 0 : ends = 2 : EndIf
+EndProcedure
+
+; Was the step that has ended late? Made in more than three fields, or shown for more: three picture buffers can hide a slow one. Behind a door the black
+; picture stays for a step more, because there is no picture of the other act under way yet: that is not late.
+Procedure.i Lately()
+  Protected n.i = Bool(wholeUs > threeFields Or (counted > 2 And door = 0 And LpmDisplayDeltaFields() > #PACE))
+  If door : door = door - 1 : EndIf
+  ProcedureReturn n
+EndProcedure
+
+; The count of steps, after every one but the first; the lists of the court's lamps and the hall's too.
+Procedure Count()
+  Protected n.i = #LAMP_SUMS + ((picture + 2) % 3) * #SET      ; the lamps' lists of the picture that has ended
+  counted = counted + 1
+  t_whole = t_whole + wholeUs : If wholeUs > t_wholeMost : t_wholeMost = wholeUs : EndIf
+  t_cpu = t_cpu + cpuUs : If cpuUs > t_cpuMost : t_cpuMost = cpuUs : EndIf
+  If wholeAct <> 1 And wholeAct <> 4
+    If PeekL(n + 12) > lampLong : lampLong = PeekL(n + 12) : EndIf
+    lampLeft = lampLeft + PeekL(n + 16)
+  EndIf
+  late = late + Lately()
+EndProcedure
+
+; A page of the title card.
+Procedure Card(page.i)
+  Protected nl.s = Chr(10), q.s = Chr(34)
+  LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  LpmTextPrint(small, 160, 214, "^1PureMetal Forge   LibPureMetal64")
+  If page < 6 : LpmTextPrint(title, 160, 13, "PureMetal tech demo: Abbey") : Else : LpmTextPrint(title, 160, 13, "The controller") : EndIf
+  LpmTextParams(288, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_WORD, 1)
+  If page = 0
+    LpmTextPrint(small, 16, 40, "A court after rain. A lantern swings and its shadows swing with it. Small lamps fly about and light the stone near them. The wet ground mirrors the court, its lights and the shadows." + nl + nl + "^1Shadow maps^0: Lance Williams, 1978. The soft edges: William Reeves, David Salesin and Robert Cook, 1987." + nl + nl + "The font: Lato.")
+  ElseIf page = 1
+    LpmTextPrint(small, 16, 40, "^1Screen-space reflections^0: Tiago Sousa, Nickolay Kasyan, Nicolas Schulz (Crytek), 2011. The march: Morgan McGuire, Michael Mara, 2014." + nl + nl + "^1Forward+^0: Takahiro Harada, Jay McKee, Jason C. Yang, 2012. The lamps' depths: Ola Olsson, Markus Billeter, Ulf Assarsson, 2012.")
+  ElseIf page = 2
+    LpmTextPrint(small, 16, 40, "Behind the court a passage. Every pixel of its carved stone is lit by eight lamps, and a draft moves a curtain." + nl + nl + "^1Normal maps^0: James Blinn, 1978. Normals kept in a texture: Mark Peercy, John Airey, Brian Cabral, 1997. The picture lit from its normals and depth: Takafumi Saito, Tokiichiro Takahashi, 1990." + nl + nl + "^1Cloth^0: Thomas Jakobsen, 2001.")
+  ElseIf page = 3                                    ; word for word as on the MegaTexture demo's card
+    LpmTextPrint(small, 16, 40, "The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real hardware by James Lambert in " + q + "megatextures" + q + ", his entry for the 2023 N64brew game jam (video: " + q + "How I implemented MegaTextures on real Nintendo 64 hardware" + q + "). This program is an independent implementation in PureMetal, made from the public description of the idea. It contains none of his code, tools or art.")
+  ElseIf page = 4
+    LpmTextPrint(small, 16, 40, "Behind the hall the court again, from its other side, and all seven techniques in one picture, 20 times a second: shadow maps, reflections, Forward+, normal maps, mega textures, cloth and distance-field text." + nl + nl + "The lantern lights a carved slab crowned with gilded distance-field lettering (Chris Green, Valve, 2007). A banner hangs before it, and its shadow moves over the carving. Behind both a painted wall, 63 feet long. The wet ground mirrors them all.")
+  ElseIf page = 5
+    LpmTextPrint(small, 16, 40, "Beyond the fourth act a fifth, loaded with a second RSP program behind the dark door: the Ruined Sanctuary, five more techniques in one 20-fps picture." + nl + nl + "^1Volumetric light shafts^0 (Kenny Mitchell, 2007) pour through the gothic rose window over ^1SSAO^0 (Martin Mittring, 2007), a ^1chrome Utah Teapot^0 (Martin Newell), ^1256 Z-buffered particles^0 and ^1distance-field lettering^0.")
+  Else
+    LpmTextPrint(small, 16, 40, "Move the stick or press a button, and the walk is yours from where the tour is." + nl + nl + "^1Stick^0: walk, turn" + nl + "^1C left, right^0: aside" + nl + "^1A^0 or ^1Z^0: the view - everything, then parts of it away, alone, or off and on side by side" + nl + "^1Start^0: back to the tour" + nl + nl + "The tour also comes back 15 seconds after the last touch.")
+  EndIf
+EndProcedure
+
+; The title card, seven pages; a button turns the page. Its pictures also record the small pictures' commands, one block for each of the three
+; picture buffers, so that the tour records none. 
+Procedure TitleCard()
+  Protected fb.i, n.i, page.i, first.i, pages.i = 6, most.i = #CARD
+  For page = first To pages
+    For n = 1 To most
+      fb = NextBuffer(1)
+      LpmRdpAttach(fb)
+      LpmRdpAttachTarget(#SMALL + BufferOf(fb) * #SMALL_ROOM, 160, 270, 16, 160)       ; the block keeps this size
+      ShrinkOf(BufferOf(fb))
+      WaitDrawn(EndTarget())
+      LpmRdpModeFill(LpmRgb16(10, 12, 26)) : LpmRdpFillRect(0, 0, 320, 240)
+      LpmRdpFillColour(255, 200, 60, 255) : LpmRdpFillRect(16, 34, 304, 35)
+      LpmTextMode()
+      Card(page)
+      LpmRspqRdpDetachShow(rq, fb)
+      sent = sent + 1
+      LpmPadRead()
+      If LpmPadPressed(0) : Break : EndIf
+    Next
+  Next
+EndProcedure
+
+; A console without the Expansion Pak: said on the screen.
+Procedure NeedsPak()
+  Protected fb.i
+  fb = LpmDisplayTryGet()
+  If fb
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(small, 160, 104, "^1This demo needs the Expansion Pak (8 MB).")
+    LpmRdpDetachShow(fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+XIncludeFile "ab_passage.n64"
+XIncludeFile "ab_hall.n64"
+XIncludeFile "ab_sdf.n64"
+XIncludeFile "ab_four.n64"
+XIncludeFile "ab_nave.n64"
+
+; ----------------------------------------------------------------------
+;  THE SHOW
+; ----------------------------------------------------------------------
+Procedure StepEnded(a.i)
+  If a = 2 : HaBuffer(0) : HaEnded() : ProcedureReturn : EndIf
+  NextBuffer(0)
+  If a = 4 : NaEnded() : ElseIf a = 1 : PaEnded() : Else : Ended() : EndIf
+EndProcedure
+
+; One picture of the show, and a part of the next. AT A DOOR the two acts are not under way together: the last picture of the one, black, is finished alone, and
+; then the first of the other begun as the very first is. THE HALL AND THE SANCTUARY HAVE ONE PICTURE UNDER WAY, not two: each step makes the next one ready and draws nothing of it.
+Procedure ShowStep()
+  Protected a.i = s_act[picture % 3], b.i, c.i = (picture + 1) % 3
+  If a = 2
+    HaPicture(1, 0) : StepEnded(2)
+    If s_act[c] <> 2
+      door = 4
+      HaGo() : If s_act[c] = 3 : FoEnter(c) : EndIf
+      MakeSet(c) : FirstScene()
+    EndIf
+    ProcedureReturn
+  EndIf
+  If a = 4
+    NaPicture(1) : StepEnded(4)
+    If s_act[c] <> 4
+      door = 4
+      NaGo() : MakeSet(c) : FirstScene()
+    EndIf
+    ProcedureReturn
+  EndIf
+  b = s_act[c]
+  If a = 1 : PaPicture(Bool(a = b)) : Else : DrawPicture(Bool(a = b)) : EndIf
+  StepEnded(a)
+  If a <> b
+    door = 4
+    If a = 3 : FoGo() : If b <> 4 : MakeSet(c) : EndIf : EndIf
+    If b = 4 : NaEnter(c) : ElseIf b = 2 : HaEnter(hoAt - #COURT_PICTURES - #PASSAGE_PICTURES, c) : ElseIf b = 1 : PaFirst() : Else : FirstScene() : EndIf
+  EndIf
+EndProcedure
+
+
+Procedure Main()
+  Protected k.i
+  LpmHwRequire()
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  Ran(0, LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO))
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+  LpmDisplayPace(#PACE)
+  threeFields = #PACE * 100000000 / LpmDisplayRefresh100()
+  k = LoadFile(1, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  If LpmMemorySize() < $800000 : NeedsPak() : EndIf
+  k = LoadFile(2, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+  Ran(1, Bool(small <> 0 And title <> 0))
+  If FileLen(0) < #PROG_ROOM - 128 : rq = LpmRspqProgram(FileAt(0), #PROG) : EndIf
+  Ran(2, rq)
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmRspqKickHookSet()                               ; the queue hands every list to the RDP ...
+  LpmT3dRdpFlushHookSet(1)                           ; ... and the CPU's go into the 3D pipeline's own
+  LpmT3dPerspective(#LP, 2.0 * 57.2957795 * LpmT3dAtan2(#SH_TAN, 1.0), 1.0, #SH_NEAR * #SQ, #SH_FAR * #SQ)
+  LpmT3dPerspective(#P, #CAM_FOV, 320.0 / 216.0, #CAM_NEAR * #SQ, #CAM_FAR * #SQ)
+  Constants()
+  Ran(3, LoadCourt())
+  Ran(4, Bool(LoadFile(4, #ART, #PROG - #ART) = #ART_BYTES))
+  Ran(6, LoadLamps())
+  Ran(7, LoadWalk())
+  Ran(8, LoadPassage())
+  Ran(10, LoadFour())
+  Ran(9, LoadHall())
+  Ran(5, LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn()))
+  If steps <> #ALL_STEPS
+    LpmDebugPrint("ABBEY: steps " + Str(steps) + ", mesh " + Str(LpmMeshError()) + ", font " + Str(LpmFontError()))
+    Repeat : ForEver
+  EndIf
+  LpmPadScan()
+  For k = #SMALL To #SMALL + 3 * #SMALL_ROOM - 8 Step 8 : PokeQ(k, 0) : Next     ; the first picture mirrors a black one
+  TitleCard()
+  LpmRdpKick()                                       ; the first picture's lists begin in an empty region
+  haShow = 1
+  HoStart(0)
+  Prepare()
+  FirstScene()
+  Repeat
+    ShowStep()
+    Count()
+  ForEver
+EndProcedure
+
+Main()

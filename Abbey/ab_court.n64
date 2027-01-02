@@ -1,0 +1,303 @@
+; ======================================================================
+;  ab_court.n64 - the court: its meshes, what moves in it, and the draws of a picture
+; ======================================================================
+; Cartridge file n copied to at. Its bytes, or 0 when it is not there or too large.
+Procedure.i LoadFile(n.i, at.i, room.i)
+  Protected bytes.i = FileLen(n)
+  If bytes = 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(FileAt(n), at, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+Procedure.i Signed(b.i)
+  If b & $80 : ProcedureReturn (b & $FF) - 256 : EndIf
+  ProcedureReturn b & $FF
+EndProcedure
+
+; A mesh from its v vertices and t triangles at a (ab_assets.py says how they lie), made at at, below top. It, or 0.
+; #SQ is 32: so a mesh in 32nds of a meter has the shift 0, one in 128ths the shift 2.
+Procedure.i MakeMesh(at.i, top.i, a.i, v.i, t.i, shift.i)
+  Protected i.i
+  If LpmMeshBegin(at, top - at, shift) = 0 : ProcedureReturn 0 : EndIf
+  For i = 1 To v
+    If LpmMeshVertex(PeekW(a), PeekW(a + 2), PeekW(a + 4), Signed(PeekB(a + 13)) * 258, Signed(PeekB(a + 14)) * 258, Signed(PeekB(a + 15)) * 258, ((PeekB(a + 10) & 255) << 16) | ((PeekB(a + 11) & 255) << 8) | (PeekB(a + 12) & 255), PeekW(a + 6), PeekW(a + 8)) < 0 : ProcedureReturn 0 : EndIf
+    a = a + 16
+  Next
+  For i = 1 To t
+    If PeekW(a + 6) : LpmMeshBreak() : EndIf
+    If LpmMeshTriangle(PeekW(a), PeekW(a + 2), PeekW(a + 4)) = 0 : ProcedureReturn 0 : EndIf
+    a = a + 8
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; The court's meshes from their file, one after another from #MESHES on; behind them, a second time, those the lamps' light falls on
+; (ab_lamps.n64). 1, or 0.
+Procedure.i LoadCourt()
+  Protected a.i, k.i, v.i, t.i, at.i = #MESHES, shift.i, again.i
+  If LoadFile(3, #SPARE, $40000) = 0 : ProcedureReturn 0 : EndIf
+  For again = 0 To 1
+    meshes = PeekL(#SPARE) : a = #SPARE + 16
+    If meshes < 1 Or meshes > #MOST_MESHES : ProcedureReturn 0 : EndIf
+    If again : litAt = at : EndIf
+    For k = 0 To meshes - 1
+      meshTex[k] = PeekL(a) : v = PeekL(a + 4) : t = PeekL(a + 8) : meshKind[k] = PeekL(a + 12) : meshTris[k] = t : a = a + 16
+      shift = 2 : If meshKind[k] & 64 : shift = 0 : EndIf
+      If again = 0
+        mesh[k] = MakeMesh(at, #MESHES_END, a, v, t, shift) : If mesh[k] = 0 : ProcedureReturn 0 : EndIf
+        at = (at + LpmMeshUsed() + 15) & ~15
+      ElseIf meshKind[k] & 128
+        If lits = #MOST_LIT : ProcedureReturn 0 : EndIf
+        litFrom[lits] = k : litMesh[lits] = MakeMesh(at, #MESHES_END, a, v, t, shift) : If litMesh[lits] = 0 : ProcedureReturn 0 : EndIf
+        at = (at + LpmMeshUsed() + 15) & ~15 : lits = lits + 1
+      EndIf
+      a = a + v * 16 + t * 8
+    Next
+  Next
+  litEnd = at
+  meshed = at - #MESHES
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  WHAT MOVES
+; ----------------------------------------------------------------------
+; Where the glow of a light at (x, y, z) stands in set c's picture; its depth -1: nowhere.
+Procedure GlowAt(c.i, i.i, x.d, y.d, z.d)
+  Protected at.i = (c * #GLOWS + i) * 3
+  glow[at + 2] = -1
+  If LpmT3dProject(#P, #V + c, x * #SQ, y * #SQ, z * #SQ)
+    glow[at] = LpmT3dTrunc(lpm_t3d_px) : glow[at + 1] = LpmT3dTrunc(lpm_t3d_py) : glow[at + 2] = LpmT3dTrunc(lpm_t3d_pz)
+  EndIf
+EndProcedure
+
+; Set c's lantern at picture now of the court's clock: where its flame is, its view, the object blocks. Without a fresh map the light stays
+; where it was when that map was drawn: set old's place and view.
+Procedure Moves(c.i, old.i)
+  Protected t.d = now * 0.05, a.d, b.d, dx.d, dy.d, dz.d, ca.d, o.i = #OBJECTS + c * #SET
+  a = 0.21 * LpmT3dSin(t * 1.84) + 0.03 * LpmT3dSin(t * 0.31) : b = 0.13 * LpmT3dSin(t * 1.62 + 1.0)
+  LpmT3dSinCos(b) : dz = -lpm_t3d_sin : ca = lpm_t3d_cos
+  LpmT3dSinCos(a) : dx = lpm_t3d_sin * ca : dy = -lpm_t3d_cos * ca
+  lampX[c] = dx * #CHAIN : lampY[c] = #PIVOT_Y + dy * #CHAIN : lampZ[c] = #PIVOT_Z + dz * #CHAIN
+  If s_fresh[c]
+    litX[c] = lampX[c] : litY[c] = lampY[c] : litZ[c] = lampZ[c]
+    LpmT3dLookAt(#LV + c, litX[c] * #SQ, litY[c] * #SQ, litZ[c] * #SQ, (litX[c] + dx) * #SQ, (litY[c] + dy) * #SQ, (litZ[c] + dz) * #SQ, 0.0, 0.0, -1.0)
+  Else
+    litX[c] = litX[old] : litY[c] = litY[old] : litZ[c] = litZ[old]
+    LpmT3dCopy(#LV + c, #LV + old)
+  EndIf
+  LpmT3dIdentity(#M) : LpmT3dObject(o, #M)
+  LpmT3dTranslate(#M, 0.0, #PIVOT_Y * #SQ, #PIVOT_Z * #SQ)
+  LpmT3dRotate(#M, a * 57.2957795, 0.0, 0.0, 1.0)
+  LpmT3dRotate(#M, b * 57.2957795, 1.0, 0.0, 0.0)
+  LpmT3dObject(o + $80, #M)
+EndProcedure
+
+; The camera from ex .. pitch: set c's view, the RSP's numbers, the glows' places; and s_side, s_down: how far what stands in the middle, 9 meters
+; ahead, lay from there in the picture before, in places of its small picture, across and down (Resolve). 0 when that was another view altogether.
+Procedure Look(c.i)
+  Protected cp.d, dx.d, dy.d, dz.d, i.i, p.i = ?globes
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V + c, ex * #SQ, ey * #SQ, ez * #SQ, (ex + dx) * #SQ, (ey + dy) * #SQ, (ez + dz) * #SQ, 0.0, 1.0, 0.0)
+  ShNumbers(c)
+  RowNumbers(c)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  s_side[c] = 0 : s_down[c] = 0
+  If made
+    If LpmT3dProject(#P, #V + (c + 2) % 3, (ex + dx * 9.0) * #SQ, (ey + dy * 9.0) * #SQ, (ez + dz * 9.0) * #SQ)
+      If lpm_t3d_px > 144.0 And lpm_t3d_px < 176.0 And lpm_t3d_py > 92.0 And lpm_t3d_py < 124.0
+        s_side[c] = LpmT3dTrunc(lpm_t3d_px * 0.5 + 0.5) - 80 : s_down[c] = LpmT3dTrunc(lpm_t3d_py * 0.5 + 0.5) - 54
+      EndIf
+    EndIf
+  EndIf
+  GlowAt(c, 0, lampX[c], lampY[c], lampZ[c])
+  For i = 1 To #GLOWS - 1
+    GlowAt(c, i, PeekL(p) * 0.01, 1.86, PeekL(p + 4) * 0.01) : p = p + 12
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE DRAWS
+; ----------------------------------------------------------------------
+; Everything drawn in this step goes into one pair of the pipeline's buffers, so the step's frame blocks are made after it: set c's three
+; views and its lights' own colors. The pairs have two sizes in turn, 255 KB a buffer and 254: a pair that differs from the one before is taken
+; from its start, so a step begins in an empty buffer and, 236 KB at most, ends in it. THE SIZES MUST DIFFER AFTER THE LIBRARY'S OWN LIMIT,
+; 255 KB: with the same one twice the commands run on from step to step, and where a buffer ends the RSP waits until the RDP has read all of it.
+Procedure Buffers()
+  Protected before.i = t_buffer
+  turn = 1 - turn
+  t_buffer = LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM - (1 + turn) * 2048)
+  If t_buffer = 0 Or t_buffer = before : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+Procedure Frames(c.i)
+  Protected f.i = #FRAMES + c * #SET
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, 160, #AB_ROWS)
+  LpmT3dFrame(f, #P, #V + c)                         ; the wet picture
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, #SH_SIZE, #SH_SIZE)
+  LpmT3dFrame(f + $600, #LP, #LV + c)                ; the map
+  LpmT3dFrustum(@lightFrustum[0], #LP, #LV + c)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  LpmT3dFrame(f + $900, #P, #V + c)                  ; what shines
+  LpmT3dLights(1)
+  LpmT3dAmbient(0.27, 0.30, 0.41)
+  LpmT3dLightPoint(0, lampX[c] * #SQ, lampY[c] * #SQ, lampZ[c] * #SQ, 1.05, 0.82, 0.52, 0.0, 0.0, 0.0, 1.0, 1.0 / (60.0 * #SQ * #SQ))
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f + $300, #P, #V + c)                  ; the court
+  LpmT3dLights(0)
+  LpmT3dFrustum(@frustum[0], #P, #V + c)
+EndProcedure
+
+; What shines once more, over the shade. It is in the depth already, and the RDP draws only what is NEARER than that: so this view lies
+; eight of the depth's 32,768 steps nearer.
+Procedure ShineFrame(c.i)
+  LpmT3dDepthOffset(-8)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  LpmT3dFrame(#FRAMES + c * #SET + $C00, #P, #V + c)
+  LpmT3dDepthOffset(0)
+  LpmT3dFrustum(@shineFrustum[0], #P, #V + c)
+EndProcedure
+
+Procedure Draw(frame.i, ob.i, m.i, *fr)
+  If LpmT3dVisible(*fr, ob, mesh[m])
+    tris = tris + meshTris[m]
+    If LpmT3dDrawObject(rq, frame, ob, mesh[m]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  EndIf
+EndProcedure
+
+; The wet picture: the ground alone, its height and grain as colors. No Z buffer: nothing lies over anything, and what stands on the ground
+; is found by its depth later.
+Procedure DrawWet(c.i, b.i)
+  Protected i.i, h.i
+  LpmRdpAttachTarget(#WET + b * $18000, 160, #AB_ROWS, 32, 160)
+  LpmRdpDepth(#LPM_Z_OFF)
+  h = LpmRdpLoadTexture(#ART + 12288, 64, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)
+  For i = 0 To meshes - 1
+    If meshKind[i] & 16 : Draw(#FRAMES + c * #SET, #OBJECTS + c * #SET, i, @frustum[0]) : EndIf
+  Next
+EndProcedure
+
+; The court from the camera into the picture fb, with the depth b: a sky of eight bands, what shines, then the meshes, one load for each
+; texture (the file has them in that order, walls and ground last: what stands before them is there already and saves their pixels).
+Procedure DrawCourt(c.i, b.i, fb.i)
+  Protected i.i, h.i, on.i = -1, ob.i = #OBJECTS + c * #SET, f.i = #FRAMES + c * #SET
+  LpmRdpAttachTarget(fb, 320, 240, 16, 320)
+  LpmRdpDepth(#LPM_Z_OFF)
+  For i = 0 To 7
+    LpmRdpModeFill(LpmRgb16(8 + i * 3, 10 + i * 4, 32 + i * 8)) : LpmRdpFillRect(0, i * 14, 320, i * 14 + 14)
+  Next
+  LpmRdpModeFill(LpmRgb16(29, 38, 88)) : LpmRdpFillRect(0, 112, 320, #AB_LINES)
+  LpmRdpZBuffer(#ZBUFFER + b * $30000) : LpmRdpZClear()         ; (all 240 lines: the comparison reads a few below the picture)
+  LpmRdpScissor(0, 0, 320, #AB_LINES)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To meshes - 1
+    If meshKind[i] & 32 : Draw(f + $900, ob + ((meshKind[i] >> 3) & 1) * $80, i, @frustum[0]) : EndIf
+  Next
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  For i = 0 To meshes - 1
+    If (meshKind[i] & 289) = 1                       ; (256: the fourth act's, which FoBlack draws)
+      If meshTex[i] <> on
+        on = meshTex[i]
+        h = LpmRdpLoadTexture(#ART + on * 4096, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP_S | #LPM_TEX_WRAP_T)
+        LpmT3dRdpFlush(rq)                           ; the load must be with the RDP before the RSP's triangles
+        If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+      EndIf
+      Draw(f + $300, ob, i, @frustum[0])
+    EndIf
+  Next
+  If foOn : FoBlack(c) : FoBanner(c) : FoText(c) : EndIf
+  LpmT3dTexture(0)
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (#STAMPS + c * #SET + 72) & $1FFFFFFF, 0, 0)
+EndProcedure
+
+; The court from the lantern: depths alone. The RDP writes colors with them, into #UNSEEN.
+Procedure DrawMap(c.i)
+  Protected i.i, n.i = tris
+  LpmRdpAttachTarget(#UNSEEN, #SH_SIZE, #SH_SIZE, 16, #SH_SIZE)
+  If s_fresh[c]
+    LpmRdpZBuffer(#MAP + s_map[c] * $10000) : LpmRdpZClear()
+    LpmRdpMode3D(0, 0, 0)
+    LpmRdpDepth(#LPM_Z_ON)
+    LpmT3dRdpFlush(rq)
+    For i = 0 To meshes - 1
+      If meshKind[i] & 2 : Draw(#FRAMES + c * #SET + $600, #OBJECTS + c * #SET, i, @lightFrustum[0]) : EndIf
+    Next
+    If foOn : FoShadow(c) : EndIf
+  EndIf
+  mapTris = tris - n : tris = n
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (#STAMPS + c * #SET + 80) & $1FFFFFFF, 0, 0)       ; and how much the triangles wrote
+EndProcedure
+
+; The lights' glows, behind whatever stands before them.
+Procedure Glows(c.i)
+  Protected i.i, at.i, h.i, x.i, y.i, w.d, p.i = ?globes - 12, k.i
+  If LpmRdpLoadTexture(#ART + 16384, 32, 32, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmRdpModeOneCycle(1)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmRdpDepth(#LPM_Z_TEST)
+  For i = 0 To #GLOWS - 1
+    at = (c * #GLOWS + i) * 3
+    If glow[at + 2] >= 0
+      w = (32768.0 - glow[at + 2]) / 32768.0 / #CAM_NEAR                ; 1 / the distance, nearly
+      h = 170 : If i : h = 90 : EndIf
+      h = LpmT3dTrunc(w * h) : If h > 60 : h = 60 : EndIf
+      x = glow[at] : y = glow[at + 1]
+      If h > 1 And x + h > 0 And x - h < 320 And y + h > 0 And y - h < #AB_LINES
+        k = glow[at + 2] - Fix(600.0 * w) : If k < 0 : k = 0 : EndIf    ; (before the light's own front)
+        LpmRdpPrimDepth(k)
+        k = $FFE296 : If i : k = PeekL(p + i * 12 + 8) : EndIf
+        LpmRdpPrimColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)
+        LpmRdpTextureRectSub(x - h, y - h, x + h, y + h, 0, 0, 16384 / h, 16384 / h)
+      EndIf
+    EndIf
+  Next
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure
+
+; The lamps' light over set c's picture, what shines, the glows.
+Procedure Lighted(c.i)
+  Protected i.i, ob.i = #OBJECTS + c * #SET, n.i = tris
+  LampLight(c)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To meshes - 1
+    If meshKind[i] & 32 : Draw(#FRAMES + c * #SET + $C00, ob + ((meshKind[i] >> 3) & 1) * $80, i, @shineFrustum[0]) : EndIf
+  Next
+  tris = n
+  LampGlows(c)
+  Glows(c)
+EndProcedure
+
+; The shade over set c's picture, the lamps' light over that, then what shines, and the glows. The picture is the target attached.
+Procedure Shine(c.i, b.i)
+  Protected v.i = s_view[c]
+  If foOn : FoLay(c, b) : EndIf
+  If v = 0 Or v = 1 Or v = 5 : ShPaint(b, 0) : ElseIf v = 4 : ShPaint(b, 160) : EndIf
+  LpmRdpZBuffer(#ZBUFFER + b * $30000)
+  If foOn : FoPaint(c) : FoDarkness(c) : EndIf
+  Lighted(c)
+EndProcedure
+
+DataSection
+; The globes on the four posts: x, z in hundredths of a meter, their glow's color (POSTS in ab_assets.py).
+globes:
+  Data.l 640, -500, $60FFE2, -640, -500, $FF7896, 640, 460, $FFC460, -640, 460, $84AAFF
+EndDataSection

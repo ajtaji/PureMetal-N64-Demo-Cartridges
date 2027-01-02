@@ -1,0 +1,193 @@
+; ======================================================================
+;  ab_walk.n64 - a visitor in every act: the free ground, the step, the way back, the eye (ab_walk.py walks the same on the PC, line by line)
+; ======================================================================
+;  ho_hand.n64 says who has the walk; this is what it asks the acts for. All of the walk is whole numbers: 65,536 is a meter, and a turn.
+;  A heading: 0 looks south, a quarter turn east. THE ACT is that of the tour's last picture (ActOf(hoAt)): while somebody walks or goes back the tour stands, so
+;  nobody leaves an act but with the tour, through its doors. THE TABLE (ab_walk.bin, made by ab_walk.py) at #WALK_AT:
+;    + 0              the tour's 1,640 pictures, 20 bytes each: x, z, .l; heading, height x 8,192, tilt, stick, 1: may be joined, 0, .w
+;    + #WALK_SINES    1,024 sines x 16,384, .w
+;    + #WALK_POINTS   the court's 64 x 64 points, a quarter of a meter apart, then the passage's 32 x 96, an eighth apart, the hall's 32 x 128, a quarter, the fourth act's 32 x 32, a quarter, from the north west: the room there,
+;                     1,024ths of a meter, .w: how far the edge of the free ground is, below 0 off it; and the way, .w: a heading / 2, $8000 + a picture of
+;                     the tour close by, $FFFF none. walkGrounds has each act's numbers
+;  THE STEP (WalkGo). Where it would end the room is asked, between four points. Less than it must be: back along the room's slope, by what is missing. So one
+;  glides along a wall and round a column. The tour goes where the ground is not free; whoever takes the walk there has what room there is, and it
+;  must be a twentieth of a meter more with every picture, until they stand on free ground.
+; ======================================================================
+#WALK_AT = $802D0000 : #WALK_ROOM = $18000 ; the cached view; the file comes in past the cache
+#WALK_BYTES = 98080
+#WALK_SINES = 39200
+#WALK_POINTS = 41248
+#WALK_COLS = 8 : #WALK_ROWS = 12 : #WALK_SHIFT = 16 : #WALK_FIRST = 20 : #WALK_TILT = 24          ; an act's numbers, behind its west and its north (walkGrounds)
+#WALK_TURN = 11 : #WALK_FAST = 96 : #WALK_ASIDE = 4800                ; for each step of the stick behind the dead middle; aside by a button
+#WALK_TURN_MOST = 560                     ; 3 degrees a picture and not more: the reflections' colors follow so far (Look, Resolve)
+#WALK_DEAD = 12                           ; of 80: a worn stick's rest
+#WALK_SETTLE = 3277                       ; a twentieth of a meter
+#EYE_Y = 1.7                              ; a visitor's eye, meters; its tilt goes by the act
+#HO_NEAR = 16384                          ; a quarter of a meter from the tour is on it
+XIncludeFile "ho_hand.n64"
+
+Global wkX.i, wkZ.i, wkTurn.i, wkLeast.i  ; where one stands; the least room that there must be, 0 on free ground
+Global wkWas.i                            ; the buttons of the last step
+Global wkBeside.i, wkStopped.i            ; steps that ended beside something; steps that were none
+Global wkRoom.i, wkOnX.i, wkOnZ.i         ; WalkLook's answers
+Global wkState.i, wkRestY.d, wkRestTilt.d ; the state of the last picture; what is left of the eye's height and tilt when the tour is joined
+
+Procedure.i LoadWalk()
+  Protected n.i = LoadFile(6, #WALK_AT | $20000000, #WALK_ROOM)
+  LpmCacheInvalidateData(#WALK_AT, #WALK_BYTES)
+  ProcedureReturn Bool(n = #WALK_BYTES)
+EndProcedure
+
+; The numbers of the act that is up: west, north of its first point, points a row, rows, how far apart (1 << shift), where they begin, the eye's tilt in degrees.
+Procedure.i WalkGround()
+  ProcedureReturn ?walkGrounds + ActOf(hoAt) * 28
+EndProcedure
+
+; The room at a place, 65,536ths of a meter, and its slope, 16,384ths, between the four points round it. 0: beyond the act's points.
+Procedure.i WalkLook(x.i, z.i)
+  Protected g.i = WalkGround(), p.i, f.i, e.i, a.i, b.i, c.i, d.i, cols.i = PeekL(g + #WALK_COLS), s.i = PeekL(g + #WALK_SHIFT), m.i = (1 << s) - 1
+  x = x - PeekL(g) : z = z - PeekL(g + 4)
+  If x < 0 Or z < 0 Or x >= (cols - 1) << s Or z >= (PeekL(g + #WALK_ROWS) - 1) << s : ProcedureReturn 0 : EndIf
+  p = #WALK_AT + PeekL(g + #WALK_FIRST) + ((z >> s) * cols + (x >> s)) * 4 : f = (x & m) << (14 - s) : e = (z & m) << (14 - s)
+  a = PeekW(p) : b = PeekW(p + 4) : c = PeekW(p + cols * 4) : d = PeekW(p + cols * 4 + 4)
+  wkRoom = ((a * (16384 - f) + b * f) * (16384 - e) + (c * (16384 - f) + d * f) * e) >> 22
+  wkOnX = ((b - a) * (16384 - e) + (d - c) * e) >> (s - 6)
+  wkOnZ = ((c - a) * (16384 - f) + (d - b) * f) >> (s - 6)
+  ProcedureReturn 1
+EndProcedure
+
+; There, or beside what is in the way, and off the free ground a little nearer to it. 0: not at all, and nothing has changed.
+Procedure.i WalkGo(x.i, z.i)
+  Protected k.i, s.i, r.i, want.i = wkLeast + #WALK_SETTLE
+  If want > 0 : want = 0 : EndIf
+  For k = 0 To 4
+    If WalkLook(x, z) = 0 : ProcedureReturn 0 : EndIf
+    If wkRoom >= want Or k = 4 : Break : EndIf
+    If k = 0 And want = 0 : wkBeside = wkBeside + 1 : EndIf
+    s = wkOnX * wkOnX + wkOnZ * wkOnZ : If s < 134217728 : s = 134217728 : EndIf       ; (a slope under 0.7: no long way for a little room)
+    r = (want - wkRoom + 32) * 16384
+    x = x + HoPart(wkOnX, r, s) : z = z + HoPart(wkOnZ, r, s)
+  Next
+  If wkRoom < wkLeast : ProcedureReturn 0 : EndIf
+  wkX = x : wkZ = z : wkLeast = wkRoom : If wkLeast > 0 : wkLeast = 0 : EndIf
+  ProcedureReturn 1
+EndProcedure
+
+; A stick's axis without its dead middle.
+Procedure.i WalkAxis(v.i)
+  v = HoAxis(v)
+  If v > #WALK_DEAD : ProcedureReturn v - #WALK_DEAD : EndIf
+  If v < -#WALK_DEAD : ProcedureReturn v + #WALK_DEAD : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  WHAT THE ACTS SUPPLY TO THE HAND-OVER
+; ----------------------------------------------------------------------
+Procedure.i HoTourLength()
+  ProcedureReturn #TOUR_LENGTH
+EndProcedure
+
+Procedure HoTour(i.i)
+  Protected p.i = #WALK_AT + i * 20
+  hoX = PeekL(p) : hoZ = PeekL(p + 4) : hoTurn = PeekW(p + 8) & $FFFF
+EndProcedure
+
+Procedure.i HoTourWord(i.i)
+  ProcedureReturn PeekW(#WALK_AT + i * 20 + 14) & $FFFF
+EndProcedure
+
+; Not in the other act, not at a door, and not where the tour leaves the free ground within the pictures that joining it takes.
+Procedure.i HoMayJoin(i.i)
+  If ActOf(i) <> ActOf(hoAt) : ProcedureReturn 0 : EndIf
+  ProcedureReturn PeekW(#WALK_AT + i * 20 + 16)
+EndProcedure
+
+Procedure HoWhere()
+  hoX = wkX : hoZ = wkZ : hoTurn = wkTurn
+EndProcedure
+
+Procedure.i HoPut(x.i, z.i, turn.i)
+  If WalkLook(x, z) = 0 : ProcedureReturn 0 : EndIf
+  wkX = x : wkZ = z : wkTurn = turn
+  wkLeast = wkRoom : If wkLeast > 0 : wkLeast = 0 : EndIf
+  wkWas = $FFFF                                      ; the button that takes the walk does nothing else
+  ProcedureReturn 1
+EndProcedure
+
+; The stick walks and turns, C left and C right step aside, A or Z: the next view.
+Procedure HoStep(word.i)
+  Protected x.i = WalkAxis(word >> 8), y.i = WalkAxis(word), b.i = (word >> 16) & $FFFF, a.i = 0, s.i, c.i, k.i
+  If b & ~wkWas & (#LPM_PAD_A | #LPM_PAD_Z) : view = PeekL(?nextView + ActOf(hoAt) * 24 + view * 4) : EndIf
+  wkWas = b : If hoState = #HO_BACK : wkWas = $FFFF : EndIf
+  x = x * #WALK_TURN
+  If x > #WALK_TURN_MOST : x = #WALK_TURN_MOST : EndIf
+  If x < -#WALK_TURN_MOST : x = -#WALK_TURN_MOST : EndIf
+  wkTurn = (wkTurn - x) & 65535
+  k = (wkTurn + 32) >> 6
+  s = PeekW(#WALK_AT + #WALK_SINES + (k & 1023) * 2) : c = PeekW(#WALK_AT + #WALK_SINES + ((k + 256) & 1023) * 2)
+  y = y * #WALK_FAST
+  If b & #LPM_PAD_C_RIGHT : a = #WALK_ASIDE : EndIf
+  If b & #LPM_PAD_C_LEFT : a = a - #WALK_ASIDE : EndIf
+  If wkLeast < 0 : y = y >> 1 : a = a >> 1 : EndIf   ; off the free ground the stick counts half: the ground draws too
+  If WalkGo(wkX + ((y * s - a * c) >> 14), wkZ + ((y * c + a * s) >> 14)) = 0
+    wkStopped = wkStopped + 1
+    WalkGo(wkX, wkZ)
+  EndIf
+EndProcedure
+
+Procedure.i HoWay(x.i, z.i)
+  Protected g.i = WalkGround(), s.i = PeekL(g + #WALK_SHIFT), h.i = 1 << (s - 1), v.i
+  v = ((z - PeekL(g + 4) + h) >> s) * PeekL(g + #WALK_COLS) + ((x - PeekL(g) + h) >> s)
+  v = PeekW(#WALK_AT + PeekL(g + #WALK_FIRST) + v * 4 + 2) & $FFFF
+  If v = $FFFF : ProcedureReturn -2 : EndIf
+  If v < $8000 : ProcedureReturn v * 2 : EndIf
+  HoTour(v - $8000)
+  x = hoX - x : z = hoZ - z
+  If x * x + z * z <= #HO_NEAR * #HO_NEAR : ProcedureReturn -1 : EndIf
+  ProcedureReturn HoHeading(x, z)
+EndProcedure
+
+; In the picture's top line, over everything.
+Procedure HoLine(text.s)
+  LpmTextPrint(small, 20, 8, text)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE EYE
+; ----------------------------------------------------------------------
+; The camera behind HoNext. In the tour it is the tour's own, to the last bit. Else it stands where the walker stands; its height and tilt go to a
+; visitor's by a sixteenth of the rest each picture, and to the tour's own as the rest of the way goes to nothing.
+Procedure Walker()
+  Protected p.i, q.i, f.d, y.d, t.d
+  If hoState = #HO_TOUR
+    Tour(hoAt)
+  Else
+    If wkState = #HO_TOUR : view = 0 : EndIf
+    ex = wkX : ex = ex / 65536.0 : ez = wkZ : ez = ez / 65536.0
+    yaw = wkTurn : yaw = 180.0 - yaw * (360.0 / 65536.0)
+    If hoState = #HO_JOIN
+      p = #WALK_AT + ((hoPhase >> 4) % HoTourLength()) * 20 : q = #WALK_AT + (((hoPhase >> 4) + 1) % HoTourLength()) * 20
+      f = hoPhase & 15 : f = f / 16.0
+      y = PeekW(p + 10) + (PeekW(q + 10) - PeekW(p + 10)) * f : y = y / 8192.0
+      t = PeekW(p + 12) + (PeekW(q + 12) - PeekW(p + 12)) * f : t = t * (360.0 / 65536.0)
+      If wkState <> #HO_JOIN : wkRestY = ey - y : wkRestTilt = pitch - t : EndIf
+      f = hoLeft : f = f / #HO_SHRINK
+      ey = y + wkRestY * f : pitch = t + wkRestTilt * f
+    Else
+      ey = ey + (#EYE_Y - ey) * 0.0625 : t = PeekL(WalkGround() + #WALK_TILT) : pitch = pitch + (t - pitch) * 0.0625
+    EndIf
+  EndIf
+  wkState = hoState
+EndProcedure
+
+DataSection
+; The court: 8 meters west, 6 north, 64 x 64; the passage: 1.9375 west, 5.9375 north, 32 x 96; the hall: 3.9375 west, 15.9375 north, 32 x 128; the fourth act: 1 west, 5 north, 32 x 32. There the eye
+; looks up by 3 degrees: what is to be seen stands high, and 20 rows less of the ground are in the picture.
+walkGrounds:
+  Data.l -524288, -393216, 64, 64, 14, #WALK_POINTS, -6
+  Data.l -126976, -389120, 32, 96, 13, #WALK_POINTS + 16384, -6
+  Data.l -258048, -1044480, 32, 128, 14, #WALK_POINTS + 28672, -6
+  Data.l -65536, -327680, 32, 32, 14, #WALK_POINTS + 45056, 3
+  Data.l -253952, -385024, 32, 60, 14, #WALK_POINTS + 49152, 6
+EndDataSection

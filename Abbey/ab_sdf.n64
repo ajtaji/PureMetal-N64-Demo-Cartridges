@@ -1,0 +1,88 @@
+; ======================================================================
+;  ab_sdf.n64 - 3D signed-distance-field inscriptions in the fourth and fifth acts
+; ======================================================================
+;  CREDIT. Chris Green (Valve), "Improved Alpha-Tested Magnification for Vector Textures and Special Effects", 2007.
+;  Independent implementation for the Nintendo 64's RDP using 64 x 64 I8 4-glyph atlases, bilinear filtering and alpha compare.
+;
+;  THE MEMORY: #SDF_ART ($A0295000, 12 KB, below #PROG = $A02A0000) holds the 64 x 64 I8 distance atlases permanently.
+;  Each run's atlas meshes are built into the caller's mesh arena and stored in sdfMesh[] / sdfAtlas[].
+; ======================================================================
+#SDF_ART = $A0295000 : #SDF_ART_ROOM = $A000
+#SDF_MOST = 16
+
+Global sdfAtlases.i, sdfRuns.i
+Global foSdfFirst.i, foSdfCount.i
+Global Dim sdfMesh.i[#SDF_MOST], Dim sdfAtlas.i[#SDF_MOST]
+Global sdfHi.i, sdfLo.i
+
+; Loads run r's atlas meshes from ab_sdf.bin (already at #SPARE) into [at, top), storing entries at slot..slot+n-1.
+; Returns the number of atlas meshes loaded, or 0 on error.
+Procedure.i LoadSdfRun(r.i, slot.i, at.i, top.i)
+  Protected a.i = #SPARE, i.i, n.i, off.i, ai.i, v.i, t.i, sh.i, m.i, tbl.i
+  If r < 0 Or r >= sdfRuns : ProcedureReturn 0 : EndIf
+  tbl = a + 16 + sdfAtlases * 4096 + r * 16
+  n = PeekL(tbl) : off = PeekL(tbl + 4)
+  If n < 1 Or slot + n > #SDF_MOST : ProcedureReturn 0 : EndIf
+  a = a + off
+  For i = 0 To n - 1
+    ai = PeekL(a) : v = PeekL(a + 4) : t = PeekL(a + 8) : sh = PeekL(a + 12)
+    If ai < 0 Or ai >= sdfAtlases : ProcedureReturn 0 : EndIf
+    m = MakeMesh(at, top, a + 16, v, t, sh) : If m = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+    sdfMesh[slot + i] = m : sdfAtlas[slot + i] = ai
+    a = a + 16 + v * 16 + t * 8
+  Next
+  ProcedureReturn n
+EndProcedure
+
+; Loads ab_sdf.bin's 64 x 64 I8 glyph atlases into #SDF_ART and builds run 0's meshes behind foSheet. 1, or 0.
+Procedure.i LoadSdf(foAt.i, foTop.i)
+  Protected a.i = #SPARE, i.i
+  If LoadFile(#FILE_SDF, a, $10000) = 0 Or PeekL(a) <> $41534446 : ProcedureReturn 0 : EndIf
+  sdfAtlases = PeekL(a + 4) : sdfRuns = PeekL(a + 8)
+  If sdfAtlases < 1 Or sdfAtlases * 4096 > #SDF_ART_ROOM Or sdfRuns < 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To sdfAtlases * 4096 - 4 Step 4 : PokeL(#SDF_ART + i, PeekL(a + 16 + i)) : Next
+  foSdfFirst = 0
+  foSdfCount = LoadSdfRun(0, 0, foAt, foTop)
+  ProcedureReturn Bool(foSdfCount > 0)
+EndProcedure
+
+; Draws sdfMesh[first .. first+count-1] with two alpha-compared chiseled-gold cuts (dark carved outline + burnished gold),
+; tested against the existing Z buffer so closer geometry occludes the inscription without Z-fighting.
+Procedure SdfDrawRun(frame.i, ob.i, first.i, count.i, *fr)
+  Protected i.i, h.i, m.i, any.i = 0
+  For i = first To first + count - 1
+    If LpmT3dVisible(*fr, ob, sdfMesh[i]) : any = 1 : Break : EndIf
+  Next
+  If any = 0 : ProcedureReturn : EndIf
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpAlphaCompare(94)
+  LpmRdpBlender(0)
+  sdfHi = LpmRdpModeWords(0) | #LPM_RDP_PERSP : sdfLo = LpmRdpModeWords(1)
+  LpmRdpOtherModes(sdfHi, sdfLo)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  For i = first To first + count - 1
+    m = sdfMesh[i]
+    If LpmT3dVisible(*fr, ob, m)
+      h = LpmRdpLoadTexture(#SDF_ART + sdfAtlas[i] * 4096, 64, 64, #LPM_TEX_I8)
+      If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+      ; 1. dark chiseled groove (threshold 94)
+      LpmRdpBlendColour(0, 0, 0, 94)
+      LpmRdpPrimColour($20, $16, $0E, 255)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, frame, ob, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+      ; 2. burnished gold leaf (threshold 128)
+      LpmRdpBlendColour(0, 0, 0, 128)
+      LpmRdpPrimColour($F4, $CE, $62, 255)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dDrawObject(rq, frame, ob, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+  Next
+  LpmRdpAlphaCompare(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmT3dTexture(0)
+  LpmT3dRdpFlush(rq)
+EndProcedure

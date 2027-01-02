@@ -1,0 +1,484 @@
+; ======================================================================
+;  ab_hall.n64 - the long hall, the third act: paint far larger than the memory, in the light of sixteen lamps, and a banner
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept as mipmap levels cut into pieces that fit it and loaded
+;  as the view needs them - was demonstrated on real hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made from the public description of the idea. It contains none
+;  of his code, tools or art.
+;
+;  WHAT IT IS. A hall 105 feet long, 26 wide and 13 high. Every wall, the floor and the ceiling are painted from end to end, nothing twice: 17 MB of paint in
+;  8,353 tiles (ab_hall.py), of which a picture takes some hundred. The engine is mt_engine.n64, with the numbers below.
+;
+;  WHAT A PICTURE TAKES, one a step
+;    A  the lamps listed, the slabs near them lit; the banner's steps and its mesh                                       RSP
+;    B  the paint, bright, as it is on the cartridge: first the coarsest tiles in view, without depth, then the chosen    RSP, then RDP
+;    C  the beam and the banner, lit by the three lamps nearest to it
+;    D  ONE DARK LAYER over the paint, thinner where a lamp's light falls: black, #HA_DARK of 255 thick where there is none, gone where it is full
+;    E  the lamps themselves, the lines                                                                                  RDP
+;  Meanwhile the CPU chooses the next picture's tiles (MtChoose), and the cartridge brings the ones it lacks (MtPump).
+;  WHY A DARK LAYER: the tiles have no corners where a light's edge could lie, and another tile size at every step. The layer has its own meshes, slabs of 4 meters
+;  with corners every meter and a third, which never change; the light costs the paint no texture load and no second draw.
+;    what comes out = (1 - A) x paint + A x S x hue,  A = #HA_DARK x (1 - S)      S a corner's strength, hue its color, as AbLight gives them (ab_light.n64rsp)
+;  A slab that no lamp touches is drawn as its edge's corners alone, 10 triangles without colors in place of 18 with them.
+;
+;  THE CACHE LIES OVER THE COURT'S SHADOW AND MIRROR BUFFERS: $A0560000 to $A06D0000, 736 tiles (145 pinned + 591 dynamic); its object blocks lie over the
+;  passage's normals at $A0700000 to $A0718C00. Both are redrawn from scratch when returning to the court or the passage; HaGo clears the court's small pictures.
+;  On coming to the hall the 145 pinned tiles are fetched again (HaOpenPaint), and then, still in the door's dark, the tiles and prefetch zone of its first picture (HaDoor).
+;  THE OTHER MEMORY, all its own: $80360000 the engine's unit meshes, $A0381000 the fourth act's tile blocks (#FO_BLOCKS); $80392000 the slabs, with a grid and with their edge alone, and the beam;
+;    $803B0000 the banner's two meshes; $A03BC000 the lamps' glows, $A03BE000 the banner's object block, to $A03C0000; $A02CB000 the lamps' ways.
+;  The banner is the passage's cloth itself (ab_curtain.n64): on coming in it starts anew (HaCome), and so it does for the passage (HaGo), whose numbers it gets back.
+;  THE LAMPS' LISTS, records and numbers are the court's places (ab_lamps.n64): LampsOf says whose lamps they are.
+; ======================================================================
+#HA_TILES = $A0560000
+#HA_UNITS = $80360000
+#HA_BLOCKS = $A0700000
+#FO_BLOCKS = $A0381000
+#HA_MESHES = $80392000 : #HA_MESHES_END = $803B0000
+#HA_SHEETS = $803B0000
+#HA_GLOWS = $A03BC000
+#HA_BANNER = $A03BE000
+#HA_WAYS = $A02CB000
+#HA_SLABS = 45
+#HA_MESH = #MOST_MESHES - #HA_SLABS       ; a slab's edge among the meshes
+#HA_DARK = 179                            ; the layer's thickness without light, of 255
+#HA_X = 1.5 : #HA_Y = 2.32 : #HA_Z = 7.72 ; the cloth's middle, meters
+#HA_SHEET_NEAR = 4.5                      ; farther than this the banner has half the columns
+#HA_PICTURES = #HALL_PICTURES
+#HA_HOLE = $F83F                          ; a color that no texel of the paint has: where it is left, nothing was drawn (haHoles)
+
+; the engine's numbers: it says what each is
+#MT_SURFACES = 12
+#MT_SLOTS = 736
+#MT_BUDGET = 160
+#MT_CAPS = 1
+#MT_SMOOTH = 1
+#MT_COST_HIGH = 45500                     ; of the whole step's time (HaEnded), not of the CPU's alone
+#MT_COST_LOW = 41000
+#MT_FALL = 6
+#MT_FETCH = 32
+#MT_UNIT_MOST = 32
+#MT_SHIFT = 7
+XIncludeFile "mt_engine.n64"
+
+Global foDark.i
+Global foMeshes.i                         ; the court's meshes and the fourth act's (ab_four.n64): the hall's lie behind them
+Global haFirst.i, haBeam.i, haGlow.i, haAt.i, haHoles.i
+Global haShow.i                           ; 1: the show moves the hall (Prepare); 0: it goes its tour alone (HaPrepare)
+Global haDoorUs.i, haDoorTiles.i, haDoorOk.i = 1     ; the door's work: how long, the tiles fetched beside the pinned ones; 0: a door gave up
+Global Dim haSheet.i[2], Dim haSheets.i[3], Dim haSeen.i[3], Dim haDraw.i[3 * #HA_SLABS], Dim haDraws.i[3], Dim haTouched.i[#HA_SLABS]
+Global Dim haFrustum.l[48]
+Global haTiles.i, haNew.i, haCoarser.i, haAuto.i, haPaintUs.i, haLightUs.i, haClothUs.i     ; of the picture drawn last; of the step that has ended
+
+; The step's tiles at most.
+#HA_CAP = 156
+#HA_AUTO = 640                            ; the automatic bias in the door, 256 is 1
+Procedure HaCap(n.i)
+  mt_cap = n : mt_full = n * 14 / 16 : mt_easy = n * 12 / 16
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  LOADING
+; ----------------------------------------------------------------------
+; Whose lamps move: 0 the court's, 2 the hall's. Nothing of the RSP's may be under way.
+Procedure LampsOf(act_.i)
+  Protected i.i
+  lampWays = #LAMP_AT : litFirst = 0 : litLast = courtLits - 1 : litAhead = 0 : glowMesh = courtGlow
+  If act_ = 2 : lampWays = #HA_WAYS : litFirst = haFirst : litLast = haFirst + #HA_SLABS - 1 : glowMesh = haGlow : EndIf
+  For i = 0 To #LAMPS - 1 : flyR[i] = PeekW(lampWays + (i >> 3) * 320 + (i & 7) * 2 + 240) : Next
+EndProcedure
+
+; The paint opened, its cache empty but for the coarsest tiles, which are fetched: 290 KB. Nothing of the RSP's may be under way. 1, or 0.
+Procedure.i HaOpenPaint()
+  Protected i.i, p.i = ?haPlaces
+  If MtOpen(FileAt(10), #HA_TILES, #HA_BLOCKS, #HA_UNITS) = 0 Or mt_count <> 11 : ProcedureReturn 0 : EndIf
+  For i = 0 To mt_count - 1
+    MtPlace(i, PeekL(p), PeekL(p + 4), PeekL(p + 8), PeekL(p + 12), PeekL(p + 16), PeekL(p + 20), PeekL(p + 24), PeekL(p + 28), PeekL(p + 32)) : p = p + 36
+  Next
+  ; Prioritize the board of small print (10) and north wall (8) ahead of side walls, floor, ceiling and south wall
+  mt_order[0] = 10 : mt_order[1] = 8 : mt_order[2] = 0 : mt_order[3] = 1 : mt_order[4] = 2 : mt_order[5] = 3
+  mt_order[6] = 4 : mt_order[7] = 5 : mt_order[8] = 6 : mt_order[9] = 7 : mt_order[10] = 9
+  HaCap(#HA_CAP) : mt_most = #MT_SLOTS
+  ProcedureReturn MtPin()
+EndProcedure
+
+; The hall's file (ab_hall.py) into meshes, the paint's head read, its coarsest tiles fetched, the banner's two meshes. 1, or 0.
+Procedure.i LoadHall()
+  Protected f.i = #HA_TILES, a.i, i.i, k.i, v.i, t.i, m.i, at.i = #HA_MESHES
+  If LoadFile(9, f, $20000) = 0 Or PeekL(f + 640) <> #HA_SLABS Or PeekL(f + 644) <> 1 : ProcedureReturn 0 : EndIf
+  For i = 0 To 636 Step 4 : PokeL(#HA_WAYS + i, PeekL(f + i)) : Next
+  haFirst = lits
+  If lits + #HA_SLABS > #MOST_LIT Or foMeshes > #HA_MESH : ProcedureReturn 0 : EndIf
+  a = f + 656
+  For i = 0 To #HA_SLABS * 2                         ; a slab's grid, its edge, ... the beam
+    v = PeekL(a + 4) : t = PeekL(a + 8)
+    m = MakeMesh(at, #HA_MESHES_END, a + 16, v, t, 2) : If m = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15 : a = a + 16 + v * 16 + t * 8
+    k = i >> 1
+    If i = #HA_SLABS * 2
+      haBeam = m
+    ElseIf i & 1
+      mesh[#HA_MESH + k] = m : meshKind[#HA_MESH + k] = 0
+    Else
+      litMesh[haFirst + k] = m : litFrom[haFirst + k] = #HA_MESH + k : BoxLit(haFirst + k, 2)
+    EndIf
+  Next
+  haGlow = MakeGlows(#HA_GLOWS, 4608) : If haGlow = 0 : ProcedureReturn 0 : EndIf
+  For k = 0 To 1
+    haSheet[k] = CuSheet(#HA_SHEETS + k * $6000, $6000, k + 1, #CU_H) : If haSheet[k] = 0 : ProcedureReturn 0 : EndIf
+  Next
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, #HA_X * #SQ, #HA_Y * #SQ, #HA_Z * #SQ) : LpmT3dObject(#HA_BANNER, #M)
+  ProcedureReturn HaOpenPaint()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE NEXT PICTURE'S NUMBERS
+; ----------------------------------------------------------------------
+; Set c's view from the camera (ex .. pitch), and its frustum.
+Procedure HaLook(c.i)
+  Protected cp.d, dx.d, dy.d, dz.d, v.i = #V + c
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(v, ex * #SQ, ey * #SQ, ez * #SQ, (ex + dx) * #SQ, (ey + dy) * #SQ, (ez + dz) * #SQ, 0.0, 1.0, 0.0)
+  LpmT3dFrustum(@haFrustum[0], #P, v)
+EndProcedure
+
+; Set c from the camera (ex .. pitch) and the clock: its view, its tiles, its lamps and slabs, its banner. Its tiles go to the engine's own lists, one picture's
+; at a time: so this comes behind the draws of the picture before.
+Procedure HaMake(c.i)
+  Protected u.i = #CU_NUMBERS + c * $200, i.i, n.i, d.i = c * #HA_SLABS
+  HaLook(c)
+  s_view[c] = view
+  MtChoose(ex * #SQ, ey * #SQ, ez * #SQ, @haFrustum[0], #CAM_F, Bool(view = 2))
+  MtPump()
+  LpmT3dIdentity(#M) : LpmT3dObject(#OBJECTS + c * #SET, #M)
+  Pick(c)
+  n = 0
+  If picks[c] >= 0                                   ; the slabs in view that no lamp touches
+    For i = 0 To #HA_SLABS - 1 : haTouched[i] = 0 : Next
+    For i = 0 To picks[c] - 1 : haTouched[picked[c * #MOST_LIT + i] - haFirst] = 1 : Next
+    For i = 0 To #HA_SLABS - 1
+      If haTouched[i] = 0
+        If LpmT3dVisible(@haFrustum[0], #OBJECTS + c * #SET, mesh[#HA_MESH + i]) : haDraw[d + n] = i : n = n + 1 : EndIf
+      EndIf
+    Next
+  EndIf
+  haDraws[c] = n
+  MtPump()
+  haSeen[c] = LpmT3dFrustumBox(@haFrustum[0], ?haBannerBox)
+  i = 0 : If (ez - #HA_Z) * (ez - #HA_Z) + (ex - #HA_X) * (ex - #HA_X) > #HA_SHEET_NEAR * #HA_SHEET_NEAR : i = 1 : EndIf
+  haSheets[c] = haSheet[i]
+  CuWind(c)
+  PokeL(u + 84, (haSheet[i] & $1FFFFFFF) + 80)       ; the mesh that is woven
+  PokeW(u + 90, 255) : PokeW(u + 92, 0)              ; its colors white, where the passage needs the normals: the library multiplies the light by them
+EndProcedure
+
+; In a door's dark: the tiles of the picture that the camera (ex ..) and haFrustum have, plus their prefetch zone, fetched, all of them.
+; The CPU and the cartridge alone; nothing of the RSP's may be under way. 1, or 0 when it gave up.
+Procedure.i HaFetch(bias.i, auto_.i)
+  Protected n.i, seen.i, before.i
+  mt_bias = bias : mt_cost = (#MT_COST_HIGH + #MT_COST_LOW) / 2 : mt_hold = 0
+  Repeat
+    mt_auto = auto_ : before = mt_all_loads
+    MtChoose(ex * #SQ, ey * #SQ, ez * #SQ, @haFrustum[0], #CAM_F, 0)
+    If mt_misses = 0 And mt_prefs = 0 : Break : EndIf
+    Repeat
+      seen = LpmIrqSeen(#LPM_WAKE_PI)
+      MtPump()
+      If mt_wants = 0 And mt_prefs = 0 And mt_fly_in = mt_fly_out : Break : EndIf
+      LpmIrqSleep(#LPM_WAKE_PI, seen, #LPM_WAIT_TICK, 0, 0)
+    ForEver
+    If mt_misses = 0 And mt_all_loads = before : Break : EndIf
+    n = n + 1
+  Until n = 20
+  mt_auto = auto_ : mt_hold = 0
+  ProcedureReturn Bool(mt_misses = 0)
+EndProcedure
+
+; The tiles of the hall's picture i.
+Procedure.i HaDoor(i.i)
+  HaTour(i) : HaLook(0)
+  ProcedureReturn HaFetch(256, #HA_AUTO)
+EndProcedure
+
+; The automatic bias goes by the last step's time; behind a door that was another act's.
+Procedure HaCost()
+  If wholeAct = 2 : mt_cost = wholeUs : EndIf
+EndProcedure
+
+; THE SHOW'S TWO DOORS OF THE HALL. Everything rests, and the black picture stays on the screen meanwhile.
+; The hall comes: its lamps, the cloth hung anew, the cache over the passage's normals. What the RDP's texture memory holds under those addresses is forgotten.
+Procedure.i HaCome()
+  LpmRspqWait(LpmRspqFence())
+  LampsOf(2)
+  paPasses = #CU_PASSES : paEasy = 0
+  CuStart()
+  LpmRdpTmemReset()
+  ProcedureReturn HaOpenPaint()
+EndProcedure
+
+; The hall goes: no tile is on its way any more; the court's small pictures cleared (the tile cache lay over them); the court's lamps, the passage's numbers of the cloth, and the cloth hung anew.
+Procedure HaGo()
+  Protected c.i, k.i
+  LpmRspqWait(LpmRspqFence())
+  mt_wants = 0 : mt_prefs = 0
+  While mt_fly_out < mt_fly_in : MtPump() : Wend
+  For k = #SMALL To #SMALL + 3 * #SMALL_ROOM - 8 Step 8 : PokeQ(k, 0) : Next
+  LampsOf(0)
+  For c = 0 To 2 : CuNumbers(c) : Next
+  CuStart()
+  LpmRdpTmemReset()
+EndProcedure
+
+; The door into the hall at its picture i, for which set c is meant.
+Procedure HaEnter(i.i, c.i)
+  Protected t.i = LpmCpuCount(), n.i
+  If HaCome() = 0 : haDoorOk = 0 : EndIf
+  n = mt_all_loads
+  If HaDoor(i) = 0 : haDoorOk = 0 : EndIf
+  haDoorTiles = mt_all_loads - n
+  HaMake(c)
+  haDoorUs = Us(LpmCpuCount() - t)
+EndProcedure
+
+; The next picture made ready.
+Procedure HaPrepare()
+  Protected c.i = made % 3, t.i = LpmCpuCount()
+  LpmRspqWait(fence[c])
+  waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+  If still = 0
+    haAt = haAt + 1 : HaTour(haAt) : now = now + 1
+    mt_cost = wholeUs
+  EndIf
+  HaMake(c)
+  made = made + 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PICTURE
+; ----------------------------------------------------------------------
+; As NextBuffer, and the cartridge has its work meanwhile.
+Procedure.i HaBuffer(show.i)
+  Protected fb.i, seen.i
+  Repeat
+    seen = LpmIrqSeen(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI)
+    MtPump()
+    If LpmRdpFramesDone() >= sent
+      If show = 0 : ProcedureReturn 0 : EndIf
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    LpmIrqSleep(#LPM_WAKE_DP | #LPM_WAKE_PI | #LPM_WAKE_VI, seen, #LPM_WAIT_TICK, 0, 0)
+  ForEver
+EndProcedure
+
+; The three lamps nearest to the banner as its lights, mirror 1: seen in the cloth's plane. THE CLOTH'S NORMALS POINT TO ITS FRONT, and its back is the same triangles:
+; from the north a light behind the cloth as one sees it must count as one before it, so the lights change sides.
+; A light goes out as its lamp comes to be as far off as the fourth one: so nothing jumps when the two change places. Full from 7 tenths of that distance on.
+Procedure HaLights(mirror.i)
+  Protected i.i, k.i, d.i, least.i, best.i, used.i, p.i, z.d, s.d, x.i = LpmT3dTrunc(#HA_X * 256.0), y.i = LpmT3dTrunc(#HA_Y * 256.0), w.i = LpmT3dTrunc(#HA_Z * 256.0)
+  Protected Dim near.i[4], Dim far.d[4]
+  LpmT3dLights(3)
+  LpmT3dAmbient(0.26, 0.25, 0.30)
+  For k = 0 To 3
+    least = $7FFFFFFF
+    For i = 0 To #LAMPS - 1
+      If (used >> i) & 1 : Continue : EndIf
+      d = (flyX[i] - x) * (flyX[i] - x) + (flyY[i] - y) * (flyY[i] - y) + (flyZ[i] - w) * (flyZ[i] - w)
+      If d < least : least = d : best = i : EndIf
+    Next
+    used = used | (1 << best) : near[k] = best : far[k] = least + 1
+  Next
+  For k = 0 To 2
+    i = near[k] : p = lampWays + (i >> 3) * 320 + (i & 7) * 2 + 256
+    z = flyZ[i] : z = z / 256.0 : If mirror : z = 2.0 * #HA_Z - z : EndIf
+    s = 2.0 * (1.0 - far[k] / far[3]) : If s > 1.0 : s = 1.0 : EndIf
+    s = s * (1.4 / 32768.0)
+    LpmT3dLightPoint(k, flyX[i] * (#SQ / 256.0), flyY[i] * (#SQ / 256.0), z * #SQ, PeekW(p) * s, PeekW(p + 16) * s, PeekW(p + 32) * s, 0.0, 0.0, 0.0, 1.0, 1.0 / 32768.0)      ; (half at 5.7 meters: the library's fastest)
+  Next
+EndProcedure
+
+; The five frame blocks of set c: + 0 the paint, + $300 the banner, + $600 the slabs without light, + $900 the beam, + $C00 the slabs with light and the glows.
+Procedure HaFrames(c.i)
+  Protected f.i = #FRAMES + c * #SET
+  LpmT3dLights(0)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  LpmT3dFlags(#T3D_F_Z)
+  LpmT3dFrame(f, #P, #V + c)
+  LpmT3dDepthOffset(-8)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f + $600, #P, #V + c)
+  LpmT3dDepthOffset(0)
+  If haSeen[c]
+    HaLights(Bool(ez < #HA_Z))
+    LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT)
+    LpmT3dFrame(f + $300, #P, #V + c)
+    HaLights(0)
+    LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK)
+    LpmT3dFrame(f + $900, #P, #V + c)
+    LpmT3dLights(0)
+  EndIf
+  ShineFrame(c)
+EndProcedure
+
+Procedure HaDrawOne(frame.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, frame, ob, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; B: the paint for surfaces [s_lo, s_hi]. In the view of the levels each has its color.
+Procedure HaPaintPart(c.i, s_lo.i, s_hi.i, ground_z.i)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  MtDrawRange(rq, #FRAMES + c * #SET, Bool(s_view[c] = 1), s_lo, s_hi, ground_z)
+  drawErrs = drawErrs + mt_refused : mt_refused = 0
+EndProcedure
+
+; C: the beam and the banner: a picture between two colors, x the light.
+Procedure HaCloth(c.i)
+  Protected k.i, h.i, f.i = #FRAMES + c * #SET
+  If haSeen[c] = 0 : ProcedureReturn : EndIf
+  LpmT3dTexture(0)
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+  LpmRdpCombiner2(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpDepth(#LPM_Z_ON)
+  For k = 0 To 1
+    If k
+      LpmRdpPrimColour($F0, $D0, $8C, 255) : LpmRdpEnvColour($C0, $3C, $4C, 255)
+      h = LpmRdpLoadTextures(@paRecs[0] + #PA_PICTURES * 5 * #PA_REC, 1)
+    Else
+      LpmRdpPrimColour($B4, $82, $50, 255) : LpmRdpEnvColour($2C, $1A, $10, 255)
+      h = LpmRdpLoadTextures(@paRecs[0] + (#PT_DOOR * 5 + 3) * #PA_REC, 1)
+    EndIf
+    LpmT3dRdpFlush(rq)
+    If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+    If k : HaDrawOne(f + $300, #HA_BANNER, haSheets[c]) : Else : HaDrawOne(f + $900, #OBJECTS + c * #SET, haBeam) : EndIf
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+
+; D: the dark layer drawn with Z_OFF right over its own paint, before the cloth: zero Z-fighting against the tiles on floor, walls or board.
+; boardOnly 0: the 44 slabs of the hall box (0 .. 43); 1: the board of small print (slab 44).
+Procedure HaDarknessPart(c.i, boardOnly.i)
+  Protected i.i, k.i, f.i = #FRAMES + c * #SET, ob.i = #OBJECTS + c * #SET
+  If picks[c] < 0 : ProcedureReturn : EndIf
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 1)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpPrimColour(0, 0, 0, #HA_DARK)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To haDraws[c] - 1
+    k = haDraw[c * #HA_SLABS + i]
+    If Bool(k = 44) = boardOnly : HaDrawOne(f + $600, ob, mesh[#HA_MESH + k]) : EndIf
+  Next
+  LpmRdpCombiner(#LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_SHADE_ALPHA, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_SHADE, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To picks[c] - 1
+    k = picked[c * #MOST_LIT + i]
+    If Bool(k - haFirst = 44) = boardOnly : HaDrawOne(f + $C00, ob, litMesh[k]) : EndIf
+  Next
+EndProcedure
+
+; A's lamps: as LampWork, without taking triangles out: where no light is, the dark must be drawn.
+Procedure HaLampWork(c.i)
+  Protected b.i = (#LAMP_NUMBERS + c * #SET) & $1FFFFFFF, s.i = (#LAMP_SUMS + c * #SET) & $1FFFFFFF
+  If picks[c] < 0 : ProcedureReturn : EndIf
+  LampLists(b)
+  LpmRspqCmd7(rq, #AB_CMD_LIGHT, b, #LAMP_RECORDS & $1FFFFFFF, #LAMPS, #LAMP_LISTS & $1FFFFFFF, (#LAMP_JOBS + c * #SET) & $1FFFFFFF, s + 32, 0)
+EndProcedure
+
+; The lines, in the black bar under the picture.
+Procedure HaLines(c.i)
+  Protected s.s
+  LpmT3dTexture(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpScissor(0, 0, 320, 240)
+  Darken(0, #AB_LINES, s_dark[c])
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpFillRect(0, #AB_LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  HoShow()
+  Select s_view[c]
+    Case 0 : s = "^1Mega textures in lamplight^0"
+    Case 1 : s = "^1Each level its color^0"
+    Case 2 : s = "^1The coarsest paint alone^0"
+    Case 3 : s = "^1The paint alone^0"
+  EndSelect
+  LpmTextPrint(small, 20, 215, s + "  " + Tenth((LpmDisplayFps100() + 5) / 10) + " fps  late " + Str(late))
+  LpmTextPrint(small, 20, 226, "CPU " + Tenth(cpuUs / 100) + "  all " + Tenth(wholeUs / 100) + " ms  tiles " + Str(haTiles) + "  new " + Str(haNew) + "  bias " + Tenth(haAuto * 10 / 256))
+EndProcedure
+
+; One picture, and, more 1, the next one's numbers. alone 1: every part is waited for before the next begins, for comparison.
+; The RDP reports one end.
+Procedure HaPicture(more.i, alone.i)
+  Protected c.i = picture % 3, b.i = picture & 1, fb.i = HaBuffer(1), a.i
+  If still : CuBack() : EndIf                        ; (the RSP rests)
+  startAt = LpmCpuCount() : waited = 0
+  startClock = PeekL(#CLOCK) & $FFFFFF : drawnBase = drawn
+  Buffers()
+  If haShow : HoAsk() : EndIf                        ; the controller: Prepare takes its answer, later in this step
+  s_fb[c] = fb
+  haTiles = mt_nodes : haCoarser = mt_misses : haAuto = mt_auto
+  LpmRdpAttach(fb)
+  HaFrames(c)
+  HaLampWork(c) : If alone : WaitRsp() : EndIf
+  CuSend(c) : If alone : WaitRsp() : EndIf
+  LpmRdpZBuffer(#ZBUFFER + b * $30000) : LpmRdpZClear()
+  If haHoles : LpmRdpDepth(#LPM_Z_OFF) : LpmRdpModeFill(#HA_HOLE) : LpmRdpFillRect(0, 0, 320, #AB_LINES) : EndIf
+  LpmRdpScissor(0, 0, 320, #AB_LINES)
+  HaPaintPart(c, 0, 9, 0) : If alone : LpmT3dRdpFlush(rq) : WaitRsp() : EndIf
+  HaDarknessPart(c, 0) : If alone : LpmT3dRdpFlush(rq) : WaitRsp() : EndIf
+  HaPaintPart(c, 10, 10, -1) : If alone : LpmT3dRdpFlush(rq) : WaitRsp() : EndIf
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (#STAMPS + c * #SET + 72) & $1FFFFFFF, 0, 0)
+  HaDarknessPart(c, 1) : If alone : LpmT3dRdpFlush(rq) : WaitRsp() : EndIf
+  If s_view[c] <> 3 : HaCloth(c) : If alone : LpmT3dRdpFlush(rq) : WaitRsp() : EndIf : EndIf
+  LampGlows(c)
+  HaLines(c)
+  a = LpmCpuCount()
+  LpmT3dRdpFlush(rq)
+  waited = waited + ((LpmCpuCount() - a) & $FFFFFFFF)
+  LpmRspqCmd(rq, #AB_CMD_STAMP, (#STAMPS + c * #SET + 88) & $1FFFFFFF, 0, 0)                   ; and how much the whole step wrote
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[c] = LpmRspqFence()
+  picture = picture + 1
+  haNew = mt_loads
+  If more : If haShow : Prepare() : Else : HaPrepare() : EndIf : EndIf
+  cpuDone = LpmCpuCount()
+  ends = 1
+EndProcedure
+
+; The step that has ended (the RDP rests): its times.
+Procedure HaEnded()
+  Protected n.i, c.i = (picture + 2) % 3, s.i = #LAMP_SUMS + c * #SET
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt) : wholeAct = 2
+  n = Us(drawnAt - startAt) : If n > wholeUs : wholeUs = n : EndIf
+  If drawn - drawnBase <> ends : phaseErrs = phaseErrs + 1 : EndIf
+  haPaintUs = Clocks(startClock, PeekL(#STAMPS + c * #SET + 72))
+  haLightUs = 0 : If picks[c] >= 0 : haLightUs = Clocks(PeekL(s + 24), PeekL(s + 60)) : EndIf
+  n = #CU_CLOCKS + c * $20 : haClothUs = Clocks(PeekL(n), PeekL(n + #CU_STEPS * 8 + 4))
+  n = (PeekL(#STAMPS + c * #SET + 92) & $FFFFFF) - (#LISTS & $FFFFFF)
+  If n > t_wrote : t_wrote = n : EndIf
+EndProcedure
+
+DataSection
+; Where each surface stands (ab_count.py, SURFACES), in 32nds of a meter from the hall's middle on the floor: the corner of its first tile, the way of U, the way of V.
+haPlaces:
+  Data.l -128, 128, 512, 0, 0, -1, 0, -1, 0           ; the west wall's south half
+  Data.l -128, 128, 0, 0, 0, -1, 0, -1, 0             ; ... north half
+  Data.l 128, 128, -512, 0, 0, 1, 0, -1, 0            ; the east wall's north half
+  Data.l 128, 128, 0, 0, 0, 1, 0, -1, 0               ; ... south half
+  Data.l -128, 0, -512, 1, 0, 0, 0, 0, 1              ; the floor's north half
+  Data.l -128, 0, 0, 1, 0, 0, 0, 0, 1                 ; ... south half
+  Data.l -128, 128, 512, 1, 0, 0, 0, 0, -1            ; the ceiling's south half
+  Data.l -128, 128, 0, 1, 0, 0, 0, 0, -1              ; ... north half
+  Data.l -128, 128, -512, 1, 0, 0, 0, -1, 0           ; the north wall
+  Data.l 128, 128, 512, -1, 0, 0, 0, -1, 0            ; the south wall
+  Data.l -32, 80, -508, 1, 0, 0, 0, -1, 0             ; the board of small print
+; What the beam and the banner may reach, in the same units: least x y z, most x y z. The beam goes from wall to wall.
+haBannerBox:
+  Data.l -128, 22, 225, 128, 128, 269
+EndDataSection

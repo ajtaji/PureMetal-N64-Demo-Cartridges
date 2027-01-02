@@ -1,0 +1,28 @@
+; ======================================================================
+;  ab_ids.pmi - the numbers the program and its RSP program share
+; ======================================================================
+; The queue's commands: 0 - 3 are the kernel's, 96 - 127 the 3D pipeline's. THE COMMAND'S NUMBER IS ITS SEGMENT'S + 32,
+; + 48 for the second procedure of a segment (ab_prog.n64rsp, RspqCommand): a technique more costs no resident code.
+#AB_CMD_STAMP = 32                ; the RCP's clock and DPC_END to the 8 bytes at RspqArg 0
+; The code segments. The 3D pipeline has 4 - 9, 11 and 13; without the audio mixer 1, 2, 3, 10, 12, 14 and 15 are free.
+#AB_SEG_DEPTH = 1                 ; and the lamps' light
+#AB_SEG_MARCH = 2                 ; and the resolve
+#AB_SEG_PIXEL = 3                 ; the passage's light
+#AB_SEG_COMPARE = 10
+#AB_SEG_BLUR = 12                 ; and the curtain's mesh
+#AB_SEG_LISTS = 14
+#AB_SEG_TRIS = 15                 ; and the curtain's step
+#AB_CMD_DEPTH = 33                ; ab_mirror.n64rsp: the Z buffer into the half-size picture of 1 / distance, the floor marked in it
+#AB_CMD_MARCH = 34                ; the mirrored rays through it
+#AB_CMD_RESOLVE = 50              ; what they hit, its colour and how strong
+#AB_CMD_PIXEL = 35                ; ab_pixel.n64rsp: the passage lit pixel by pixel
+#AB_CMD_COMPARE = 42              ; ab_shadow.n64rsp: the picture's depths against the lantern's
+#AB_CMD_BLUR = 44                 ; the answers softened
+#AB_CMD_WEAVE = 60                ; ab_cloth.n64rsp: the curtain's points become its mesh, its normals the mesh's colors
+#AB_CMD_LISTS = 46                ; ab_lists.n64rsp: the lamps moved, the tiles' lists of them made
+#AB_CMD_LIGHT = 49                ; ab_light.n64rsp: the vertices near them lit from those lists
+#AB_CMD_TRIS = 47                 ; ab_tris.n64rsp: the triangles without that light taken out
+#AB_CMD_STEP = 63                 ; ab_cloth.n64rsp: the curtain's points a 60th of a second on
+#AB_LINES = 216                   ; the picture's lines; the 24 below them are the text's
+#AB_ROWS = 108                    ; the half-size picture's rows
+#AB_ROWS_LAST = 107

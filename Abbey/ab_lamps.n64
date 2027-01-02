@@ -1,0 +1,221 @@
+; ======================================================================
+;  ab_lamps.n64 - the small colored lamps: Forward+, their light laid over the shade
+; ======================================================================
+;  Sixteen lamps: four in the globes on the posts, twelve that fly. The RSP moves them, cuts the picture into tiles of 16 x 16 and lists for
+;  each the lamps that can reach what is seen there (ab_lists.n64rsp); then it lights the vertices near them, each from its own tile's list
+;  (ab_light.n64rsp) and takes their triangles without light out (ab_tris.n64rsp); then the 3D pipeline draws again, over the shaded court, those triangles of theirs that have light.
+;  WHY OVER THE SHADE, NOT INTO THE COURT'S COLORS: the shade is the lack of the lantern's light. Lamps do not go out where the lantern
+;  throws a shadow; laid over it they light the shadow too.
+;  WHAT THE CPU DOES: it moves the lamps as well, in the RSP's own steps, to know which meshes one of them touches (Pick). Only those
+;  that are in view are lit and drawn again: some fifteen of 43.
+;  WHY THE SAME TRIANGLES: a mesh of this kind is the court's own, a second time (LoadCourt), drawn through the same camera eight of the
+;  depth's steps nearer, as what shines is (ShineFrame). So every pixel passes the depth test against itself.
+;  WHEN: lists and light right behind the softened shade (LampWork), while the RDP still draws the next picture's court: they need nothing of it.
+;  Their triangles then follow while the RDP lays the shade (LampLight).
+;
+;  THE MEMORY, from #LAMP_AT: + 0 the lamps' ways, 640 bytes, and the numbers that stay, 176; + $800 the records, 256; + $A00 the tiles'
+;  counts, 480; + $1000 the lists, 300 x 16; + $3000 the glows' mesh. In each set: #LAMP_NUMBERS 176 bytes, #LAMP_JOBS what is to be
+;  lit, 16 bytes a mesh, #LAMP_SUMS what the three commands say of themselves, 32, 32 and 16 bytes.
+; ======================================================================
+#LAMPS = 16
+#LAMP_AT = $A02C0000
+#LAMP_RECORDS = $A02C0800
+#LAMP_COUNTS = $A02C0A00
+#LAMP_LISTS = $A02C1000
+#LAMP_GLOWS = $A02C3000 : #LAMP_GLOWS_ROOM = 4096
+#LAMP_END = $A02C4000
+#LAMP_NUMBERS = $A0284000                 ; + the set
+#LAMP_JOBS = $A0284100
+#LAMP_WRONG = $A0284600                   ; (the must-fail form's second copy of the numbers)
+#LAMP_SUMS = $A0284800
+#LAMP_BEHIND = 2406                       ; 9.4 meters: a mesh wholly south of it is the south wall
+#MOST_LIT = 96                            ; meshes the lamps' light falls on, the court's and the hall's (ab_hall.n64); a set lights no more than 80
+
+Global lits.i, litAt.i, litEnd.i, glowMesh.i, Dim litMesh.i[#MOST_LIT], Dim litFrom.i[#MOST_LIT]
+Global Dim litBox.i[#MOST_LIT * 6]        ; each one's box, 256ths of a meter: least x y z, most x y z
+Global Dim flyX.i[#LAMPS], Dim flyY.i[#LAMPS], Dim flyZ.i[#LAMPS], Dim flyR.i[#LAMPS]
+Global Dim picked.i[3 * #MOST_LIT], Dim picks.i[3], Dim pickFrustum.l[48]
+; picks: how many meshes of a set are lit; -1: its view has no lamps
+Global courtLits.i                        ; of them the court's own: behind them the fourth act's (ab_four.n64), then the hall's
+Global lampWays.i = #LAMP_AT, litFirst.i, litLast.i = -1, courtGlow.i      ; whose lamps move and whose meshes they light: the court's, until LampsOf (ab_hall.n64) says another's
+Global litAhead.i, litShift.i              ; so many more meshes, from litShift - litAhead on, that come before the others: dark layers, whose triangles all stay (ab_four.n64)
+Global Dim darks.i[3]                     ; how many of a set's lit meshes are such
+Global lampLong.i, lampLeft.i             ; the longest list and the lamps left out of one, over the pictures counted
+
+; The product of two fractions as the RSP rounds it, 32,768 is 1.
+Procedure.i Part(a.i, b.i)
+  ProcedureReturn (a * b * 2 + $8000) >> 16
+EndProcedure
+
+; Lamp i on axis k (0 x, 1 y, 2 z) at the court's clock t, 256ths of a meter: ab_lists.n64rsp's steps.
+Procedure.i LampPlace(i.i, k.i, t.i)
+  Protected p.i = lampWays + (i >> 3) * 320 + (i & 7) * 2 + k * 16, x.i, a.i
+  x = (PeekW(p + 96) + PeekW(p + 144) * t) & $FFFF : If x > 32767 : x = x - 65536 : EndIf
+  a = x : If a < 0 : a = -a : EndIf
+  If a > 32767 : a = 32767 : EndIf
+  x = Part(x, 32767 - a) * 4
+  If x > 32767 : x = 32767 : EndIf
+  If x < -32768 : x = -32768 : EndIf
+  ProcedureReturn PeekW(p) + Part(PeekW(p + 48), x)
+EndProcedure
+
+; The glows' mesh: 16 squares, whose places and colors the RSP writes. It is made as large as the place they fly in, far 256ths of a meter to each side,
+; because the pipeline takes the precision of a texture from a mesh's bounds. It, at at, or 0.
+Procedure.i MakeGlows(at.i, far.i)
+  Protected i.i, a.i
+  If LpmMeshBegin(at, #LAMP_GLOWS_ROOM, 3) = 0 : ProcedureReturn 0 : EndIf
+  For i = 1 To #LAMPS
+    a = LpmMeshVertex(-far, 0, far, 0, 0, 0, $FFFFFF, 0, 1024)
+    LpmMeshVertex(far, 0, far, 0, 0, 0, $FFFFFF, 1024, 1024)
+    LpmMeshVertex(far, 1024, -far, 0, 0, 0, $FFFFFF, 1024, 0)
+    If LpmMeshVertex(-far, 1024, -far, 0, 0, 0, $FFFFFF, 0, 0) < 0 : ProcedureReturn 0 : EndIf
+    LpmMeshQuad(a, a + 1, a + 2, a + 3)
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; The box of lit mesh i, whose units are u 256ths of a meter.
+Procedure BoxLit(i.i, u.i)
+  Protected j.i, k.i, v.i, m.i = litMesh[i]
+  For j = 0 To 2
+    litBox[i * 6 + j] = 32767 : litBox[i * 6 + 3 + j] = -32768
+    For k = 0 To LpmMeshVertexCount(m) - 1
+      v = PeekW(LpmMeshVertexAt(m, k) + j * 16) * u
+      If v < litBox[i * 6 + j] : litBox[i * 6 + j] = v : EndIf
+      If v > litBox[i * 6 + 3 + j] : litBox[i * 6 + 3 + j] = v : EndIf
+    Next
+  Next
+EndProcedure
+
+; The ways and the numbers from their file, the numbers into each set, the boxes of the meshes LoadCourt has made twice. 1, or 0.
+Procedure.i LoadLamps()
+  Protected c.i, k.i, i.i, a.i, u.i, m.i
+  If LoadFile(5, #LAMP_AT, #LAMP_RECORDS - #LAMP_AT) <> #LAMPS * 40 + 176 : ProcedureReturn 0 : EndIf
+  For c = 0 To 2
+    a = #LAMP_NUMBERS + c * #SET
+    For k = 0 To 172 Step 4 : PokeL(a + k, PeekL(#LAMP_AT + #LAMPS * 40 + k)) : Next
+    PokeL(a + 160, #LAMP_COUNTS & $1FFFFFFF) : PokeL(a + 164, (#LAMP_SUMS + c * #SET) & $1FFFFFFF)
+    For k = 0 To 76 Step 4 : PokeL(#LAMP_SUMS + c * #SET + k, 0) : Next
+  Next
+  For i = 0 To #LAMPS - 1 : flyR[i] = PeekW(#LAMP_AT + (i >> 3) * 320 + (i & 7) * 2 + 240) : Next
+  For i = 0 To lits - 1
+    m = litMesh[i] : u = 2 : If meshKind[litFrom[i]] & 64 : u = 8 : EndIf
+    k = mesh[litFrom[i]]                             ; the court's own: the same lists in the same place, and not more than the RSP has room for
+    If PeekL(m + 12) <> PeekL(k + 12) Or PeekL(m + 16) <> PeekL(k + 16) Or PeekL(m + 12) > 16 Or PeekL(m + 20) > 512 : ProcedureReturn 0 : EndIf
+    BoxLit(i, u)
+  Next
+  litLast = lits - 1
+  courtGlow = MakeGlows(#LAMP_GLOWS, 2560) : glowMesh = courtGlow
+  ProcedureReturn Bool(glowMesh <> 0)
+EndProcedure
+
+Procedure.i Q15(v.d)
+  Protected i.i = LpmT3dTrunc(v * 32768.0)
+  If i > 32767 : i = 32767 : EndIf
+  If i < -32768 : i = -32768 : EndIf
+  ProcedureReturn i & $FFFF
+EndProcedure
+
+; Does a lamp touch the box of lit mesh i?
+Procedure.i Touched(i.i)
+  Protected k.i, d.i, n.i, b.i = i * 6
+  For k = 0 To #LAMPS - 1
+    d = litBox[b] - flyX[k] : If d < 0 : d = flyX[k] - litBox[b + 3] : EndIf
+    If d < flyR[k]
+      If d < 0 : d = 0 : EndIf
+      n = d * d
+      d = litBox[b + 2] - flyZ[k] : If d < 0 : d = flyZ[k] - litBox[b + 5] : EndIf
+      If d > 0 : n = n + d * d : EndIf
+      d = litBox[b + 1] - flyY[k] : If d < 0 : d = flyY[k] - litBox[b + 4] : EndIf
+      If d > 0 : n = n + d * d : EndIf
+      If n < flyR[k] * flyR[k] : ProcedureReturn 1 : EndIf
+    EndIf
+  Next
+  ProcedureReturn 0
+EndProcedure
+
+; Set c's lamps, when its camera and its clock are known: the numbers, and the list of what is to be lit.
+Procedure Pick(c.i)
+  Protected b.i = #LAMP_NUMBERS + c * #SET, p.i = #LAMP_JOBS + c * #SET, v.i = #V + c, a.i, i.i, j.i, n.i, r.d, u.d
+  picks[c] = -1 : darks[c] = 0
+  If s_view[c] = 1 Or s_view[c] = 3 : ProcedureReturn : EndIf
+  For a = 0 To 2
+    r = LpmT3dM(v, 0, a) : u = LpmT3dM(v, 1, a)
+    PokeW(b + a * 2, Q15(r)) : PokeW(b + 6 + a * 2, Q15(u)) : PokeW(b + 12 + a * 2, Q15(-LpmT3dM(v, 2, a)))
+    i = b + 112 + a * 16                             ; the corners of a glow, twice
+    n = Q15((-r - u) * 0.5) : PokeW(i, n) : PokeW(i + 8, n)
+    n = Q15((r - u) * 0.5) : PokeW(i + 2, n) : PokeW(i + 10, n)
+    n = Q15((r + u) * 0.5) : PokeW(i + 4, n) : PokeW(i + 12, n)
+    n = Q15((u - r) * 0.5) : PokeW(i + 6, n) : PokeW(i + 14, n)
+  Next
+  PokeW(b + 18, LpmT3dTrunc(ex * 256.0) & $FFFF) : PokeW(b + 20, LpmT3dTrunc(ey * 256.0) & $FFFF) : PokeW(b + 22, LpmT3dTrunc(ez * 256.0) & $FFFF)
+  PokeW(b + 26, now & $FFFF)
+  For i = 0 To #LAMPS - 1 : flyX[i] = LampPlace(i, 0, now) : flyY[i] = LampPlace(i, 1, now) : flyZ[i] = LampPlace(i, 2, now) : Next
+  LpmT3dFrustum(@pickFrustum[0], #P, v)
+  n = 0
+  For j = litFirst - litAhead To litLast
+    i = j : If j < litFirst : i = j - litFirst + litShift : ElseIf litAhead And i < courtLits And litBox[i * 6 + 2] > #LAMP_BEHIND : Continue : EndIf      ; (a wall behind a dark layer)
+    If LpmT3dVisible(@pickFrustum[0], #OBJECTS + c * #SET, litMesh[i])
+      If Touched(i)
+        picked[c * #MOST_LIT + n] = i : n = n + 1 : If j < litFirst : darks[c] = n : EndIf
+        a = 2 : If meshKind[litFrom[i]] & 64 : a = 8 : EndIf
+        PokeL(p, (litMesh[i] + 80) & $1FFFFFFF) : PokeL(p + 4, (a << 16) | (PeekL(litMesh[i] + 20) >> 4))
+        PokeL(p + 8, mesh[litFrom[i]] & $1FFFFFFF) : PokeL(p + 12, (PeekL(litMesh[i] + 12) << 16) | PeekL(litMesh[i] + 16)) : p = p + 16
+      EndIf
+    EndIf
+  Next
+  PokeL(p, 0) : PokeL(p + 4, 0) : PokeL(p + 8, 0) : PokeL(p + 12, 0)
+  picks[c] = n
+EndProcedure
+
+; The lamps moved and listed by the numbers at b, and their glows' mesh written.
+Procedure LampLists(b.i)
+  LpmRspqCmd7(rq, #AB_CMD_LISTS, b, lampWays & $1FFFFFFF, #LAMPS, #LAMP_RECORDS & $1FFFFFFF, #LAMP_LISTS & $1FFFFFFF, (glowMesh & $1FFFFFFF) + 80, #LAMP_GLOWS_ROOM)
+EndProcedure
+
+; The lamps of set c listed and the meshes near them lit: the RSP alone.
+Procedure LampWork(c.i)
+  Protected b.i = (#LAMP_NUMBERS + c * #SET) & $1FFFFFFF, s.i = (#LAMP_SUMS + c * #SET) & $1FFFFFFF
+  If picks[c] < 0 : ProcedureReturn : EndIf
+  LampLists(b)
+  LpmRspqCmd7(rq, #AB_CMD_LIGHT, b, #LAMP_RECORDS & $1FFFFFFF, #LAMPS, #LAMP_LISTS & $1FFFFFFF, (#LAMP_JOBS + c * #SET) & $1FFFFFFF, s + 32, 0)
+  LpmRspqCmd(rq, #AB_CMD_TRIS, (#LAMP_JOBS + c * #SET + darks[c] * 16) & $1FFFFFFF, s + 64, 0)
+EndProcedure
+
+; Their light drawn over set c's picture, which is the target attached, with its depth.
+Procedure LampLight(c.i)
+  Protected i.i, k.i, m.i, h.i, on.i = -1
+  If picks[c] < 0 : ProcedureReturn : EndIf
+  LpmT3dRdpFlush(rq)                                 ; the shade goes to the RDP now, and is laid while the RSP prepares the triangles
+  If s_view[c] = 4 : LpmRdpScissor(160, 0, 320, #AB_LINES) : EndIf
+  LpmRdpMode3D(1, 1, 1)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE)
+  LpmRdpDepth(#LPM_Z_TEST)
+  For i = darks[c] To picks[c] - 1
+    k = picked[c * #MOST_LIT + i] : m = meshTex[litFrom[k]]
+    If m <> on
+      on = m
+      h = LpmRdpLoadTexture(#ART + on * 4096, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP_S | #LPM_TEX_WRAP_T)
+      LpmT3dRdpFlush(rq)
+      If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+    If LpmT3dDrawObject(rq, #FRAMES + c * #SET + $C00, #OBJECTS + c * #SET, litMesh[k]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+  LpmRdpScissor(0, 0, 320, 240)
+EndProcedure
+
+; The lamps themselves: small squares that face the eye, white in the middle. After everything that is solid.
+Procedure LampGlows(c.i)
+  Protected h.i
+  If picks[c] < 0 : ProcedureReturn : EndIf
+  h = LpmRdpLoadTexture(#ART + 16384, 32, 32, #LPM_TEX_I8)
+  If s_view[c] = 4 : LpmRdpScissor(160, 0, 320, #AB_LINES) : EndIf
+  LpmRdpMode3D(1, 1, 1)
+  LpmRdpCombiner(#LPM_CC_ONE, #LPM_CC_SHADE, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmT3dRdpFlush(rq)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, #FRAMES + c * #SET + $C00, #OBJECTS + c * #SET, glowMesh) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dTexture(0)
+  LpmRdpScissor(0, 0, 320, 240)
+EndProcedure

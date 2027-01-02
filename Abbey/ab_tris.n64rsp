@@ -1,0 +1,138 @@
+; ======================================================================
+;  ab_tris.n64rsp - the triangles that no lamp lights, taken out of what will be drawn again
+; ======================================================================
+;  WHAT. AbTris goes through the list of meshes that AbLight (ab_light.n64rsp) has just lit. For each it makes the lists of triangles anew.
+;
+;  WHY. The RDP would read depth and picture for each of their pixels and change none. So when a mesh is lit, its
+;  lists of triangles are made anew from those of the court's own mesh, which has the same vertices and the same lists: a triangle stays when
+;  one of its corners has a strength of 8 of 255 or more; of the others all three corners become the window's first vertex, and the 3D
+;  pipeline drops them before it works anything out: they have no area, or all their corners lie outside the same plane. WHY 8: the
+;  RDP's blender takes the upper five bits of the strength, and under 8 these are 0: the picture comes out the same to the last bit.
+;
+;  WHY A COMMAND OF ITS OWN. It was the end of AbLight's turn for each mesh. Two segments are full enough without it, and it needs of the light only the
+;  strengths, which lie in the mesh by then: a vertex's alpha, 16 bits, 0 to 255.
+;
+;  ARGUMENTS, addresses physical: RspqArg 0 the meshes, 16 bytes each, as AbLight takes them: the first vertex's address (32 bits), 16 bits that are
+;  AbLight's, how many times 16 vertices, 32 at most (16), the address of the court's own mesh (32), its batches, 16 at most, and where their table
+;  lies in it (16 each); zeros end them; 1 where the sums go.
+;  THE SUMS, 16 bytes: "FPLT", the triangles that stay, the RCP's clock at the start and at the end.
+;
+;  METHOD. The mesh has its vertices in groups of eight, 192 bytes each, the alphas at + 144: one transfer brings 16 bytes of each group, so vertex
+;  v's strength is the byte at 2 v + 1. A batch is a first vertex and up to 340 triangles, whose corners are bytes counted from it, in blocks of 24:
+;  eight first corners, eight second, eight third.
+;  COST: 23 instructions a triangle that stays, 26 one that goes; the transfers. STACK, recursion: none. It calls the kernel's transfers only.
+;  REGISTERS: a0 - a7, t0 - t3, t8, t9, v0, v1, k0, k1. No s register, so none is saved; no vector register.
+;
+;  THE MEMORY OF THE COMMAND, offsets into rspq_scratch (2,560 bytes):
+;       0  the strengths of a mesh, 1,024      1024  its table of batches, 256     1280  a batch's corners, 1,024
+;    2304  the mesh worked on                  2320  the sums                      2336  the way back
+; ======================================================================
+#RSP_SEGMENT_AbTris = #AB_SEG_TRIS
+ProcedureNaked AbTris()
+  ASM
+    bne a1, zero, abstep                        ; the segment's other procedure (ab_cloth.n64rsp; ab_prog.n64rsp, RspqCommand)
+    mfc0 t0, $12                                ; (delay slot) the RCP's clock
+    sw ra, global_rspq_scratch+2336(zero)
+    lw v1, global_rspqarg+0(zero)               ; v1: the meshes to come, all through
+    addu a3, zero, zero                         ; a3: how many stay, all through
+    sw t0, global_rspq_scratch+2328(zero)
+
+abt_mesh:
+    addiu k0, zero, global_rspq_scratch+2304
+    addu k1, v1, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 15                          ; (delay slot)
+    lhu t0, global_rspq_scratch+2310(zero)      ; how many times 16 vertices
+    beq t0, zero, abt_end
+    addiu v1, v1, 16                            ; (delay slot)
+    lw k1, global_rspq_scratch+2304(zero)
+    sll t0, t0, 13
+    lui v0, 0x0B00                              ; 2 n rows of 16 bytes, 176 left out between: 176 << 20 | (2 n - 1) << 12 | 15
+    addu v0, v0, t0
+    addiu v0, v0, -4081
+    addiu k0, zero, global_rspq_scratch+0
+    jal rspqk_dma_in_async
+    addiu k1, k1, 144                           ; (delay slot) the strengths of the first eight
+    lhu a6, global_rspq_scratch+2316(zero)      ; a6: batches left
+    lhu t0, global_rspq_scratch+2318(zero)
+    lw a5, global_rspq_scratch+2312(zero)       ; a5: the court's own mesh
+    addiu k0, zero, global_rspq_scratch+1024
+    sll v0, a6, 4
+    addu k1, a5, t0
+    jal rspqk_dma_in                            ; the table: first vertex, blocks, triangles, where the corners are. Waited: the strengths are here too
+    addiu v0, v0, -1                            ; (delay slot)
+    addiu a7, zero, global_rspq_scratch+1024    ; a7: the batch
+
+abt_batch:
+    lw t1, 8(a7)                                ; t1: its triangles left
+    lw a2, 12(a7)                               ; a2: where its corners lie in the mesh
+    addiu v0, t1, 7
+    srl v0, v0, 3
+    sll t0, v0, 4
+    sll v0, v0, 3
+    addu v0, v0, t0                             ; 24 bytes for each eight
+    addiu v0, v0, -1
+    addiu k0, zero, global_rspq_scratch+1280
+    jal rspqk_dma_in
+    addu k1, a5, a2                             ; (delay slot)
+    lw a0, 0(a7)
+    addiu t2, zero, global_rspq_scratch+1280    ; t2: a triangle's first corner; the others 8 and 16 behind it
+    addiu a1, zero, 8                           ; a1: left of these eight
+    sll a0, a0, 1
+    addiu a0, a0, global_rspq_scratch+1         ; a0: the strength of the window's first vertex
+abt_tri:
+    lbu t3, 0(t2)
+    lbu t8, 8(t2)
+    lbu t9, 16(t2)
+    sll t3, t3, 1
+    sll t8, t8, 1
+    sll t9, t9, 1
+    addu t3, t3, a0
+    addu t8, t8, a0
+    addu t9, t9, a0
+    lbu t3, 0(t3)
+    lbu t8, 0(t8)
+    lbu t9, 0(t9)
+    addiu t1, t1, -1
+    or t3, t3, t8
+    or t3, t3, t9
+    andi t3, t3, 0xF8                           ; one of them 8 or more?
+    bne t3, zero, abt_stays
+    addiu a3, a3, 1                             ; (delay slot)
+    sb zero, 0(t2)
+    sb zero, 8(t2)
+    sb zero, 16(t2)
+    addiu a3, a3, -1
+abt_stays:
+    addiu a1, a1, -1
+    bne a1, zero, abt_next
+    addiu t2, t2, 1                             ; (delay slot)
+    addiu t2, t2, 16
+    addiu a1, zero, 8
+abt_next:
+    bne t1, zero, abt_tri
+    nop
+    lw k1, global_rspq_scratch+2304(zero)
+    addiu k1, k1, -80                           ; the lit mesh's start: k0 and v0 are still those of the way in
+    jal rspqk_dma_out
+    addu k1, k1, a2                             ; (delay slot)
+    addiu a6, a6, -1
+    bne a6, zero, abt_batch
+    addiu a7, a7, 16                            ; (delay slot)
+    j abt_mesh
+    nop
+
+abt_end:
+    lui t0, 0x4650
+    ori t0, t0, 0x4C54
+    sw t0, global_rspq_scratch+2320(zero)
+    sw a3, global_rspq_scratch+2324(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2332(zero)
+    addiu k0, zero, global_rspq_scratch+2320
+    lw k1, global_rspqarg+4(zero)
+    lw ra, global_rspq_scratch+2336(zero)
+    j rspqk_dma_out                             ; it returns to our caller
+    addiu v0, zero, 15                          ; (delay slot)
+  EndASM
+EndProcedure

@@ -1,0 +1,557 @@
+; ======================================================================
+;  ao_rsp.n64rsp - the ambient occlusion on the RSP: the depth read, the occlusion, the blur
+; ======================================================================
+;  Screen-space ambient occlusion: Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007. This program is an
+;  independent implementation in PureMetal for the Nintendo 64, made from the public description of the idea.
+;
+;  THE IDEA. After the scene is drawn only its picture and its Z buffer are left. Where a point's surroundings, seen in the
+;  Z buffer, stand out in front of the surface it lies on, less of the sky's even light reaches it: it is darkened.
+;
+;  THE Z WORD. The RDP keeps the depth of a pixel, 18 bits, 0 near and $3FFFF far, in 16 bits as a small floating form:
+;      bits 15-13  the exponent e            bits 12-2  the mantissa m, 11 bits
+;      bits 1-0    the upper two bits of the pixel's dz (its slope; the lower two are in the memory's ninth bits, which
+;                  neither the CPU nor the RSP can read)
+;      depth = (m << s) + b     e      0       1       2       3       4       5       6       7
+;                               s      6       5       4       3       2       1       0       0
+;                               b      0  $20000  $30000  $38000  $3C000  $3E000  $3F000  $3F800
+;  so the step is fine far away and coarse near the camera, where the projection has depth to spare.
+;
+;  THE NUMBER U that AoDepth makes of it is ($3FFFF - depth) / 2, held to 32,767. With the near plane at n and the far one at
+;  f the projection gives depth / $40000 = f / (f - n) x (1 - n / w) for a point w units in front of the camera, so
+;      U = 131,072 x n / w, nearly (less a small constant: 0 is the far plane).
+;  It is linear in 1 / w, not in w, and that is wanted: across a flat face 1 / w changes evenly from pixel to pixel in the
+;  picture, w does not. So "is the neighbour in front of the face?" is an addition (below), with no normal and no division.
+;  Lengths come back by a multiplication: one unit of w at U is U x U / (131,072 x n), and with n = 0.5 that is
+;  U x U / 65,536 - the upper half of a product, one instruction. So keep the near plane at 0.5.
+;  Nearer than four times the near plane (2 units) U stays at 32,767 and nothing is darkened.
+;
+;  THE HALF PICTURE. U is kept for every second pixel of every second line, 160 x 120. A line is stored as four PHASES, the
+;  pixels 0 4 8 .., 1 5 9 .., 2 6 10 .., 3 7 11 .. : 96 bytes each, 8 bytes of zeros, 40 numbers, 8 bytes of zeros. The eight
+;  pixels of one vector then lie four apart, have the same place in the 4 x 4 dither and so the same neighbours' offsets:
+;  a neighbour of all eight is one load. Eight lines of zeros stand above the picture and eight below. Zero is the far
+;  plane: what lies outside the picture never darkens.
+;
+;  Physical addresses all. Each command keeps its registers in the scratch, 2,512 up.
+; ======================================================================
+
+; AoDepth: RspqArg 0 the Z buffer (320 x 240 x 16), 1 the half picture (136 lines of 384 bytes, its first the first zero line).
+; EIGHT PIXELS AT A TIME, without a branch: with c = the word's upper 14 bits, turned round ($3FFF - c), U is made of straight
+; pieces, each twice as steep as the one before, and so is the greatest of them:
+;     c / 2,  c - $800,  2 (c - $1000),  4 (c - $1800),  8 (c - $2000)      (exponents 7 and 6, 5, 4, 3, 2)
+; and the multiplications hold what is over 32,767 (exponents 1 and 0) there.
+; SCRATCH: 0 two lines of the Z buffer, 640 bytes each; 1280 two lines of the result, 320 bytes each. While one line is worked
+; on the next comes in and the last goes out.
+#RSP_SEGMENT_AoDepth = #AO_SEG_DEPTH
+ProcedureNaked AoDepth()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    addiu t0, zero, ao_k_depth
+    lqv $v31[0], 0(t0)
+    lw s0, global_rspqarg+0(zero)           ; the line of the Z buffer
+    lw s1, global_rspqarg+4(zero)
+    addiu s1, s1, 3080                      ; past eight lines of zeros and the line's first eight bytes
+    addu s2, zero, zero                     ; y, 0 - 119
+    addiu k0, zero, global_rspq_scratch
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 639
+aod_line:
+    andi s3, s2, 1
+    slti at, s2, 119
+    beq at, zero, aod_last
+    xori t1, s3, 1
+    sll k0, t1, 9 : sll at, t1, 7 : addu k0, k0, at
+    addiu k0, k0, global_rspq_scratch
+    addiu k1, s0, 1280
+    jal rspqk_dma_in_async
+    addiu v0, zero, 639
+aod_last:
+    sll t0, s3, 9 : sll at, s3, 7 : addu t0, t0, at
+    addiu t0, t0, global_rspq_scratch       ; the line's words
+    sll s4, s3, 8 : sll at, s3, 6 : addu s4, s4, at
+    addiu s4, s4, global_rspq_scratch+1280  ; the result
+    addu t1, s4, zero                       ; phases 0 and 1
+    addiu t2, s4, 160                       ; phases 2 and 3
+    addiu a4, zero, 10
+aod_pick:                                   ; 32 words: lanes 0, 2, 4, 6 of four vectors, a phase each
+    lqv $v0[0], 0(t0)
+    lqv $v1[0], 16(t0)
+    lqv $v2[0], 32(t0)
+    lqv $v3[0], 48(t0)
+    addiu t0, t0, 64
+    ssv $v0[0], 0(t1)
+    ssv $v0[4], 80(t1)
+    ssv $v0[8], 0(t2)
+    ssv $v0[12], 80(t2)
+    ssv $v1[0], 2(t1)
+    ssv $v1[4], 82(t1)
+    ssv $v1[8], 2(t2)
+    ssv $v1[12], 82(t2)
+    ssv $v2[0], 4(t1)
+    ssv $v2[4], 84(t1)
+    ssv $v2[8], 4(t2)
+    ssv $v2[12], 84(t2)
+    ssv $v3[0], 6(t1)
+    ssv $v3[4], 86(t1)
+    ssv $v3[8], 6(t2)
+    ssv $v3[12], 86(t2)
+    addiu a4, a4, -1
+    addiu t1, t1, 8
+    bne a4, zero, aod_pick
+    addiu t2, t2, 8
+
+    addu t0, s4, zero
+    addiu a4, zero, 5
+aod_make:                                   ; 32 numbers, four vectors side by side
+    lqv $v0[0], 0(t0)
+    lqv $v1[0], 16(t0)
+    lqv $v2[0], 32(t0)
+    lqv $v3[0], 48(t0)
+    vnor $v0, $v0, $v0                      ; turned round
+    vnor $v1, $v1, $v1
+    vnor $v2, $v2, $v2
+    vnor $v3, $v3, $v3
+    vmudl $v4, $v0, $v31[1]                 ; c / 2
+    vmudl $v5, $v1, $v31[1]
+    vmudl $v6, $v2, $v31[1]
+    vmudl $v7, $v3, $v31[1]
+    vmudl $v0, $v0, $v31[0]                 ; c (dz falls off)
+    vmudl $v1, $v1, $v31[0]
+    vmudl $v2, $v2, $v31[0]
+    vmudl $v3, $v3, $v31[0]
+    vadd $v8, $v0, $v31[2]                  ; c - $800
+    vadd $v9, $v1, $v31[2]
+    vadd $v10, $v2, $v31[2]
+    vadd $v11, $v3, $v31[2]
+    vadd $v12, $v0, $v31[3]                 ; c - $1000
+    vadd $v13, $v1, $v31[3]
+    vadd $v14, $v2, $v31[3]
+    vadd $v15, $v3, $v31[3]
+    vadd $v16, $v0, $v31[4]                 ; c - $1800
+    vadd $v17, $v1, $v31[4]
+    vadd $v18, $v2, $v31[4]
+    vadd $v19, $v3, $v31[4]
+    vadd $v0, $v0, $v31[5]                  ; c - $2000
+    vadd $v1, $v1, $v31[5]
+    vadd $v2, $v2, $v31[5]
+    vadd $v3, $v3, $v31[5]
+    vadd $v12, $v12, $v12                   ; x 2
+    vadd $v13, $v13, $v13
+    vadd $v14, $v14, $v14
+    vadd $v15, $v15, $v15
+    vmudh $v16, $v16, $v31[6]               ; x 4
+    vmudh $v17, $v17, $v31[6]
+    vmudh $v18, $v18, $v31[6]
+    vmudh $v19, $v19, $v31[6]
+    vmudh $v0, $v0, $v31[7]                 ; x 8
+    vmudh $v1, $v1, $v31[7]
+    vmudh $v2, $v2, $v31[7]
+    vmudh $v3, $v3, $v31[7]
+    vge $v4, $v4, $v8
+    vge $v5, $v5, $v9
+    vge $v6, $v6, $v10
+    vge $v7, $v7, $v11
+    vge $v12, $v12, $v16
+    vge $v13, $v13, $v17
+    vge $v14, $v14, $v18
+    vge $v15, $v15, $v19
+    vge $v4, $v4, $v0
+    vge $v5, $v5, $v1
+    vge $v6, $v6, $v2
+    vge $v7, $v7, $v3
+    vge $v4, $v4, $v12
+    vge $v5, $v5, $v13
+    vge $v6, $v6, $v14
+    addiu a4, a4, -1
+    vge $v7, $v7, $v15
+    sqv $v4[0], 0(t0)
+    sqv $v5[0], 16(t0)
+    sqv $v6[0], 32(t0)
+    sqv $v7[0], 48(t0)
+    bne a4, zero, aod_make
+    addiu t0, t0, 64
+
+    jal rspqk_dma_idle                      ; the next line is here, the last result gone
+    nop
+    addu k0, s4, zero
+    addu k1, s1, zero
+    lui v0, 0x0100                          ; four rows of 80 bytes, 16 left out between them: the zeros
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x304F
+    addiu s0, s0, 1280
+    addiu s1, s1, 384
+    addiu s2, s2, 1
+    slti at, s2, 120
+    bne at, zero, aod_line
+    nop
+    jal rspqk_dma_idle
+    nop
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+.data
+.align 16
+ao_k_depth:
+    .half 0x4000, 0x2000, 0xF800, 0xF000, 0xE800, 0xE000, 4, 8
+.text
+  EndASM
+EndProcedure
+
+; AoOcclude: RspqArg 0 the half picture (as AoDepth's), 1 the counts (160 x 120 bytes), 2 the numbers below, 3 how many pairs of
+; neighbours: 2, 3 or 4.
+; THE NUMBERS, 304 bytes: 256 bytes of offsets, for each of the 4 lines of the dither, each of its 4 columns (phases), each of
+; 4 pairs: a byte, where the neighbour's vector starts in its line of a tile; a byte, the same for the one opposite; 16 bits, its
+; line's offset x 128. Then three vectors:
+;     0: the smallest rise, a second rise, the range less 2 (units x 32,768 each), a small constant, 0, $8000, 0, 0
+;     1: the count of a rise from the smallest on, eight times            2: the count of one from the second on, eight times
+; A PAIR of neighbours lies on opposite sides of the pixel, a and b. On a flat face U changes evenly, so a + b - 2 x the
+; pixel is 0, at any slope. In a corner, or beside something that stands on the face, it is above 0: it is the RISE, how far
+; the neighbours stand out of the face. A rise over a few hundredths of a unit counts; one over the range counts nothing: that is
+; a thing of its own far in front, not this pixel's corner. Over an outer edge it is below 0. The second rise can have a count of its
+; own; this demo gives it 0, as a nearer end of the range (ao_engine.n64 says which rises, and why).
+; THE TILES. The picture is worked through in five columns of 32 pixels: 8 a phase, with 4 more on both sides.
+; SCRATCH: 0 a ring of 16 lines of 128 bytes, y - 7 to y + 7 and the one coming in; 2048 the numbers; 2368 two lines of the
+; result, 32 bytes each.
+#RSP_SEGMENT_AoOcclude = #AO_SEG_OCCLUDE
+ProcedureNaked AoOcclude()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu k0, zero, global_rspq_scratch+2048
+    lw k1, global_rspqarg+8(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 303
+    addiu t0, zero, global_rspq_scratch+2304
+    lqv $v30[0], 0(t0)
+    lqv $v28[0], 16(t0)
+    lqv $v27[0], 32(t0)
+    vxor $v29, $v29, $v29
+    lw s5, global_rspqarg+12(zero)          ; pairs
+    addiu t9, zero, global_rspq_scratch     ; the ring
+    lw s1, global_rspqarg+0(zero)           ; the tile's column of the half picture
+    lw s2, global_rspqarg+4(zero)           ; its column of the counts
+    addiu s4, zero, 5
+aoo_tile:
+    addiu k0, zero, global_rspq_scratch+1152 ; lines -7 to -1: 28 rows of 32 bytes, 64 left out
+    addiu k1, s1, 384
+    lui v0, 0x0401
+    jal rspqk_dma_in_async
+    ori v0, v0, 0xB01F
+    addiu k0, zero, global_rspq_scratch     ; lines 0 to 7
+    addiu k1, s1, 3072
+    lui v0, 0x0401
+    jal rspqk_dma_in
+    ori v0, v0, 0xF01F
+    addiu s0, s1, 6144                      ; line y + 8
+    addu s6, s2, zero                       ; the counts' line
+    addu s3, zero, zero                     ; y
+aoo_line:
+    addiu k0, s3, 8
+    andi k0, k0, 15
+    sll k0, k0, 7
+    addu k0, k0, t9
+    addu k1, s0, zero
+    lui v0, 0x0400
+    jal rspqk_dma_in_async
+    ori v0, v0, 0x301F
+    andi t8, s3, 15
+    sll t8, t8, 7                           ; line y in the ring
+    andi t0, s3, 3
+    sll t0, t0, 6
+    addiu s7, t0, global_rspq_scratch+2048  ; the dither line's offsets
+    andi a7, s3, 1
+    sll a7, a7, 5
+    addiu a7, a7, global_rspq_scratch+2368  ; the result
+    addu a2, t8, t9
+    addiu a2, a2, 8                         ; the eight pixels of phase 0
+    addiu a3, a7, 4                         ; where the phases end
+aoo_phase:
+    lqv $v0[0], 0(a2)                       ; the pixels
+    lrv $v0[0], 16(a2)
+    addu t0, s7, zero
+    lbu t1, 0(t0)
+    lbu t2, 1(t0)
+    lh t3, 2(t0)
+    addiu t0, t0, 4
+    vmudl $v1, $v0, $v0                     ; U x U / 65,536: a unit
+    addu a5, t8, t3
+    subu a6, t8, t3
+    andi a5, a5, 2047
+    andi a6, a6, 2047
+    vadd $v1, $v1, $v1                      ; two units
+    addu a5, a5, t1
+    addu a6, a6, t2
+    addu a5, a5, t9
+    addu a6, a6, t9
+    vmudm $v10, $v1, $v30[0]
+    lqv $v2[0], 0(a5)                       ; the first pair
+    vmudm $v11, $v1, $v30[1]
+    lrv $v2[0], 16(a5)
+    vmudm $v12, $v1, $v30[2]
+    lqv $v3[0], 0(a6)
+    vadd $v1, $v1, $v30[3]
+    lrv $v3[0], 16(a6)
+    vadd $v10, $v10, $v30[3]                ; the smallest rise
+    addu a4, s5, zero
+    vadd $v11, $v11, $v30[3]                ; the second rise
+    vadd $v12, $v12, $v1                    ; the range
+    vxor $v8, $v8, $v8
+    vxor $v9, $v9, $v9                      ; the count
+aoo_pair:                                   ; the arithmetic of one pair beside the loads of the next
+    vsub $v4, $v2, $v0
+    lbu t1, 0(t0)
+    vsub $v5, $v3, $v0
+    lbu t2, 1(t0)
+    vadd $v9, $v9, $v8                      ; the count of the pair before
+    lh t3, 2(t0)
+    addiu t0, t0, 4
+    addiu a4, a4, -1
+    vadd $v6, $v4, $v5                      ; the rise
+    addu a5, t8, t3
+    subu a6, t8, t3
+    andi a5, a5, 2047
+    andi a6, a6, 2047
+    vlt $v7, $v6, $v12                      ; under the range?
+    addu a5, a5, t1
+    vmrg $v6, $v6, $v30[5]
+    addu a6, a6, t2
+    addu a5, a5, t9
+    addu a6, a6, t9
+    lqv $v2[0], 0(a5)
+    vge $v7, $v6, $v10
+    lrv $v2[0], 16(a5)
+    vmrg $v8, $v28, $v29                    ; one or none
+    lqv $v3[0], 0(a6)
+    vge $v7, $v6, $v11
+    lrv $v3[0], 16(a6)
+    bne a4, zero, aoo_pair
+    vmrg $v8, $v27, $v8                     ; or the second's
+
+    addiu a2, a2, 32
+    addiu s7, s7, 16
+    vadd $v9, $v9, $v8
+    addiu a7, a7, 1
+    sbv $v9[0], -1(a7)                      ; the upper bytes, four apart
+    sbv $v9[2], 3(a7)
+    sbv $v9[4], 7(a7)
+    sbv $v9[6], 11(a7)
+    sbv $v9[8], 15(a7)
+    sbv $v9[10], 19(a7)
+    sbv $v9[12], 23(a7)
+    bne a7, a3, aoo_phase
+    sbv $v9[14], 27(a7)
+
+    jal rspqk_dma_idle                      ; line y + 8 is here, the last result gone
+    nop
+    addiu k0, a7, -4
+    addu k1, s6, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 31
+    addiu s0, s0, 384
+    addiu s6, s6, 160
+    addiu s3, s3, 1
+    slti at, s3, 120
+    bne at, zero, aoo_line
+    nop
+    addiu s1, s1, 16
+    addiu s4, s4, -1
+    bne s4, zero, aoo_tile
+    addiu s2, s2, 32
+    jal rspqk_dma_idle
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+; AoBlur: RspqArg 0 the counts, 1 the occlusion (160 x 120 bytes, an intensity texture), 2 the strength, of 65,536.
+; Every pixel becomes the sum of the 4 x 4 counts from two before it to one after it, across and down: a whole tile of the dither
+; wherever it stands, so the dither's pattern goes out exactly. The picture's edge is carried on. Its middle lies half a pixel
+; before the pixel; the RDP's texture coordinates make that good.
+; SCRATCH: 0 five lines of counts, y - 2 to y + 1 and the one coming in, 160 bytes each; 800 the sums down a line, 16 bits each,
+; with 16 bytes on both sides; 1152 two lines of the result, 160 bytes each.
+#RSP_SEGMENT_AoBlur = #AO_SEG_BLUR
+ProcedureNaked AoBlur()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    sw ra, global_rspq_scratch+2512(zero)
+    sw s0, global_rspq_scratch+2516(zero)
+    sw s1, global_rspq_scratch+2520(zero)
+    sw s2, global_rspq_scratch+2524(zero)
+    sw s3, global_rspq_scratch+2528(zero)
+    sw s4, global_rspq_scratch+2532(zero)
+    sw s5, global_rspq_scratch+2536(zero)
+    sw s6, global_rspq_scratch+2540(zero)
+    sw s7, global_rspq_scratch+2544(zero)
+    addiu t0, zero, global_rspqarg+8
+    lsv $v31[0], 2(t0)                      ; the strength
+    lw s0, global_rspqarg+0(zero)
+    lw s1, global_rspqarg+4(zero)
+    addiu s3, zero, global_rspq_scratch
+    addiu s4, zero, global_rspq_scratch+160
+    addiu s5, zero, global_rspq_scratch+320
+    addiu s6, zero, global_rspq_scratch+480
+    addiu s7, zero, global_rspq_scratch+640
+    addu k0, s3, zero                       ; line 0 three times, line 1
+    addu k1, s0, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 159
+    jal rspqk_dma_in_async
+    addu k0, s4, zero
+    jal rspqk_dma_in_async
+    addu k0, s5, zero
+    addu k0, s6, zero
+    jal rspqk_dma_in
+    addiu k1, s0, 160
+    addu s2, zero, zero                     ; y
+aob_line:
+    slti at, s2, 118                        ; line y + 2, the last one again at the end
+    addiu t0, zero, 119
+    beq at, zero, aob_edge
+    addu k0, s7, zero
+    addiu t0, s2, 2
+aob_edge:
+    sll k1, t0, 7 : sll at, t0, 5 : addu k1, k1, at
+    addu k1, k1, s0
+    jal rspqk_dma_in_async
+    addiu v0, zero, 159
+
+    addu t0, s3, zero : addu t1, s4, zero : addu t2, s5, zero : addu t3, s6, zero
+    addiu a5, zero, global_rspq_scratch+816
+    addiu a4, zero, 10
+aob_down:                                   ; 16 pixels
+    luv $v0[0], 0(t0)
+    luv $v1[0], 0(t1)
+    luv $v2[0], 0(t2)
+    luv $v3[0], 0(t3)
+    luv $v4[0], 8(t0)
+    luv $v5[0], 8(t1)
+    vadd $v0, $v0, $v1
+    luv $v6[0], 8(t2)
+    vadd $v2, $v2, $v3
+    luv $v7[0], 8(t3)
+    addiu t0, t0, 16
+    vadd $v4, $v4, $v5
+    addiu t1, t1, 16
+    addiu t2, t2, 16
+    vadd $v0, $v0, $v2
+    addiu t3, t3, 16
+    vadd $v6, $v6, $v7
+    addiu a4, a4, -1
+    addiu a5, a5, 32
+    vadd $v4, $v4, $v6
+    sqv $v0[0], -32(a5)
+    bne a4, zero, aob_down
+    sqv $v4[0], -16(a5)
+
+    lhu t0, global_rspq_scratch+816(zero)   ; the edges carried on
+    lhu t1, global_rspq_scratch+1134(zero)
+    sh t0, global_rspq_scratch+812(zero)
+    sh t0, global_rspq_scratch+814(zero)
+    sh t1, global_rspq_scratch+1136(zero)
+
+    andi a6, s2, 1
+    sll at, a6, 7 : sll a6, a6, 5 : addu a6, a6, at
+    addiu a6, a6, global_rspq_scratch+1152  ; the result
+    addu a7, a6, zero
+    addiu t0, zero, global_rspq_scratch+812 ; pixels x - 2
+    addiu t1, zero, global_rspq_scratch+814 ; x - 1
+    addiu t2, zero, global_rspq_scratch+816 ; x
+    addiu t3, zero, global_rspq_scratch+818 ; x + 1
+    addiu a4, zero, 10
+aob_across:                                 ; 16 pixels
+    lqv $v0[0], 0(t0)
+    lrv $v0[0], 16(t0)
+    lqv $v1[0], 0(t1)
+    lrv $v1[0], 16(t1)
+    lqv $v2[0], 0(t2)
+    lqv $v3[0], 0(t3)
+    lrv $v3[0], 16(t3)
+    vadd $v0, $v0, $v1
+    lqv $v4[0], 16(t0)
+    lrv $v4[0], 32(t0)
+    lqv $v5[0], 16(t1)
+    vadd $v2, $v2, $v3
+    lrv $v5[0], 32(t1)
+    lqv $v6[0], 16(t2)
+    lqv $v7[0], 16(t3)
+    lrv $v7[0], 32(t3)
+    vadd $v0, $v0, $v2
+    addiu t0, t0, 32
+    vadd $v4, $v4, $v5
+    addiu t1, t1, 32
+    addiu t2, t2, 32
+    vadd $v6, $v6, $v7
+    addiu t3, t3, 32
+    vmudm $v0, $v0, $v31[0]
+    addiu a4, a4, -1
+    addiu a7, a7, 16
+    vadd $v4, $v4, $v6
+    vmudm $v4, $v4, $v31[0]
+    suv $v0[0], -16(a7)
+    bne a4, zero, aob_across
+    suv $v4[0], -8(a7)
+
+    jal rspqk_dma_idle                      ; line y + 2 is here, the last result gone
+    nop
+    addu k0, a6, zero
+    addu k1, s1, zero
+    jal rspqk_dma_out_async
+    addiu v0, zero, 159
+    addu t0, s3, zero                       ; the lines move on
+    addu s3, s4, zero
+    addu s4, s5, zero
+    addu s5, s6, zero
+    addu s6, s7, zero
+    addu s7, t0, zero
+    addiu s1, s1, 160
+    addiu s2, s2, 1
+    slti at, s2, 120
+    bne at, zero, aob_line
+    nop
+    jal rspqk_dma_idle
+    nop
+    lw s7, global_rspq_scratch+2544(zero)
+    lw s6, global_rspq_scratch+2540(zero)
+    lw s5, global_rspq_scratch+2536(zero)
+    lw s4, global_rspq_scratch+2532(zero)
+    lw s3, global_rspq_scratch+2528(zero)
+    lw s2, global_rspq_scratch+2524(zero)
+    lw s1, global_rspq_scratch+2520(zero)
+    lw s0, global_rspq_scratch+2516(zero)
+    lw ra, global_rspq_scratch+2512(zero)
+    jr ra
+    nop
+  EndASM
+EndProcedure

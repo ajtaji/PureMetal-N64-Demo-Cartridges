@@ -1,0 +1,664 @@
+; ======================================================================
+;  ab_nave.n64 - the fifth act: the Ruined Sanctuary (five techniques in one 20-fps picture via a second RSP program)
+; ======================================================================
+;  TECHNIQUES IN ONE PICTURE:
+;    1. Volumetric light shafts: Kenny Mitchell, "Volumetric Light Scattering as a Post-Process", GPU Gems 3, 2007
+;    2. Screen-space ambient occlusion (SSAO): Martin Mittring, "Finding Next Gen: CryEngine 2" (Crytek), 2007
+;    3. Spherical UV reflections: chrome Utah Teapot (Martin Newell) reflecting the moonlit sanctuary
+;    4. 3D Z-buffered textured particles: 256 rising incense embers and orbiting spark fountains
+;    5. 3D signed-distance-field text: Chris Green (Valve), 2007 ("IN LUMINE TUO" across the gothic chancel arch)
+;  Independent implementations for the Nintendo 64's RSP and RDP.
+;
+;  THE MEMORY (over the court's shadow/mirror buffers, $A0560000 to $A0648000; #CU_AT at $A06D0000 and #PA_NORMALS at
+;  $A0700000 stay untouched; NaGo zeroes #SMALL before returning to the court):
+;    $A0560000  #NA_MASK (160 x 120)            $A0566000  #NA_SHAFTS (160 x 120)
+;    $A056C000  #NA_AO_HALF (52,224 B)          $A0579000  #NA_AO_CNT (19,200 B)
+;    $A057E000  #NA_AO_SHD (19,200 B)           $A0583000  #NA_AO_NUM (640 B)
+;    $A0584000  #NA_LS_NUM (2 x $A00)           $A0586000  #NA_LS_ANS (64 B)
+;    $A0586100  #NA_FRAMES (2 x $1000)          $A0588100  #NA_OBJECTS (2 x $400)
+;    $A0589000  #NA_CHROME (2 x $80)            $A0589200  #NA_CAMERA (2 x $100)
+;    $A0589400  #NA_DRAWN (2 x $10)             $A0589800  #NA_TEX (18,432 B)
+;    $80590000  #NA_MESHES (to $80620000)       $80620000  #NA_STATES (512 x 32 B)
+;    $80628000  #NA_TABLE_F, $8062A000 #NA_TABLE_C
+;    $8062C000  #NA_PACKED (2 x $4000)          $A0634000  #NA_RDPLISTS (2 x $A000, to $A0648000)
+; ======================================================================
+#NA_MASK = $A0560000 : #NA_SHAFTS = $A0566000
+#NA_AO_HALF = $A056C000 : #NA_AO_CNT = $A0579000 : #NA_AO_SHD = $A057E000 : #NA_AO_NUM = $A0583000
+#NA_LS_NUM = $A0584000 : #NA_LS_ANS = $A0586000
+#NA_FRAMES = $A0586100 : #NA_OBJECTS = $A0589100
+#NA_CHROME = $A0589D00 : #NA_CAMERA = $A0589F00 : #NA_DRAWN = $A058A200
+#NA_TEX = $A058A800 : #NA_TEX_BYTES = 18432
+#NA_TEX_MOON = #NA_TEX + 6144
+#NA_TEX_ENV = #NA_TEX + 10240
+#NA_TEX_SPARKS = #NA_TEX + 14336
+#NA_MESHES = $80590000 : #NA_MESHES_END = $80630000
+#NA_STATES = $80630000 : #NA_TABLE_F = $80638000 : #NA_TABLE_C = $8063A000
+#NA_PACKED = $8063C000 : #NA_RDPLISTS = $A0648000
+
+#NA_P = 9 : #NA_V = 10 : #NA_M = 11 : #NA_MV = 12 : #NA_VP = 13
+#NA_NEAR = 0.5 : #NA_FAR = 160.0
+#NA_CX = 0.0 : #NA_CZ = -6.0 : #NA_DAIS_TOP = 0.50 : #NA_SIZE = 1.15
+#NA_PARTS_MOST = 16
+#NA_SUN_WIDE = 46.0 : #NA_SUN_NARROW = 12.0
+#NA_LIGHT_WIDE = 0.28 : #NA_LIGHT_NARROW = 0.18 : #NA_LIGHT_SKY = 0.012
+#NA_DENSITY = 230
+#NA_HIGH = 46500 : #NA_LOW = 40000 : #NA_WIDE_LOW = 33000 : #NA_CALM = 16
+
+Global naParts.i, Dim naPart.i[#NA_PARTS_MOST], Dim naPartTex.i[#NA_PARTS_MOST]
+Global naTeapot.i, naSpout.i, naGroups.i, naSpoutGroups.i, naDais.i, naOrb1.i, naOrb2.i
+Global naSdfFirst.i, naSdfCount.i
+Global naSec.d, naSeed.i = $13579BDF
+Global naL1x.d, naL1y.d, naL1z.d, naL2x.d, naL2y.d, naL2z.d
+Global naMoonAz.d, naMoonEl.d, naSdx.d, naSdy.d, naSdz.d, naMoonX.d, naMoonY.d
+Global naLevel.i, naCalm.i, naWide.i = 160, naPairs.i = 3, naSparks.i = 256
+Global Dim naInAir.i[3], Dim naFade.i[3], Dim naWideSet.i[3], Dim naPairsSet.i[3], Dim naMoonXs.d[3], Dim naMoonYs.d[3]
+Global Dim naTaps.i[3], Dim naZoom.d[12], Dim naLoads.i[12], Dim naShare.d[15]
+Global Dim naFrustum.l[48]
+Global naDoorOk.i = 1, naDoorUs.i, naDrawnSparks.i
+
+Procedure.i NaDown(x.d)
+  ProcedureReturn LpmT3dTrunc(x + 16384.0) - 16384
+EndProcedure
+
+Procedure.i NaPart16(x.d)
+  Protected k.i = LpmT3dTrunc(x * 65536.0)
+  If k > 65535 : k = 65535 : EndIf
+  If k < 0 : k = 0 : EndIf
+  ProcedureReturn k
+EndProcedure
+
+Procedure.d NaChance()
+  naSeed = (naSeed * 1664525 + 1013904223) & $FFFFFFFF
+  ProcedureReturn ((naSeed >> 8) & $FFFF) / 65535.0
+EndProcedure
+
+Procedure NaTapsInit()
+  Protected p.i, k.i
+  Protected Dim gain.d[3]
+  naTaps[0] = 3 : naTaps[1] = 3 : naTaps[2] = 4
+  naZoom[0] = 63.0 / 64.0 : naZoom[1] = 62.0 / 64.0 : naZoom[2] = 61.0 / 64.0
+  naZoom[4] = 15.0 / 16.0 : naZoom[5] = 14.0 / 16.0 : naZoom[6] = 13.0 / 16.0
+  naZoom[8] = 12.0 / 16.0 : naZoom[9] = 10.0 / 16.0 : naZoom[10] = 8.0 / 16.0 : naZoom[11] = 6.0 / 16.0
+  naLoads[4] = 4 : naLoads[5] = 4 : naLoads[6] = 4 : naLoads[8] = 4 : naLoads[9] = 5 : naLoads[10] = 6 : naLoads[11] = 7
+  gain[0] = 1.4 : gain[1] = 1.5 : gain[2] = 1.224
+  For p = 0 To 2
+    For k = 0 To naTaps[p] : naShare[p * 5 + k] = gain[p] / (naTaps[p] + 1) : Next
+  Next
+EndProcedure
+
+Procedure NaMaskNumbers(at.i, sx.d, sy.d, w.i)
+  Protected i.i, size.d = 160.0 / w, x.i
+  For i = 0 To 7 : PokeW(at + i * 2, NaDown((i - sx) * 8.0 + 0.5) & $FFFF) : Next
+  PokeW(at + 16, 64) : PokeW(at + 18, LpmT3dTrunc(4096.0 * size / #NA_SUN_WIDE)) : PokeW(at + 20, LpmT3dTrunc(4096.0 * size / #NA_SUN_NARROW))
+  PokeW(at + 22, LpmT3dTrunc(#NA_LIGHT_WIDE * 32767.0)) : PokeW(at + 24, LpmT3dTrunc(#NA_LIGHT_NARROW * 32767.0)) : PokeW(at + 26, LpmT3dTrunc(#NA_LIGHT_SKY * 32767.0))
+  PokeW(at + 28, 32767) : PokeW(at + 30, $8000)
+  PokeW(at + 32, $FFFC) : PokeW(at + 34, 32640) : PokeW(at + 36, 128) : PokeW(at + 38, 256) : PokeQ(at + 40, 0)
+  x = Bool(w = 80)
+  PokeW(at + 48, w >> 3) : PokeW(at + 50, w * 3 / 4) : PokeW(at + 52, x) : PokeW(at + 54, NaDown(0.5 - sy * 8.0) & $FFFF)
+  PokeL(at + 56, 1280 << x) : PokeL(at + 60, 640 << x)
+EndProcedure
+
+Procedure NaPassNumbers(at.i, p.i, sx.d, sy.d, w.i, fade_.i)
+  Protected k.i, g.i, i.i, n.i, j.i, b.i, m.i, to.i, places.i, w0.i = 352, low.i, l.i, z.d, x0.d, x.d, f.d, much.d = 1.0
+  If p = 2 : much = #NA_DENSITY * fade_ / 65280.0 : EndIf
+  PokeW(at, w >> 3) : PokeW(at + 2, w * 3 / 4) : PokeW(at + 4, naTaps[p]) : PokeW(at + 6, Bool(p > 0)) : PokeW(at + 8, w) : PokeW(at + 10, Bool(w = 160)) : PokeL(at + 12, 0)
+  PokeW(at + 16, 64) : PokeW(at + 18, 1) : PokeW(at + 20, NaPart16(naShare[p * 5] * much)) : PokeW(at + 22, 0) : PokeQ(at + 24, 0)
+  PokeQ(at + 32, 0) : PokeQ(at + 40, 0)
+  For k = 0 To naTaps[p] - 1
+    z = naZoom[p * 4 + k] : l = naLoads[p * 4 + k]
+    n = NaPart16(naShare[p * 5 + k + 1] * much) : PokeW(at + 32 + k * 4, n) : PokeW(at + 34 + k * 4, n)
+    x = sy * (1.0 - z) : n = NaDown(x) : f = x - n
+    b = at + 64 + k * 24
+    PokeL(b, (n << 16) + LpmT3dTrunc(f * 65535.0)) : PokeL(b + 4, LpmT3dTrunc(z * 65536.0)) : PokeL(b + 8, n - 1)
+    PokeW(b + 12, l) : PokeW(b + 14, w0) : PokeW(b + 16, 800 + k * 320) : PokeW(b + 18, 160 + k * 48) : PokeL(b + 20, 0)
+    x0 = sx * (1.0 - z) : places = at + 160 + k * 48 : low = 2 - l
+    If l = 0
+      x = x0 + z * 3.5 - 3.5
+      For g = 0 To 23
+        n = NaDown(x) : f = x - n : x = x + z * 8.0
+        If n < -16 : n = -16 : EndIf : If n > w : n = w : EndIf
+        PokeW(places + g * 2, n & $FFFF)
+        If g < 20
+          to = at + w0 + (g >> 2) * 16 + (g & 3) * 2
+          PokeW(to, NaPart16(1.0 - f)) : PokeW(to + 8, NaPart16(f))
+        EndIf
+      Next
+      w0 = w0 + 80
+    Else
+      x = x0
+      For g = 0 To 23
+        n = NaDown(x) + low : x = x + z * 8.0
+        If n < -16 : n = -16 : EndIf : If n > w : n = w : EndIf
+        PokeW(places + g * 2, n & $FFFF)
+      Next
+      For g = 0 To Bool(l = 4)
+        to = at + w0
+        For i = 0 To l * 2 - 1 : PokeQ(to + i * 8, 0) : Next
+        x = x0 + z * 8.0 * g : m = NaDown(x)
+        For i = 0 To 7
+          n = NaDown(x) : f = x - n : x = x + z
+          j = to + (n - m - i - low) * 16 + i * 2
+          PokeW(j, NaPart16(1.0 - f)) : PokeW(j + 16, NaPart16(f))
+        Next
+        w0 = w0 + l * 16
+      Next
+    EndIf
+  Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  MESH BUILDERS (run behind the dark door entering Act 5)
+; ----------------------------------------------------------------------
+Procedure.i NaMakeOrb(at.i, rgb.i)
+  Protected top.i, bot.i, i.i, nx.i, nz.i
+  Protected Dim ring.i[8]
+  If LpmMeshBegin(at, $1000, 8) = 0 : ProcedureReturn 0 : EndIf
+  top = LpmMeshVertex(0, 256, 0, 0, 32767, 0, rgb, 0, 0)
+  bot = LpmMeshVertex(0, -256, 0, 0, -32767, 0, rgb, 0, 0)
+  For i = 0 To 7
+    nx = LpmT3dTrunc(LpmT3dCos(i * 0.78539816) * 256.0) : nz = LpmT3dTrunc(LpmT3dSin(i * 0.78539816) * 256.0)
+    ring[i] = LpmMeshVertex(nx, 0, nz, nx * 127, 0, nz * 127, rgb, 0, 0)
+  Next
+  For i = 0 To 7
+    LpmMeshTriangle(top, ring[(i + 1) & 7], ring[i])
+    LpmMeshTriangle(bot, ring[i], ring[(i + 1) & 7])
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+Procedure NaDaisBand(r0.d, y0.d, r1.d, y1.d, c0.i, c1.i, warm.i, side.i)
+  Protected i.i, k.i, a.i, c.i, l.i
+  Protected Dim v.i[4], Dim r.d[2], Dim y.d[2], Dim g.i[2]
+  r[0] = r0 * 256.0 : r[1] = r1 * 256.0 : y[0] = y0 * 256.0 : y[1] = y1 * 256.0 : g[0] = c0 : g[1] = c1
+  For i = 0 To 23
+    For k = 0 To 3
+      a = i + Bool(k = 0 Or k = 3) : l = k >> 1
+      c = g[l]
+      If side : c = c * (195 + LpmT3dTrunc(55.0 * LpmT3dSin(a * 0.26179939))) / 255 : EndIf
+      If warm : c = (c << 16) | ((c * 204 / 255) << 8) | (c * 98 / 255) : Else : c = ((c * 226 / 255) << 16) | ((c * 226 / 255) << 8) | (c * 244 / 255) : EndIf
+      v[k] = LpmMeshVertex(LpmT3dTrunc(LpmT3dCos(a * 0.26179939) * r[l]), LpmT3dTrunc(y[l]), LpmT3dTrunc(LpmT3dSin(a * 0.26179939) * r[l]), 0, 32767, 0, c, 0, 0)
+    Next
+    LpmMeshQuad(v[0], v[1], v[2], v[3])
+  Next
+EndProcedure
+
+Procedure.i NaMakeDais(at.i, room.i)
+  If LpmMeshBegin(at, room, 8) = 0 : ProcedureReturn 0 : EndIf
+  NaDaisBand(2.25, 0.00, 2.25, 0.24, 115, 165, 0, 1)
+  NaDaisBand(2.25, 0.24, 1.80, 0.24, 195, 145, 0, 0)
+  NaDaisBand(1.80, 0.24, 1.80, 0.42, 105, 160, 0, 1)
+  NaDaisBand(1.80, 0.42, 1.80, 0.50, 255, 255, 1, 1)
+  NaDaisBand(1.80, 0.50, 1.66, 0.50, 255, 230, 1, 0)
+  NaDaisBand(1.66, 0.50, 0.95, 0.50, 200, 165, 0, 0)
+  NaDaisBand(0.95, 0.50, 0.02, 0.50, 165, 55, 0, 0)
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+Procedure.i NaLoadTeapotPart(src.i, at.i, room.i, v0.i, v1.i, t0.i, t1.i)
+  Protected i.i, p.i
+  If LpmMeshBegin(at, room, 8) = 0 : ProcedureReturn 0 : EndIf
+  p = src + 16 + v0 * 12
+  For i = v0 To v1 - 1
+    If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), $FFFFFF, 1008, 496) < 0 : ProcedureReturn 0 : EndIf
+    p = p + 12
+  Next
+  p = src + 16 + PeekL(src) * 12 + t0 * 6
+  For i = t0 To t1 - 1
+    If LpmMeshTriangle((PeekW(p) & $FFFF) - v0, (PeekW(p + 2) & $FFFF) - v0, (PeekW(p + 4) & $FFFF) - v0) = 0 : ProcedureReturn 0 : EndIf
+    p = p + 6
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+Procedure NaSparkTable(at.i, column.i)
+  Protected k.i, h.i, r.i, g.i, b.i, a.i, t.i
+  For k = 0 To 1023 : PokeW(at + k * 2, LpmT3dTrunc(LpmT3dSin(k * 0.00613592315) * 32767.0)) : Next
+  For h = 0 To 3
+    For k = 0 To 255
+      If column
+        If h = 0 : r = 120 : g = 215 : b = 255 : a = 185 : ElseIf h = 1 : r = 255 : g = 185 : b = 78 : a = 195 : ElseIf h = 2 : r = 255 : g = 250 : b = 220 : a = 240 : Else : r = 180 : g = 165 : b = 255 : a = 170 : EndIf
+      Else
+        t = k * 4 : If t > 255 : t = 255 : EndIf
+        If h = 0 : r = 255 - t * 165 / 255 : g = 255 - t * 25 / 255 : b = 255 : Else : r = 255 : g = 255 - t * 70 / 255 : b = 225 - t * 170 / 255 : EndIf
+        a = 245 : If k > 180 : a = 245 * (255 - k) / 75 : EndIf
+      EndIf
+      PokeL(at + 2048 + h * 1024 + k * 4, (r << 24) | (g << 16) | (b << 8) | a)
+    Next
+  Next
+  PokeL(at + 6144, $2468ACE1)
+EndProcedure
+
+Procedure NaState(p.i, x.d, y.d, z.d, vx.i, vy.i, vz.i, lives.d, size.d, tile.i, hue.i)
+  PokeL(p, LpmT3dTrunc(x * 65536.0)) : PokeL(p + 4, LpmT3dTrunc(y * 65536.0)) : PokeL(p + 8, LpmT3dTrunc(z * 65536.0))
+  PokeL(p + 12, vx) : PokeL(p + 16, vy) : PokeL(p + 20, vz)
+  PokeW(p + 24, LpmT3dTrunc(NaChance() * 65000.0) + 1) : PokeW(p + 26, LpmT3dTrunc(65535.0 / lives))
+  PokeW(p + 28, LpmT3dTrunc(size * 256.0)) : PokeB(p + 30, tile) : PokeB(p + 31, hue)
+EndProcedure
+
+Procedure NaMakeSparks()
+  Protected i.i, k.i, a.d, r.d, v.d, tile.i, hue.i
+  naSeed = $13579BDF
+  NaSparkTable(#NA_TABLE_F, 0) : NaSparkTable(#NA_TABLE_C, 1)
+  For i = 0 To 255
+    a = NaChance() * 6.2831853 : v = 65536.0 * (0.9 + NaChance() * 1.6)
+    tile = 4 : If i & 3 = 3 : tile = 6 : EndIf
+    NaState(#NA_STATES + i * 32, 0.0, 0.95, 0.0, LpmT3dTrunc(LpmT3dCos(a) * v), LpmT3dTrunc((4.6 + NaChance() * 2.4) * 65536.0), LpmT3dTrunc(LpmT3dSin(a) * v), 2.4 + NaChance() * 1.8, 0.12 + NaChance() * 0.08, tile, i >> 7)
+  Next
+  For i = 0 To 255
+    a = NaChance() : r = 1.45 + NaChance() * 0.55
+    If i & 3 = 0 : tile = 4 : hue = 2 : ElseIf i & 3 = 1 : tile = 6 : hue = 1 : ElseIf i & 3 = 2 : tile = 2 : hue = 0 : Else : tile = 7 : hue = 3 : EndIf
+    k = 14800 : If i & 1 : k = -14800 : EndIf
+    NaState(#NA_STATES + $2000 + i * 32, r * LpmT3dCos(a * 6.2831853), 0.3 + NaChance() * 4.4, r * LpmT3dSin(a * 6.2831853), k, LpmT3dTrunc(r * 65536.0), LpmT3dTrunc(a * 65535.0), 2.6 + NaChance() * 2.2, 0.09 + NaChance() * 0.06, tile, hue)
+  Next
+EndProcedure
+
+; Loads ab_prog2.n64rsp into #PROG and builds Act 5's scene, teapot, altar, orbs, SDF arch inscription and particles.
+; Everything must rest. 1, or 0.
+Procedure.i NaCome()
+  Protected f.i = #SPARE, texOff.i, texLen.i, teaOff.i, scOff.i, i.i, k.i, p.i, q.i, vs.i, ts.i, at.i = #NA_MESHES
+  LpmRspqWait(LpmRspqFence())
+  If FileLen(#FILE_PROG2) >= #PROG_ROOM - 128 : ProcedureReturn 0 : EndIf
+  rq = LpmRspqProgram(FileAt(#FILE_PROG2), #PROG)
+  If rq = 0 : ProcedureReturn 0 : EndIf
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  If LoadFile(#FILE_NAVE, f, $40000) = 0 Or PeekL(f) <> $4E415645 : ProcedureReturn 0 : EndIf
+  texOff = PeekL(f + 4) : texLen = PeekL(f + 8) : teaOff = PeekL(f + 12) : scOff = PeekL(f + 20)
+  If texLen <> #NA_TEX_BYTES : ProcedureReturn 0 : EndIf
+  For i = 0 To texLen - 4 Step 4 : PokeL(#NA_TEX + i, PeekL(f + texOff + i)) : Next
+  ; 1. Sanctuary architecture meshes
+  naParts = PeekL(f + scOff)
+  If naParts < 1 Or naParts > #NA_PARTS_MOST : ProcedureReturn 0 : EndIf
+  For k = 0 To naParts - 1
+    p = f + scOff + 8 + k * 32
+    vs = PeekL(p) : ts = PeekL(p + 4) : naPartTex[k] = PeekL(p + 16)
+    q = f + scOff + PeekL(p + 12) : p = f + scOff + PeekL(p + 8)
+    If LpmMeshBegin(at, #NA_MESHES_END - at, 8) = 0 : ProcedureReturn 0 : EndIf
+    For i = 1 To vs
+      If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), PeekL(p + 12), PeekW(p + 16), PeekW(p + 18)) < 0 : ProcedureReturn 0 : EndIf
+      p = p + 20
+    Next
+    For i = 1 To ts
+      If LpmMeshTriangle(PeekW(q) & $FFFF, PeekW(q + 2) & $FFFF, PeekW(q + 4) & $FFFF) = 0 : ProcedureReturn 0 : EndIf
+      q = q + 6
+    Next
+    naPart[k] = LpmMeshEnd() : If naPart[k] = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 63) & ~63
+  Next
+  ; 2. Chrome Utah Teapot (body + spout)
+  p = f + teaOff
+  naTeapot = NaLoadTeapotPart(p, at, #NA_MESHES_END - at, 0, PeekL(p + 8), 0, PeekL(p + 12))
+  If naTeapot = 0 : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 63) & ~63
+  naSpout = NaLoadTeapotPart(p, at, #NA_MESHES_END - at, PeekL(p + 8), PeekL(p), PeekL(p + 12), PeekL(p + 4))
+  If naSpout = 0 : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 63) & ~63
+  naGroups = PeekL(naTeapot + 20) >> 3 : naSpoutGroups = PeekL(naSpout + 20) >> 3
+  ; 3. Altar dais and two orbiting glowing orbs
+  naDais = NaMakeDais(at, #NA_MESHES_END - at) : If naDais = 0 : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 63) & ~63
+  naOrb1 = NaMakeOrb(at, $73FFFF) : If naOrb1 = 0 : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 63) & ~63
+  naOrb2 = NaMakeOrb(at, $FFDC6E) : If naOrb2 = 0 : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 63) & ~63
+  ; 4. Run 1 SDF inscription ("IN LUMINE TUO") on the gothic chancel arch beam
+  If LoadFile(#FILE_SDF, #SPARE, $10000) = 0 : ProcedureReturn 0 : EndIf
+  naSdfFirst = foSdfFirst + foSdfCount
+  naSdfCount = LoadSdfRun(1, naSdfFirst, at, #NA_MESHES_END)
+  If naSdfCount = 0 : ProcedureReturn 0 : EndIf
+  LpmCacheWritebackData(#NA_MESHES, #NA_MESHES_END - #NA_MESHES)
+  LpmT3dPerspective(#NA_P, 50.0, 320.0 / 216.0, #NA_NEAR, #NA_FAR)
+  AoOpen(#NA_AO_HALF, #NA_AO_CNT, #NA_AO_SHD, #NA_AO_NUM)
+  NaTapsInit()
+  NaMakeSparks()
+  naSec = 0.0 : naLevel = 0 : naCalm = 0 : naWide = 160 : naPairs = 3 : naSparks = 256
+  LpmRdpTmemReset()
+  ProcedureReturn 1
+EndProcedure
+
+Procedure NaEnter(c.i)
+  Protected t.i = LpmCpuCount()
+  If NaCome() = 0 : naDoorOk = 0 : EndIf
+  NaMake(c)
+  naDoorUs = Us(LpmCpuCount() - t)
+EndProcedure
+
+; Leaves Act 5 behind the dark door: restores ab_prog.n64rsp and clears #SMALL for Act 1's reflections.
+Procedure NaGo()
+  Protected k.i
+  LpmRspqWait(LpmRspqFence())
+  rq = LpmRspqProgram(FileAt(0), #PROG)
+  If rq = 0 : naDoorOk = 0 : EndIf
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+  LpmCacheInvalidateData($80600000, $48000)
+  For k = #SMALL To #SMALL + 3 * #SMALL_ROOM - 8 Step 8 : PokeQ(k, 0) : Next
+  LpmRdpTmemReset()
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  PER-PICTURE SETUP (NaLoad, NaMake)
+; ----------------------------------------------------------------------
+Procedure NaLoad()
+  If wholeAct <> 4 : ProcedureReturn : EndIf
+  If wholeUs > #NA_HIGH
+    If naLevel < 3 : naLevel = naLevel + 1 : EndIf
+    naCalm = 0
+  ElseIf naLevel > 0 And ((naLevel > 1 And wholeUs < #NA_LOW) Or wholeUs < #NA_WIDE_LOW)
+    naCalm = naCalm + 1
+    If naCalm > #NA_CALM : naLevel = naLevel - 1 : naCalm = 0 : EndIf
+  Else
+    naCalm = 0
+  EndIf
+  naWide = 160 : If naLevel >= 1 : naWide = 80 : EndIf
+  naPairs = 3 : If naLevel >= 2 : naPairs = 2 : EndIf
+  naSparks = 256 : If naLevel >= 3 : naSparks = 128 : EndIf
+EndProcedure
+
+Procedure NaTurned(ob.i, x.d, y.d, z.d, deg.d, size.d)
+  LpmT3dIdentity(#NA_M)
+  LpmT3dTranslate(#NA_M, x, y, z)
+  LpmT3dRotate(#NA_M, deg, 0.0, 1.0, 0.0)
+  LpmT3dScale(#NA_M, size, size, size)
+  LpmT3dObject(ob, #NA_M)
+EndProcedure
+
+Procedure NaInward(at.i, x.d, y.d, z.d)
+  Protected k.i
+  For k = 0 To 2
+    PokeW(at + k * 2, LpmT3dTrunc((LpmT3dM(#NA_M, 0, k) * x + LpmT3dM(#NA_M, 1, k) * y + LpmT3dM(#NA_M, 2, k) * z) * 32767.0 / #NA_SIZE) & $FFFF)
+  Next
+  PokeW(at + 6, 0)
+EndProcedure
+
+Procedure NaChromeLight(at.i, c.i, h.i, tx.d, ty.d, tz.d, x.d, y.d, z.d, rgb.i, shine.i)
+  Protected vx.d = ex - tx, vy.d = ey - ty, vz.d = ez - tz, d.d, att.d, k.i
+  d = LpmT3dSqrt(vx * vx + vy * vy + vz * vz) : If d < 0.001 : d = 1.0 : EndIf
+  vx = vx / d : vy = vy / d : vz = vz / d
+  x = x - tx : y = y - ty : z = z - tz
+  d = x * x + y * y + z * z
+  att = 1.0 / (1.0 + 0.025 * d)
+  d = LpmT3dSqrt(d) : If d < 0.001 : d = 1.0 : EndIf
+  x = x / d : y = y / d : z = z / d
+  NaInward(at, x, y, z)
+  x = x + vx : y = y + vy : z = z + vz
+  d = LpmT3dSqrt(x * x + y * y + z * z) : If d < 0.001 : d = 1.0 : EndIf
+  NaInward(at + 8, x / d, y / d, z / d)
+  For k = 0 To 2
+    PokeW(c + k * 2, LpmT3dTrunc(((rgb >> (16 - k * 8)) & 255) * att))
+    PokeW(h + k * 2, LpmT3dTrunc(((shine >> (16 - k * 8)) & 255) * att))
+  Next
+  PokeW(c + 6, 0) : PokeW(h + 6, 0)
+EndProcedure
+
+Procedure NaAtLight(p.i, packed.i, n.i, x.d, y.d, z.d)
+  Protected i.i, w.i, dx.i = LpmT3dTrunc((x - #NA_CX) * 65536.0), dy.i = LpmT3dTrunc((y - 0.95) * 65536.0), dz.i = LpmT3dTrunc((z - #NA_CZ) * 65536.0)
+  packed = $A0000000 | (packed & $1FFFFFFF)
+  For i = 0 To n - 1
+    If (PeekL(p + 24) & $FFFF0000) = 0
+      w = packed + (i >> 3) * 128 + (i & 7) * 2
+      PokeL(p, PeekL(p) + dx) : PokeL(p + 4, PeekL(p + 4) + dy) : PokeL(p + 8, PeekL(p + 8) + dz)
+      PokeW(w, PeekL(p) >> 8) : PokeW(w + 16, PeekL(p + 4) >> 8) : PokeW(w + 32, PeekL(p + 8) >> 8)
+    EndIf
+    p = p + 32
+  Next
+EndProcedure
+
+Procedure NaMake(c.i)
+  Protected cp.d, fx.d, fy.d, fz.d, r.d, d.d, u.d, fade_.i, p.i, q.i, sz.d, sx.d, sy.d
+  Protected fr.i = #NA_FRAMES + c * $1000, ob.i = #NA_OBJECTS + c * $400, nu.i = #NA_LS_NUM + c * $A00
+  Protected at.i = #NA_CHROME + c * $80, ty.d = #NA_DAIS_TOP + 0.78 * #NA_SIZE, hx.d, hz.d, hr.d, cs.d = 1.0, sn.d = 0.0
+  Protected camAt.i = #NA_CAMERA + c * $100, rr.i, cc.i, fxi.i, scale.d = 4.0 / #NA_NEAR, to_.i = #NA_PACKED + c * $4000, wNow.i
+  naSec = naSec + 0.05
+  wNow = naWide : If s_dark[c] > 0 : wNow = 80 : EndIf       ; (a door's dark adds a full-screen pass: use 80 x 60 shafts behind it)
+  s_view[c] = view : naWideSet[c] = wNow : naPairsSet[c] = naPairs
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : fy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : fx = lpm_t3d_sin * cp : fz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#NA_V, ex, ey, ez, ex + fx, ey + fy, ez + fz, 0.0, 1.0, 0.0)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  ; Moon gently sweeps behind the gothic rose window
+  naMoonAz = 8.5 * LpmT3dSin(naSec * 0.22)
+  naMoonEl = 25.0 + 2.5 * LpmT3dCos(naSec * 0.17)
+  LpmT3dSinCos(LpmT3dRad(naMoonEl)) : naSdy = lpm_t3d_sin : r = lpm_t3d_cos
+  LpmT3dSinCos(LpmT3dRad(naMoonAz)) : naSdx = lpm_t3d_sin * r : naSdz = -lpm_t3d_cos * r
+  d = fx * naSdx + fy * naSdy + fz * naSdz
+  If d < 0.2
+    fade_ = 0 : naMoonX = -1000.0 : naMoonY = 54.0
+  Else
+    LpmT3dProject(#NA_P, #NA_V, ex + naSdx * 100.0, ey + naSdy * 100.0, ez + naSdz * 100.0)
+    naMoonX = lpm_t3d_px : naMoonY = lpm_t3d_py
+    u = (d - 0.2) * 2.5 : If u > 1.0 : u = 1.0 : EndIf
+    fade_ = LpmT3dTrunc(u * u * (3.0 - 2.0 * u) * 256.0)
+  EndIf
+  naFade[c] = fade_ : naMoonXs[c] = naMoonX : naMoonYs[c] = naMoonY
+  ; Frame blocks: +0 solid lit stone, +$300 sky (no Z), +$600 spout (no cull), +$900 unlit Z (teapot, dais, SDF)
+  LpmT3dAmbient(0.36, 0.40, 0.54)
+  LpmT3dLights(1)
+  LpmT3dLightDir(0, naSdx, naSdy, naSdz, 0.86, 0.82, 0.72, 0.0, 0.0, 0.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT | #T3D_F_CULL_BACK)
+  LpmT3dFrame(fr, #NA_P, #NA_V)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_SHADE)
+  LpmT3dFrame(fr + $300, #NA_P, #NA_V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE)
+  LpmT3dFrame(fr + $600, #NA_P, #NA_V)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(fr + $900, #NA_P, #NA_V)
+  LpmT3dFrustum(@naFrustum[0], #NA_P, #NA_V)
+  ; Object blocks: +0 building, +$80 sky, +$100 teapot, +$180 dais, +$200 orb1, +$280 orb2
+  LpmT3dIdentity(#NA_M) : LpmT3dObject(ob, #NA_M)
+  LpmT3dTranslate(#NA_M, ex, ey, ez) : LpmT3dRotate(#NA_M, -naMoonAz, 0.0, 1.0, 0.0) : LpmT3dScale(#NA_M, 100.0, 100.0, 100.0)
+  LpmT3dObject(ob + $80, #NA_M)
+  NaTurned(ob + $180, #NA_CX, 0.0, #NA_CZ, 0.0, 1.0)
+  ; Orbiting moonlit cyan & golden candle orbs around the altar
+  naL1x = #NA_CX + 2.55 * LpmT3dCos(naSec * 1.10)
+  naL1y = 2.25 + 0.45 * LpmT3dSin(naSec * 1.65)
+  naL1z = #NA_CZ + 2.55 * LpmT3dSin(naSec * 1.10)
+  naL2x = #NA_CX + 2.75 * LpmT3dCos(-naSec * 0.88 + 2.40)
+  naL2y = 2.00 + 0.45 * LpmT3dCos(naSec * 1.35)
+  naL2z = #NA_CZ + 2.75 * LpmT3dSin(-naSec * 0.88 + 2.40)
+  NaTurned(ob + $200, naL1x, naL1y, naL1z, naSec * 120.0, 0.12)
+  NaTurned(ob + $280, naL2x, naL2y, naL2z, -naSec * 110.0, 0.12)
+  ; Spherical UV chrome UBO for Utah Teapot
+  NaTurned(ob + $100, #NA_CX, ty, #NA_CZ, naSec * 16.0, #NA_SIZE)
+  hx = ex - #NA_CX : hz = ez - #NA_CZ : hr = LpmT3dSqrt(hx * hx + hz * hz)
+  If hr > 0.001 : cs = hz / hr : sn = hx / hr : EndIf
+  LpmT3dMul(#NA_MV, #NA_V, #NA_M)
+  For p = 0 To 2
+    PokeW(at + p * 2, LpmT3dTrunc((cs * LpmT3dM(#NA_MV, 0, p) + sn * LpmT3dM(#NA_MV, 2, p)) * 944.0 / #NA_SIZE) & $FFFF)
+    PokeW(at + 16 + p * 2, LpmT3dTrunc(LpmT3dM(#NA_MV, 1, p) * -448.0 / #NA_SIZE) & $FFFF)
+  Next
+  PokeW(at + 6, 1008) : PokeQ(at + 8, 0) : PokeW(at + 22, 496) : PokeQ(at + 24, 0)
+  PokeW(at + 64, 130) : PokeW(at + 66, 140) : PokeW(at + 68, 168) : PokeW(at + 70, 255)
+  NaChromeLight(at + 32, at + 72, at + 88, #NA_CX, ty, #NA_CZ, naL1x, naL1y, naL1z, $4EEBFF, $D3FFFF)
+  NaChromeLight(at + 48, at + 80, at + 96, #NA_CX, ty, #NA_CZ, naL2x, naL2y, naL2z, $FFB036, $FFF0A0)
+  PokeQ(at + 104, 0) : PokeQ(at + 112, $00FF00FF00FF00FF) : PokeQ(at + 120, $00FF00FF00FF00FF)
+  ; Step and pack 256 Z-buffered particles
+  q = naSparks >> 2 : p = LpmT3dTrunc(naSec * 12.0) & $FFFF
+  StepAndPackParticlesAsm(#NA_STATES, to_, q, 2, 3277, p, #NA_TABLE_F, 0)
+  NaAtLight(#NA_STATES, to_, q, naL1x, naL1y, naL1z)
+  StepAndPackParticlesAsm(#NA_STATES + $1000, to_ + q * 16, q, 2, 3277, p, #NA_TABLE_F, 0)
+  NaAtLight(#NA_STATES + $1000, to_ + q * 16, q, naL2x, naL2y, naL2z)
+  StepAndPackParticlesAsm(#NA_STATES + $2000, to_ + q * 32, q * 2, 3, 3277, p, #NA_TABLE_C, 0)
+  naInAir[c] = q * 4
+  ; Particle camera (matched to Abbey's 320 x 216 viewport: y scale = -108/128 = -1 + $2800/65536, cy = 108)
+  LpmT3dMul(#NA_VP, #NA_P, #NA_V)
+  LpmT3dTranslate(#NA_VP, #NA_CX, 0.0, #NA_CZ)
+  For rr = 0 To 3
+    For cc = 0 To 3
+      d = LpmT3dM(#NA_VP, rr, cc) * scale
+      If cc < 3 : d = d / 256.0 : EndIf
+      fxi = LpmT3dTrunc(d * 65536.0)
+      PokeW(camAt + rr * 16 + cc * 2, (fxi >> 16) & $FFFF) : PokeW(camAt + rr * 16 + 8 + cc * 2, fxi & $FFFF)
+    Next
+  Next
+  PokeW(camAt + 64, 1) : PokeW(camAt + 66, $4000) : PokeW(camAt + 68, -1) : PokeW(camAt + 70, $2800)
+  PokeW(camAt + 72, $007F) : PokeW(camAt + 74, $FE00) : PokeW(camAt + 76, LpmT3dTrunc(216.0 * LpmT3dM(#NA_P, 1, 1) * scale)) : PokeW(camAt + 78, 256)
+  PokeW(camAt + 80, 160) : PokeW(camAt + 82, 108) : PokeW(camAt + 84, 16384) : PokeW(camAt + 86, 1)
+  PokeW(camAt + 88, 0) : PokeW(camAt + 90, 4) : PokeW(camAt + 92, 63) : PokeW(camAt + 94, 32767)
+  PokeW(camAt + 96, 7168)
+  For rr = 1 To 26 : PokeW(camAt + 96 + rr * 2, 7168 / rr) : Next
+  PokeL(camAt + 160, (#NA_DRAWN + c * $10) & $7FFFFF)
+  ; Volumetric light shafts numbers
+  sz = 320 / wNow
+  sx = (naMoonX - (sz - 1.0) * 0.5) / sz : sy = (naMoonY - sz * 0.5) / sz
+  NaMaskNumbers(nu, sx, sy, wNow)
+  For p = 0 To 2 : NaPassNumbers(nu + $40 + p * 800, p, sx, sy, wNow, fade_) : Next
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  DRAWING (one picture under way; Prepare runs while the scene renders)
+; ----------------------------------------------------------------------
+Procedure NaStretch(from.i, w.i, x0.i)
+  Protected k.i, n.i, lines.i = 24, y.i, more.i = 1, h.i = w * 3 / 4, z.i = 320 / w
+  If w = 80 : lines = 30 : EndIf
+  LpmRdpTextureForget(from)
+  n = h / lines
+  For k = 0 To n - 1
+    If k = n - 1 : more = 0 : EndIf
+    y = k * lines
+    If LpmRdpLoadTextureSub(from, w, 0, y, w, lines + more, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x0, y * z, 320, (y + lines) * z, x0 * 32 / z, y * 32, 1024 / z, 1024 / z)
+  Next
+EndProcedure
+
+Procedure NaHeadUp(c.i)
+  Protected a.s, v.i = s_view[c]
+  If v = 1 : LpmRdpModeFlat(255, 208, 64, 255) : LpmRdpFillRect(159, 0, 161, #AB_LINES) : EndIf
+  Darken(0, #AB_LINES, s_dark[c])
+  LpmRdpModeFill(LpmRgb16(0, 0, 0))
+  LpmRdpFillRect(0, #AB_LINES, 320, 240)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  HoShow()
+  Select v
+    Case 0 : a = "^1Sanctuary: shafts, SSAO, chrome, sparks, SDF^0"
+    Case 1 : a = "^1Off and on^0"
+    Case 2 : a = "^1Ambient occlusion alone^0"
+    Case 3 : a = "^1Light shafts alone^0"
+    Default : a = "^1Plain sanctuary^0"
+  EndSelect
+  LpmTextPrint(small, 20, 215, a)
+  LpmTextPrint(small, 20, 226, Tenth((LpmDisplayFps100() + 5) / 10) + " fps  late " + Str(late) + "  CPU " + Tenth(cpuUs / 100) + "  all " + Tenth(wholeUs / 100) + " ms  sparks " + Str(naDrawnSparks))
+EndProcedure
+
+Procedure NaEnded()
+  Protected n.i
+  cpuUs = Us(cpuDone - startAt - waited)
+  wholeUs = Us(cpuDone - startAt) : wholeAct = 4
+  n = Us(drawnAt - startAt) : If n > wholeUs : wholeUs = n : EndIf
+  If drawn - drawnBase <> ends : phaseErrs = phaseErrs + 1 : EndIf
+  naDrawnSparks = PeekL(#NA_DRAWN + ((picture + 2) % 3) * $10)
+EndProcedure
+
+Procedure NaPicture(more.i)
+  Protected c.i = picture % 3, k.i = picture & 1, fb.i = NextBuffer(1), a.i, i.i, h.i, p.i, v.i = s_view[c]
+  Protected fr.i = #NA_FRAMES + c * $1000, ob.i = #NA_OBJECTS + c * $400, nu.i = (#NA_LS_NUM + c * $A00) & $7FFFFF
+  Protected x.i, y.i, t.i, ma.i = #NA_MASK & $7FFFFF, mb.i = #NA_SHAFTS & $7FFFFF, fAo.i, fLs.i
+  Started()
+  s_fb[c] = fb
+  LpmRdpAttach(fb)
+  LpmRdpAttachTarget(fb, 320, 240, 16, 320)
+  LpmRdpZBuffer(#ZBUFFER) : LpmRdpZClear()
+  LpmRdpScissor(0, 0, 320, #AB_LINES)
+  ; 1. Sky dome + harvest moon disc (no Z write so open sky stays $FFFC for light shafts)
+  LpmRdpMode3D(0, 0, 0) : LpmRdpDepth(#LPM_Z_OFF) : LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr + $300, ob + $80, naPart[0]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If naMoonXs[c] > -64.0 And naMoonXs[c] < 384.0 And naMoonYs[c] > -64.0 And naMoonYs[c] < 280.0
+    If LpmRdpLoadTexture(#NA_TEX_MOON, 64, 64, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpModeOneCycle(1) : LpmRdpFilter(#LPM_FILTER_BILINEAR) : LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+    LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+    LpmRdpPrimColour(248, 250, 255, 255) : LpmRdpEnvColour(150, 175, 235, 255)
+    x = NaDown(naMoonXs[c]) : y = NaDown(naMoonYs[c])
+    LpmRdpTextureRectSub(x - 56, y - 56, x + 56, y + 56, LpmT3dTrunc((x + 1 - naMoonXs[c]) * 16.0), LpmT3dTrunc((y + 1 - naMoonYs[c]) * 16.0), 576, 576)
+  EndIf
+  ; 2. Solid sanctuary stone architecture (with Z buffer)
+  LpmRdpMode3D(1, 1, 0) : LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For i = 1 To naParts - 1
+    If LpmT3dVisible(@naFrustum[0], ob, naPart[i])
+      h = LpmRdpLoadTexture(#NA_TEX + naPartTex[i] * 2048, 64, 64, #LPM_TEX_I4 | #LPM_TEX_WRAP)
+      LpmT3dRdpFlush(rq)
+      If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, ob, naPart[i]) = 0 : drawErrs = drawErrs + 1 : EndIf
+    EndIf
+  Next
+  ; 3. Spherical UV Chrome Utah Teapot + Altar Dais + Orbiting Orbs
+  LpmRspqCmd(rq, #GH_CMD_SPHERE, (naTeapot + 80) & $7FFFFF, naGroups, (#NA_CHROME + c * $80) & $7FFFFF)
+  LpmRspqCmd(rq, #GH_CMD_SPHERE, (naSpout + 80) & $7FFFFF, naSpoutGroups, (#NA_CHROME + c * $80) & $7FFFFF)
+  h = LpmRdpLoadTexture(#NA_TEX_ENV, 64, 32, #LPM_TEX_RGBA16)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr + $900, ob + $100, naTeapot) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr + $600, ob + $100, naSpout) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr + $900, ob + $180, naDais) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr + $900, ob + $200, naOrb1) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, fr + $900, ob + $280, naOrb2) = 0 : drawErrs = drawErrs + 1 : EndIf
+  ; 4. 3D Signed-Distance-Field Text ("IN LUMINE TUO") on the gothic chancel arch
+  SdfDrawRun(fr + $900, ob, naSdfFirst, naSdfCount, @naFrustum[0])
+  ; 5. 3D Z-Buffered Textured Particles (unless view = 4 plain)
+  If v <> 4
+    h = LpmRdpLoadTexture(#NA_TEX_SPARKS, 64, 32, #LPM_TEX_IA16)
+    If h
+      LpmRdpModeOneCycle(0) : LpmRdpFilter(#LPM_FILTER_BILINEAR) : LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+      LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO)
+      LpmRdpAlphaCompare(26) : LpmRdpBlender(#LPM_BLEND_MULTIPLY) : LpmRdpDepth(#LPM_Z_TEST) : LpmRdpPrimDepth(0)
+      LpmRspqRdpFlush(rq)
+      LpmRspqCmd7(rq, #GH_CMD_SPARKS, (#NA_PACKED + c * $4000) & $7FFFFF, naInAir[c] >> 3, (#NA_CAMERA + c * $100) & $7FFFFF, (#NA_RDPLISTS + c * $A000) & $7FFFFF, (h & 7) - 1, 0, #AB_LINES)
+      LpmRdpSyncPipe() : LpmRdpForget() : LpmRdpPrimDepth(-1) : LpmRdpBlender(0) : LpmRdpAlphaCompare(0)
+    EndIf
+  EndIf
+  ; End scene target: overlap Prepare() for next picture while RSP + RDP finish the 3D scene
+  a = EndTarget()
+  If more : Prepare() : EndIf
+  WaitDrawn(a)
+  ; 6. Post-process on the finished Z buffer: SSAO + Volumetric Light Shafts (pipelined!)
+  If v <> 4
+    LpmRdpScissor(0, 0, 320, #AB_LINES)
+    ; Run SSAO first and kick AoPaint to RDP before queuing Light Shafts so RDP paints AO while RSP computes shafts!
+    If v <> 3
+      i = ao_numbers + k * 320
+      If ao_has[k] <> 5 * 8 + naPairsSet[c] : AoSetNumbers(i, 5, naPairsSet[c]) : ao_has[k] = 5 * 8 + naPairsSet[c] : EndIf
+      LpmRspqCmd(rq, #AO_CMD_DEPTH, #ZBUFFER & $7FFFFF, ao_half & $7FFFFF, 0)
+      LpmRspqCmd7(rq, #AO_CMD_OCCLUDE, ao_half & $7FFFFF, ao_counts & $7FFFFF, i & $7FFFFF, naPairsSet[c], 0, 0, 0)
+      LpmRspqCmd(rq, #AO_CMD_BLUR, ao_counts & $7FFFFF, ao_shade & $7FFFFF, #AO_STRENGTH)
+      fAo = LpmRspqFence()
+      t = LpmCpuCount() : LpmRspqWait(fAo) : waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+      AoPaint(160 * Bool(v = 1), Bool(v = 2))
+      LpmRdpKick()
+    EndIf
+    ; Compute Volumetric Light Shafts on RSP while RDP finishes AoPaint, then overlay moonbeams!
+    If v <> 2 And naFade[c] > 0
+      LpmRspqCmd7(rq, #LS_CMD_MASK, #ZBUFFER & $7FFFFF, ma, nu, #NA_LS_ANS & $7FFFFF, 0, 0, 0)
+      For p = 0 To 2
+        LpmRspqCmd7(rq, #LS_CMD_BLUR, ma, mb, nu + $40 + p * 800, (#NA_LS_ANS + 16 + p * 16) & $7FFFFF, 0, 0, 0)
+        t = ma : ma = mb : mb = t
+      Next
+      fLs = LpmRspqFence()
+      t = LpmCpuCount() : LpmRspqWait(fLs) : waited = waited + ((LpmCpuCount() - t) & $FFFFFFFF)
+      LpmRdpDepth(#LPM_Z_OFF)
+      If v = 3 : LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, 0, 320, #AB_LINES) : EndIf
+      LpmRdpModeOneCycle(1) : LpmRdpFilter(#LPM_FILTER_BILINEAR) : LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_SAME)
+      LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ONE, #LPM_CC_TEX0, #LPM_CC_TEX0, #LPM_CC_TEX0)
+      LpmRdpPrimColour(238, 244, 255, 255) : LpmRdpEnvColour(128, 158, 224, 255)
+      NaStretch(#NA_SHAFTS, naWideSet[c], 160 * Bool(v = 1))
+      LpmRdpKick()
+    EndIf
+  EndIf
+  LpmRdpScissor(0, 0, 320, 240)
+  LpmRdpDepth(#LPM_Z_OFF)
+  NaHeadUp(c)
+  LpmRspqRdpDetachShow(rq, fb)
+  sent = sent + 1
+  fence[c] = LpmRspqFence()
+  cpuDone = LpmCpuCount()
+  picture = picture + 1
+  ends = 2
+EndProcedure

@@ -1,0 +1,267 @@
+; ======================================================================
+;  ab_engine.n64 - the two techniques' own parts: their numbers for the RSP, and what the RDP draws of them
+; ======================================================================
+;  ShNumbers(c)     the 256 bytes the comparison wants: picture set c's light as its camera sees it (ab_shadow.n64rsp lists them)
+;  ShPaint(b, x)    the shade over the picture from column x (even) on
+;  RowNumbers(c)    the reflections' numbers, one set a row of the small picture (ab_mirror.n64rsp lists them)
+;  ShrinkOf(i)      the small pictures of picture buffer i: a block of RDP commands, recorded once
+;  Lay(c, b, x, alone)   the reflections over the ground
+;
+;  THE DEPTH'S NUMBERS. U = K / w - C0, w the distance along the view, K = 131,072 f n / (f - n), C0 = 131,072 n / (f - n). U has 15 bits:
+;  nearer than 4 n it stays at its most. The camera's planes are 0.5 and 32 m: it keeps 2 m (6.6 feet) from everything. The lantern has
+;  planes of its own, 0.2 and 40 m, and keeps 0.8 m: it hangs low, so that its mirror image is in the picture too.
+;  THE SHADE LIES OVER THE PICTURE before the small pictures are made of it: so the ground mirrors the shadows too.
+; ======================================================================
+#SH_SIZE = 160                            ; the map: texels wide and high
+#SH_NEAR = 0.2 : #SH_FAR = 40.0           ; the lantern's planes
+#SH_K = 26345.648 : #SH_C0 = 658
+#CAM_FOV = 50.0                           ; the camera: the picture's height in degrees
+#CAM_TAN = 0.46630766                     ; tan 25
+#CAM_F = 231.60674                        ; 108 / tan 25: pixels a meter at depth 1
+#CAM_NEAR = 0.5 : #CAM_FAR = 32.0
+#CAM_K = 66576.254 : #CAM_B = 2080.508 : #CAM_C0 = 2081
+#SH_FULL = 8064                           ; all of the light, 63 x 128
+#SH_DARKEST = 206                         ; of 255: how much of the night lies over a place without light
+#SH_STEP = 4                              ; the blur: Z words' upper bytes this far apart are two surfaces
+#SH_TAN = 3.2                             ; the tangent of half the lantern's view
+#SH_EDGE = 0.97 : #SH_INNER = 0.70        ; the round edge: no light outside, all inside, of the view's half
+#SH_REACH = 5.0                           ; from this distance on the light falls off, m
+#SH_BIAS = 0.10                           ; m along the light's way
+#BEHIND = 250.0                           ; how thick a thing is for a mirrored ray, U, where the ground's own is over 8,000
+#DAMP = 11800                             ; of 32,768: the damp stone's part of a puddle's strength
+
+; x rounded, its lower 32 bits
+Procedure.i Fix(x.d)
+  If x < 0.0 : ProcedureReturn LpmT3dTrunc(x - 0.5) & $FFFFFFFF : EndIf
+  ProcedureReturn LpmT3dTrunc(x + 0.5) & $FFFFFFFF
+EndProcedure
+
+; The light and the camera have different planes. The comparison's three sums give X, Y and W; it takes R = 65,536 / W, then X R and Y R (the
+; place in the map) and (U + C0) R (the depth there). All three sums x K camera / K light: the place stays, for the scale is in X and in R,
+; and the depth comes out as the light's own U + C0.
+Procedure ShNumbers(c.i)
+  Protected at.i = #NUMBERS + c * #SET, v.i = #V + c, s.i = #LV + c
+  Protected j.i, i.i, b.i, n.i, h.d = #SH_SIZE * 0.5, g.d, dx.d, dy.d, dz.d, a0.d, a1.d, a2.d, sc.d, r1.d, r0.d, q.d, k.d = #CAM_K / #SH_K
+  Protected ax.i, by.i, e.i, dr.d, du.d, df.d
+  g = h / #SH_TAN
+  dx = ex - litX[c] : dy = ey - litY[c] : dz = ez - litZ[c]
+  For j = 0 To 2
+    ; the row of the light's view: X = texels right x w, Y = texels down x w, W = the distance
+    a0 = -LpmT3dM(s, 2, 0) : a1 = -LpmT3dM(s, 2, 1) : a2 = -LpmT3dM(s, 2, 2) : sc = 4194304.0
+    If j < 2
+      q = g : If j : q = -g : EndIf
+      a0 = a0 * h + LpmT3dM(s, j, 0) * q : a1 = a1 * h + LpmT3dM(s, j, 1) * q : a2 = a2 * h + LpmT3dM(s, j, 2) * q : sc = 65536.0
+    EndIf
+    sc = sc * k
+    dr = a0 * LpmT3dM(v, 0, 0) + a1 * LpmT3dM(v, 0, 1) + a2 * LpmT3dM(v, 0, 2)
+    du = a0 * LpmT3dM(v, 1, 0) + a1 * LpmT3dM(v, 1, 1) + a2 * LpmT3dM(v, 1, 2)
+    df = -(a0 * LpmT3dM(v, 2, 0) + a1 * LpmT3dM(v, 2, 1) + a2 * LpmT3dM(v, 2, 2))
+    ax = LpmT3dTrunc(sc * dr * 2.0 / #CAM_F) : by = -LpmT3dTrunc(sc * du * 2.0 / #CAM_F)
+    b = Fix(sc * (df - dr * (160.0 / #CAM_F) + du * (108.0 / #CAM_F)))
+    e = Fix(sc * (a0 * dx + a1 * dy + a2 * dz) * (65536.0 / #CAM_K))
+    For i = 0 To 7
+      n = b + ax * i
+      PokeW(at + j * 32 + i * 2, (n >> 16) & $FFFF) : PokeW(at + j * 32 + 16 + i * 2, n & $FFFF)
+    Next
+    PokeL(at + 96 + j * 4, e) : PokeL(at + 112 + j * 4, by & $FFFFFFFF)
+    PokeL(at + 128 + j * 4, (ax * 8 - by * 8) & $FFFFFFFF) : PokeL(at + 144 + j * 4, (by * 8 - ax * 160) & $FFFFFFFF)
+  Next
+  PokeW(at + 108, 1) : PokeW(at + 110, 512) : PokeL(at + 124, 0) : PokeL(at + 140, 0) : PokeL(at + 156, 0)
+  r1 = LpmT3dTrunc(#SH_EDGE * h * #SH_EDGE * h) : r0 = #SH_INNER * h * #SH_INNER * h
+  PokeW(at + 160, #SH_SIZE >> 1) : PokeW(at + 162, LpmT3dTrunc(r1))
+  n = Fix(-65536.0 * #SH_FULL / (r1 - r0)) : PokeW(at + 164, n & $FFFF) : PokeW(at + 166, (n >> 16) & $FFFF)
+  n = Fix(65536.0 * 32767.0 * #SH_REACH / #SH_K) : PokeW(at + 168, n & $FFFF) : PokeW(at + 170, (n >> 16) & $FFFF)
+  PokeW(at + 172, Fix(#SH_BIAS * 65536.0 * 65536.0 / #SH_K) & $FFFF) : PokeW(at + 174, 6 - #SH_C0)
+  PokeW(at + 176, #CAM_C0) : PokeW(at + 178, 16) : PokeW(at + 180, #SH_FULL) : PokeW(at + 182, #SH_SIZE * 2)
+  PokeW(at + 184, 2) : PokeW(at + 186, 32767) : PokeW(at + 188, $8000) : PokeW(at + 190, 0)
+  For i = 0 To 15
+    n = PeekL(?bayer + i * 4) : b = at + 192 + (i >> 2) * 16 + (i & 3) * 2
+    PokeW(b, Fix((((n & 3) * 0.5 - 0.75) + 0.5) * 4096.0) & $FFFF)
+    PokeW(b + 8, Fix((((n >> 2) * 0.5 - 0.75) + 0.5) * 4096.0) & $FFFF)
+  Next
+EndProcedure
+
+; The shade is a texture of 160 x 108 with a byte a texel; the RDP's texture memory holds 25 lines of it, so it comes in strips of 24
+; lines and the one after, the last of 12. Texel x belongs to the picture's pixel 2 x, where its depth was taken: an edge stays where it is.
+Procedure ShPaint(b.i, x.i)
+  Protected k.i, h.i, shade.i = #SHADE + b * $8000
+  LpmRdpTextureForget(shade)                         ; the texture memory may still hold an earlier picture's under this address
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpModeOneCycle(1)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  LpmRdpPrimColour(5, 8, 24, 255)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  For k = 0 To 4
+    h = 25 : If k = 4 : h = 12 : EndIf
+    If LpmRdpLoadTextureSub(shade, 160, 0, k * 24, 160, h, #LPM_TEX_I8) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x, k * 48, 320, k * 48 + 48 - (k / 4) * 24, x * 16, k * 768, 512, 512)
+  Next
+EndProcedure
+
+; THE ROWS' NUMBERS of set c, and the first row that has any.
+; With Y a row's height at 1 meter and n the upright direction as the camera sees it (ny up, nz away from it), the look through the row's
+; middle is (0, Y, 1); q = Y ny + nz is how steeply it falls, and at 1 / w = -q / eye's height it meets the ground. Mirrored it is
+; (0, Y - 2 q ny, 1 - 2 q nz) = (0, Ry, Rz). In the picture the mirrored ray climbs from row to row, and over one row
+;     U falls by   K Rz / w x h / (Ry - Y Rz)        x spreads by   (1 - Rz) h / (Ry - Y Rz)        h: a row's height at 1 meter
+; None of these has the pixel's x in it: that is what lets the RSP follow a whole row together. A ray that comes back at the camera
+; (Rz under a twentieth) is not followed.
+Procedure RowNumbers(c.i)
+  Protected base.i = #ROWS + c * #SET, p.i = base, v.i = #V + c, r.i, n.i, s.i, first.i = #AB_ROWS, most.i = march
+  Protected y.d = #CAM_TAN, q.d, w.d, rz.d, den.d, u.d, du.d, spread.d, f.d, h.d = #CAM_TAN / 54.0
+  Protected ny.d = LpmT3dM(v, 1, 1), nz.d = -LpmT3dM(v, 2, 1), tall.d = 1.0 / ey
+  For r = 0 To #AB_ROWS_LAST
+    PokeQ(p, 0)
+    q = y * ny + nz
+    If q < -0.01
+      w = -q * tall
+      u = #CAM_K * w - #CAM_B
+      rz = 1.0 - 2.0 * q * nz
+      den = y - 2.0 * q * ny - y * rz
+      If rz > 0.05 And u > 1.0 And den > 0.0
+        f = h / den
+        du = #CAM_K * rz * w * f : spread = (1.0 - rz) * f
+        n = LpmT3dTrunc(u / du) + 1                  ; rows to the far plane
+        If n > r : n = r : EndIf                     ; ... or to the picture's top
+        s = (n + most - 1) / most                    ; rows a step
+        If s < 1 : s = 1 : EndIf
+        n = (n + s - 1) / s                          ; steps: the last one may go beyond the far plane, not beyond the top
+        If n * s > r : n = r / s : EndIf
+        If n > 0
+          If first = #AB_ROWS : first = r : EndIf
+          If u > 32767.0 : u = 32767.0 : EndIf
+          PokeW(p, LpmT3dTrunc(u + 0.5))
+          f = du * 0.6 : If f < 3.0 : f = 3.0 : EndIf
+          PokeW(p + 2, LpmT3dTrunc(f) + 1) : PokeW(p + 4, s) : PokeW(p + 6, n)
+          f = u * (1.0 / 8000.0) : If f > 1.0 : f = 1.0 : EndIf
+          PokeL(p + 8, LpmT3dTrunc(du * s * 65536.0))
+          f = du * s + #BEHIND * f : If f > 32000.0 : f = 32000.0 : EndIf
+          PokeW(p + 12, LpmT3dTrunc(f)) : PokeW(p + 14, LpmT3dTrunc(du * s * 0.6))
+          PokeW(p + 16, LpmT3dTrunc(spread * s * 8192.0))
+          f = 524288.0 / du : If f > 65535.0 : f = 65535.0 : EndIf
+          PokeW(p + 18, LpmT3dTrunc(f))
+          PokeW(p + 20, LpmT3dTrunc(spread * 1048576.0))
+          f = 1.0 + q * 0.93 : If f < 0.0 : f = 0.0 : EndIf
+          PokeW(p + 22, LpmT3dTrunc((0.55 + 0.42 * f * f * f) * 32767.0))
+        EndIf
+      EndIf
+    EndIf
+    p = p + 32 : y = y - h
+  Next
+  If first > 0 : first = first - 1 : EndIf           ; one row more, empty: the RDP's filter reads it
+  If first > #AB_ROWS_LAST : first = #AB_ROWS_LAST : EndIf
+  s_first[c] = first
+  p = #RESOLVE + c * #SET
+  PokeL(p, #DEPTHS & $1FFFFFFF) : PokeL(p + 4, #HITS & $1FFFFFFF) : PokeL(p + 12, base & $1FFFFFFF)
+  PokeL(p + 28, first) : PokeL(p + 32, Bool(s_view[c] = 2)) : PokeL(p + 36, (#STAMPS + c * #SET + 64) & $1FFFFFFF)
+  PokeW(p + 40, #LEVEL) : PokeW(p + 42, #DAMP) : PokeW(p + 44, 32767 - #DAMP)
+EndProcedure
+
+; The small pictures from picture buffer i, all in one image 160 wide (#SMALL): rows 0 - 107 the picture at half its size, 108 - 215 the same
+; blurred, 216 - 269 a quarter as large, 80 wide, on the way there. The RDP's filter, set to the middle between texels, is the mean.
+Procedure Shrink(fb.i, small_.i)
+  Protected y.i, n.i
+  LpmRdpTmemReset()
+  LpmRdpModeOneCycle(0)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For y = 0 To 210 Step 6                            ; 320 x 216 to 160 x 108
+    If LpmRdpLoadTextureSub(fb, 320, 0, y, 320, 6, #LPM_TEX_RGBA16) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, y >> 1, 160, (y >> 1) + 3, 16, y * 32 + 16, 2048, 2048)
+  Next
+  For y = 0 To 96 Step 12                            ; ... to 80 x 54
+    If LpmRdpLoadTextureSub(small_, 160, 0, y, 160, 12, #LPM_TEX_RGBA16) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, 216 + (y >> 1), 80, 222 + (y >> 1), 16, y * 32 + 16, 2048, 2048)
+  Next
+  For y = 0 To 48 Step 24                            ; ... and back to 160 x 108: blurred
+    n = 25 : If y = 48 : n = 6 : EndIf
+    If LpmRdpLoadTextureSub(small_ + 69120, 160, 0, y, 80, n, #LPM_TEX_RGBA16) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(0, 108 + y * 2, 160, 108 + y * 2 + (n & ~1) * 2, 0, y * 32, 512, 512)
+  Next
+EndProcedure
+
+; Which of the three picture buffers fb is: 0 to 2.
+Procedure.i BufferOf(fb.i)
+  Protected i.i
+  For i = 0 To 2
+    If shrinkFor[i] = 0 : shrinkFor[i] = fb : EndIf
+    If shrinkFor[i] = fb : ProcedureReturn i : EndIf
+  Next
+  drawErrs = drawErrs + 1
+  ProcedureReturn 0
+EndProcedure
+
+; The small pictures' commands are the same for every picture but for where that lies, so they are recorded once for each of the three
+; buffers, during the title card. The block. The small image must be the target attached: a block keeps its size.
+Procedure.i ShrinkOf(i.i)
+  If shrinks[i] = 0
+    If LpmRdpBlockBegin(@shrinkMem[0] + i * #BLOCK_BYTES, #BLOCK_BYTES) : Shrink(shrinkFor[i], #SMALL + i * #SMALL_ROOM) : shrinks[i] = LpmRdpBlockEnd() : EndIf
+    If shrinks[i] = 0 : drawErrs = drawErrs + 1 : EndIf
+  EndIf
+  ProcedureReturn shrinks[i]
+EndProcedure
+
+; The reflections of set c, buffers b, from column x on, from their first row down; alone: by themselves. A pixel of theirs is the mean of
+; four of the picture's, so its middle lies a quarter of a texel off.
+Procedure Lay(c.i, b.i, x.i, alone.i)
+  Protected y.i = s_first[c] + 1, h.i, n.i, mirror.i = #MIRROR + b * $10000, strong.i = #STRONG + b * $8000
+  LpmRdpTmemReset()
+  LpmRdpDepth(#LPM_Z_OFF)
+  If alone
+    LpmRdpModeFill(1) : LpmRdpFillRect(0, 0, 320, #AB_LINES)
+    LpmRdpModeOneCycle(0)
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  Else
+    LpmRdpModeTwoCycle(1)
+    LpmRdpCombiner2(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX1, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED)
+    LpmRdpBlender(#LPM_BLEND_MULTIPLY)
+  EndIf
+  LpmRdpFilter(#LPM_FILTER_BILINEAR)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  recs[1] = 160 : recs[3] = 160 : recs[4] = #LPM_TEX_RGBA16 : recs[5] = 0
+  recs[7] = 160 : recs[9] = 160 : recs[10] = #LPM_TEX_I8 : recs[11] = 0
+  While y < #AB_ROWS                                 ; six rows at a time, with the one before and the one after for the filter
+    h = 8 : n = 6
+    If y + 7 > #AB_ROWS : h = #AB_ROWS + 1 - y : n = #AB_ROWS - y : EndIf
+    recs[0] = mirror + (y - 1) * 320 : recs[2] = h : recs[6] = strong + (y - 1) * 160 : recs[8] = h
+    If LpmRdpLoadTextures(@recs[0], 2) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x, y * 2, 320, (y + n) * 2, x * 16 - 8, 24, 512, 512)
+    y = y + n
+  Wend
+  LpmRdpBlender(0)
+EndProcedure
+
+; What the RSP's commands keep from picture to picture: the march's constants, and the resolve's in each set.
+Procedure Constants()
+  Protected c.i, k.i
+  For k = 0 To 55 : PokeW(#CONSTANTS + k * 2, PeekW(?rows_march + k * 2)) : Next
+  For c = 0 To 2
+    For k = 0 To 39 : PokeW(#RESOLVE + c * #SET + 64 + k * 2, PeekW(?rows_resolve + k * 2)) : Next
+  Next
+EndProcedure
+
+DataSection
+bayer:                                    ; the 4 x 4 pattern of the softened comparison
+  Data.l 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
+; The constants of the march: limits (ab_mirror.n64rsp names them); where the middles of the twenty eights lie from the picture's, x 4; their
+; first pixels.
+rows_march:
+  Data.w 0, 0, 0, 0, -8, 160, -1, 32767
+  Data.w -304, -272, -240, -208, -176, -144, -112, -80
+  Data.w -48, -16, 16, 48, 80, 112, 144, 176
+  Data.w 208, 240, 272, 304, 0, 0, 0, 0
+  Data.w 0, 8, 16, 24, 32, 40, 48, 56
+  Data.w 64, 72, 80, 88, 96, 104, 112, 120
+  Data.w 128, 136, 144, 152, 0, 0, 0, 0
+; The constants of the resolve: 32; the grain's part across and along; 1 / 8; the water's slope; 1 / 2; how much of the grain a puddle
+; loses; the fades | 159, 160, the blurred picture's place, 255, 256, the grain's level value, 32,767, 8 | the colors of a hit, of the sky and of
+; a lost ray (5-5-5-1), the U that is the sky, the grain's longest way | x of the first eight pixels; (x - 80) x 4 of them.
+rows_resolve:
+  Data.w 32, 5, 8, 4096, 1028, 16384, 30474, 3277
+  Data.w 159, 160, 17280, 255, 256, 132, 32767, 8
+  Data.w $3E53, $3A2F, $C947, 64, 320, 0, 0, 0
+  Data.w 0, 1, 2, 3, 4, 5, 6, 7
+  Data.w -320, -316, -312, -308, -304, -300, -296, -292
+EndDataSection

@@ -1,0 +1,916 @@
+; ======================================================================
+;  mt_engine.n64 - MEGA TEXTURES: flat surfaces whose pictures are far larger than TMEM and than RDRAM
+; ======================================================================
+;  The idea shown here - mega textures on the Nintendo 64: a picture far larger than the 4 KB texture memory, kept
+;  as mipmap levels cut into pieces that fit it and loaded as the view needs them - was demonstrated on real
+;  hardware by James Lambert in "megatextures", his entry for the 2023 N64brew game jam (video: "How I implemented
+;  MegaTextures on real Nintendo 64 hardware"). This program is an independent implementation in PureMetal, made
+;  from the public description of the idea. It contains none of his code, tools or art.
+;
+;  WHAT IT IS. A surface is a flat rectangle in the world that shows one large picture. The picture lies on the
+;  cartridge as mipmap levels, each cut into tiles of 32 x 32 texels (RGBA 5-5-5-1, 2,048 bytes: half of TMEM). For
+;  every picture on the screen the engine chooses which tiles of which level the view needs, draws those it holds in
+;  RDRAM, and fetches the others from the cartridge while the game goes on. Nothing waits for a tile, and nothing is
+;  left out for want of one: a part whose tile is not there yet is drawn from a coarser tile that is.
+;
+;  THE WORDS USED HERE
+;    level     0 is the finest; a level L + 1 has half the tiles of level L across and down
+;    node      one tile of level L, and the square of the surface it covers: 2^L x 2^L finest tiles
+;    slot      a place for one tile in RDRAM: 2,048 bytes of texels, and a 96-byte object block (where the tile stands)
+;    key       a tile's number: its offset in the pack / 2,048. The pack's first tiles start on a multiple of 2,048, so
+;              a key names one tile of the whole pack, and its place on the cartridge is the pack's address + key x 2,048
+;    pinned    a slot whose tile is loaded at the start and never given up
+;
+;  HOW A PICTURE IS MADE
+;    1. MtChoose (CPU). For each surface a walk from its coarsest tiles down, with a stack of nodes and no recursion. A
+;       node outside the view is dropped. A node is fine enough when one of its texels is no larger than a pixel at the
+;       node's nearest point to the eye (times the bias), or when it is of level 0: then it is drawn. Otherwise its
+;       four children are looked at. The texel test is one compare of squared distances: a level's texels are smaller
+;       than a pixel from a certain distance on, and that distance is worked out once a picture for each level.
+;    2. THE CACHE. A node to be drawn is looked up by its key in a hash table. There: it draws from its slot. Not
+;       there: it is put on the list of wanted tiles and draws, this time, from its nearest ancestor in the cache.
+;       The two coarsest levels of a surface are pinned (and as many more as keep every ancestor within
+;       #MT_DEEPEST levels: see THE ANCESTOR'S PART), so there always is one.
+;    3. MtPump (CPU and PI). Slots whose DMA has ended become usable; free places in flight are given to the wanted
+;       tiles, nearest first. It is called between the draws and while the program waits for the RDP or for a
+;       buffer, so the PI has work all the time. The CPU never touches a texel, and the slots are used through their
+;       uncached addresses, so no cache line has to be written back or dropped.
+;    4. MtDraw (CPU, RSP, RDP). For each chosen node: the texture load (one LOAD_BLOCK), then one mesh of two
+;       triangles with the node's object block. The load's commands travel in the 3D pipeline's own list
+;       (LpmT3dRdpFlush), so they reach the RDP between the triangles before and after them.
+;
+;  THE EDGES. Neighbouring tiles share their edge texels: a tile's column 31 is the next one's column 0. A node is
+;  mapped from the middle of texel 0 to the middle of texel 31, so the filter never needs a texel the tile has not, and
+;  two neighbours of one level show the same colours along their common edge.
+;  Where a coarse node meets two finer ones, the finer ones' common corner lies in the middle of the coarse one's edge; on
+;  the screen each corner is rounded for itself, and a hair of nothing could stay between them. So every unit mesh reaches
+;  a quarter of a texel past its square on all four sides, its texture coordinates with it: neighbours overlap by that
+;  hair, and both show their common edge texel there (past a tile's edge the RDP repeats the edge texel).
+;  Far off on a floor seen at a flat angle a quarter of a texel is much less than a pixel, and single pixels of such a
+;  line stayed open. So MtDraw first draws THE GROUND: the coarsest tiles in view, at most 4 a surface and always in the
+;  cache, without the Z buffer. A pixel no node covers whole shows its surface's own blurred colour there, and the
+;  picture needs no clearing in a closed room. #MT_GROUND = 0 leaves it out.
+;
+;  THE ANCESTOR'S PART. The node k (0 .. 2^d - 1) of 2^d in a row under an ancestor d levels up shows that tile's
+;  texels 31 k / 2^d to 31 (k + 1) / 2^d. These are not whole texels (d = 1, k = 1 starts at 15 1/2), and a load can
+;  only start at a whole one. So the ancestor's tile is loaded whole with its tile's coordinate shift at d (the RDP then
+;  divides every coordinate by 2^d), and the node's mesh has the coordinates 31 k to 31 (k + 1): both ends are exact.
+;  The unit mesh is therefore made once for each k across and down, #MT_ACROSS x #MT_ACROSS of them; number 0 (k = 0
+;  both ways) is the one every tile of its own uses. Brothers share the ancestor's load: it is in TMEM already.
+;
+;  THE BUDGET. At most #MT_BUDGET nodes a picture. The walk keeps count of what is still on its stack: a node whose
+;       children might not fit is drawn as it is, so the picture is whole even then. It also raises the automatic part of
+;  the bias by an eighth for the next picture; when the count is under #MT_EASY it comes down again, a 64th a picture (#MT_FALL).
+;       A count of tiles does not say what they cost: the CPU's time for the same tiles moves by milliseconds with where
+;       the code falls in its cache, and that time is what makes a picture late. So the program puts the last picture's
+;       CPU time into mt_cost: above #MT_COST_HIGH the bias rises by a 32nd too, and it comes down only below #MT_COST_LOW
+;       (and under #MT_EASY nodes). Between the two it stays, so it does not flutter.
+;
+;  WHAT MAY BE GIVEN UP. Slots stand in a list from the longest unused to the last used. The first is taken when a tile
+;  needs room - but only if no picture of the last #MT_KEEP used it: the RSP may still have to read its object block and the
+;  RDP its texels. When none may be taken the tile simply is not fetched this time.
+;
+;  MEMORY. The program gives the addresses (MtOpen); the demo's are in mega_texture.n64. Uncached all: the CPU
+;  writes the blocks, the RSP and the RDP read them, the PI writes the tiles.
+;    tiles     #MT_SLOTS x 2,048 bytes              1 MB      written by the PI, read by the RDP
+;    blocks    (#MT_SLOTS + 2 x #MT_BUDGET) x 96    96 KB     written by the CPU, read by the RSP: a block a slot, then
+;                                                             two sets for nodes drawn from an ancestor, a set a picture
+;    meshes    #MT_MESH_BYTES                       128 KB    written once by the CPU, read by the RSP
+;    tables    this file's Globals                  26 KB     the CPU's alone
+;
+;  THE WORK SPLIT. CPU: the choice, the cache, the DMA queue, the lists. RSP: every vertex, the clipping, the triangles'
+;  set-up. RDP: every pixel and every load into TMEM. PI: the tiles.
+;
+;  NEEDS lpm.n64, lpm_t3d.n64 and lpm_mesh.n64 before it, EnableFloatingPoint, LpmDmaInit, and an RSP program with the
+;  3D pipeline, textures and clipper in it.
+;
+;      MtOpen(LpmCartFile(1), tiles, blocks, meshes)       ; the header read and checked, the meshes made
+;      MtPlace(0, 0, 0, 0,  1, 0, 0,  0, 0, 1)             ; surface 0: its corner, the way of U, the way of V
+;      MtPin()                                             ; the coarse levels fetched
+;      every picture:  mt_cost = ... : MtChoose(...) : MtPump() ... MtDraw(...)
+; ======================================================================
+
+; WHAT A PROGRAM MAY SET. A constant of this list that the program has before this file is the program's; else it is the one here.
+CompilerIf Defined(MT_SURFACES, #PB_Constant) = 0
+  #MT_SURFACES = 8                ; the most a pack may have
+CompilerEndIf
+CompilerIf Defined(MT_SLOTS, #PB_Constant) = 0
+  #MT_SLOTS = 512                 ; tiles in RDRAM
+CompilerEndIf
+CompilerIf Defined(MT_BUDGET, #PB_Constant) = 0
+  #MT_BUDGET = 256                ; nodes a picture
+CompilerEndIf
+CompilerIf Defined(MT_CAPS, #PB_Constant) = 0
+  #MT_CAPS = 0                    ; 1: the program sets the cap while it runs, mt_cap, up to #MT_BUDGET, and mt_full and mt_easy with it
+CompilerEndIf
+CompilerIf Defined(MT_FULL, #PB_Constant) = 0
+  #MT_FULL = 240                  ; over this many the automatic bias rises already, before a node must stay coarse
+CompilerEndIf
+CompilerIf Defined(MT_EASY, #PB_Constant) = 0
+  #MT_EASY = 208                  ; under this many it comes down
+CompilerEndIf
+; The CPU's time for a picture, in microseconds: fractions of a picture at 30 a second (33,333).
+CompilerIf Defined(MT_COST_HIGH, #PB_Constant) = 0
+  #MT_COST_HIGH = 27000           ; the last picture took more: the automatic bias rises
+CompilerEndIf
+CompilerIf Defined(MT_COST_LOW, #PB_Constant) = 0
+  #MT_COST_LOW = 21000            ; it comes down only when the last picture took less
+CompilerEndIf
+CompilerIf Defined(MT_FALL, #PB_Constant) = 0
+  #MT_FALL = 6                    ; how fast: by its 2^6th a picture
+CompilerEndIf
+CompilerIf Defined(MT_FETCH, #PB_Constant) = 0
+  #MT_FETCH = 0                   ; the most tiles asked of the cartridge for one picture; 0: no limit
+CompilerEndIf
+CompilerIf Defined(MT_UNIT_MOST, #PB_Constant) = 0
+  #MT_UNIT_MOST = 2               ; the most world units a level-0 tile may be wide; over 2 the widths are powers of two
+CompilerEndIf
+CompilerIf Defined(MT_SHIFT, #PB_Constant) = 0
+  #MT_SHIFT = 10                  ; a unit mesh's positions are in 2^10ths of its side: 7 to 10, less for tiles of many units
+CompilerEndIf
+CompilerIf Defined(MT_SMOOTH, #PB_Constant) = 0
+  #MT_SMOOTH = 0                  ; 1: level-by-level walk, atomic visible-child splits, lookahead prefetch, per-node hysteresis, damped bias
+CompilerEndIf
+CompilerIf Defined(MT_PREF_KEEP, #PB_Constant) = 0
+  #MT_PREF_KEEP = 32              ; a prefetch only takes a slot unused for at least this many pictures
+CompilerEndIf
+CompilerIf Defined(MT_PREF_MAX, #PB_Constant) = 0
+  #MT_PREF_MAX = 16               ; at most this many prefetched tiles a picture
+CompilerEndIf
+#MT_LEVELS = 8                    ; the most a surface may have
+#MT_TILE = 2048                   ; a tile's bytes
+#MT_AUTO_MOST = 2048              ; the automatic bias's top (256 is 1)
+CompilerIf #MT_SLOTS > 512
+  #MT_HASH = 2048                 ; the hash table's heads (a power of two)
+CompilerElse
+  #MT_HASH = 1024                 ; the hash table's heads (a power of two)
+CompilerEndIf
+#MT_STACK = 64                    ; nodes waiting in a walk: the 4 coarsest and 3 a level, with room
+#MT_FLIGHT = 8                    ; copies given to the PI and not yet finished
+#MT_KEEP = 4                      ; a slot used in one of the last 4 pictures is not given up
+#MT_DEEPEST = 4                   ; the most levels between a node and the ancestor it draws from
+#MT_ACROSS = 1 << #MT_DEEPEST     ; the unit meshes across, and down
+#MT_HAIR = 8                      ; a unit mesh reaches this far past its square, in 1024ths (1/4 texel): THE EDGES
+#MT_SIDE = 1 << #MT_SHIFT         ; the square's side in the mesh's own numbers, ...
+#MT_PAST = #MT_HAIR >> (10 - #MT_SHIFT)                            ; ... and the hair
+#MT_GROUND = 1                    ; the coarsest tiles under the nodes: THE EDGES
+#MT_BLOCK = 96                    ; an object block's bytes
+#MT_MESH_STEP = 512               ; from one unit mesh to the next (a mesh of 4 vertices and 2 triangles takes 504)
+#MT_MESH_BYTES = #MT_ACROSS * #MT_ACROSS * #MT_MESH_STEP + 64      ; (the last one's room while it is made)
+
+#MT_EMPTY = 0                     ; a slot's states
+#MT_COMING = 1
+#MT_READY = 2
+
+#MT_OK = 0                        ; mt_error: why MtOpen or MtPin refused
+#MT_E_PACK = 1                    ; not a pack, or not version 1 with 32 x 32 tiles of 2,048 bytes
+#MT_E_SURFACE = 2                 ; a surface's record is not one this engine can take
+#MT_E_MESH = 3                    ; the unit meshes were refused (LpmMeshError)
+#MT_E_PINS = 4                    ; more pinned tiles than half the cache
+
+; the pack
+Global mt_error.i
+Global mt_pack.i                                   ; its PI address
+Global mt_pack_bytes.i, mt_pack_tiles.i, mt_count.i ; its bytes, its tiles, its surfaces
+Global Dim mt_w.l[#MT_SURFACES], Dim mt_h.l[#MT_SURFACES]       ; tiles across and down at level 0
+Global Dim mt_n.l[#MT_SURFACES], Dim mt_unit.l[#MT_SURFACES]    ; levels; world units a level-0 tile
+Global Dim mt_pinned.l[#MT_SURFACES]                            ; the finest pinned level
+Global Dim mt_first.l[#MT_SURFACES * #MT_LEVELS]                ; the key of a level's first tile
+; where the surfaces stand: three whole numbers each (x y z)
+Global Dim mt_o.l[#MT_SURFACES * 3]                             ; the corner of tile (0, 0)
+Global Dim mt_u.l[#MT_SURFACES * 3], Dim mt_v.l[#MT_SURFACES * 3]   ; one step along U and along V, each along one axis
+; memory
+Global mt_tiles.i, mt_blocks.i, mt_meshes.i
+; the slots
+Global Dim mt_key.l[#MT_SLOTS], Dim mt_state.l[#MT_SLOTS], Dim mt_used.l[#MT_SLOTS]
+Global Dim mt_chain.l[#MT_SLOTS]                                ; the next slot with the same hash, or -1
+Global Dim mt_older.l[#MT_SLOTS], Dim mt_newer.l[#MT_SLOTS]     ; the list by use
+Global Dim mt_head.l[#MT_HASH]                                  ; a hash's first slot, or -1
+Global mt_oldest.i, mt_newest.i, mt_fresh.i, mt_pins.i          ; the list's ends; slots never used; pinned slots
+; the tiles wanted, and those on their way
+Global Dim mt_want.l[#MT_BUDGET], Dim mt_want_node.l[#MT_BUDGET], Dim mt_want_far.q[#MT_BUDGET]
+Global mt_wants.i
+Global Dim mt_fly_slot.l[#MT_FLIGHT], Dim mt_fly_ticket.q[#MT_FLIGHT]
+Global mt_fly_in.i, mt_fly_out.i
+; the walk
+Global Dim mt_stack.l[#MT_STACK]
+Global Dim mt_box.l[6]
+Global Dim mt_eye.l[3]                                          ; the eye in 256ths of a unit
+Global Dim mt_enough.q[#MT_LEVELS * (#MT_UNIT_MOST + 1)]                          ; a level's squared distance in 256ths, for tiles of 0, 1, 2 ... units
+Global mt_cost.i                                                ; the CPU's time for the last picture, microseconds, from the program (0: unknown)
+Global mt_bias.i = 256, mt_auto.i = 256                         ; the viewer's bias and the automatic one, 256 is 1
+; the nodes chosen
+Global Dim mt_r_slot.l[#MT_BUDGET], Dim mt_r_mesh.l[#MT_BUDGET], Dim mt_r_shift.l[#MT_BUDGET]
+Global Dim mt_r_level.l[#MT_BUDGET], Dim mt_r_block.q[#MT_BUDGET]
+Global Dim mt_ground.l[#MT_SURFACES * 4], mt_grounds.i           ; the slots of the ground's tiles
+Global Dim mt_rec.i[#LPM_TEXREC_FIELDS]                         ; LpmRdpLoadTextures' record for an ancestor's tile
+Global Dim mt_tint.l[#MT_LEVELS]                                ; the level colours, $RRGGBB
+; this picture's counts, then the totals
+Global mt_picture.i, mt_nodes.i, mt_hits.i, mt_misses.i, mt_loads.i, mt_over.i
+Global mt_all_loads.i, mt_gone.i, mt_noroom.i, mt_refused.i
+CompilerIf #MT_FETCH
+  Global mt_asked.i                                             ; tiles asked of the cartridge for this picture
+CompilerEndIf
+CompilerIf #MT_CAPS
+  Global mt_cap.i = #MT_BUDGET, mt_full.i = #MT_FULL, mt_easy.i = #MT_EASY
+  Global mt_most.i = #MT_SLOTS                                  ; the slots that have memory: a program with less room behind tiles lowers it before MtPin
+CompilerEndIf
+CompilerIf #MT_SMOOTH
+  Global Dim mt_order.l[#MT_SURFACES]                           ; surface walk order (0 .. mt_count - 1 by default)
+  Global Dim mt_r_surf.l[#MT_BUDGET], Dim mt_ground_s.l[#MT_SURFACES * 4]
+  Global Dim mt_drawn.l[#MT_SLOTS]                              ; last picture a slot was actually drawn (not merely prefetched)
+  Global Dim mt_pref.l[#MT_BUDGET], Dim mt_pref_node.l[#MT_BUDGET], Dim mt_pref_far.q[#MT_BUDGET]
+  Global mt_prefs.i, mt_pref_asked.i, mt_hold.i, mt_held.i
+  Global Dim mt_cur.l[#MT_BUDGET], Dim mt_nxt.l[#MT_BUDGET]
+CompilerEndIf
+
+; ----------------------------------------------------------------------
+;  SETTING UP
+; ----------------------------------------------------------------------
+
+; Reads the pack's header at PI address pack and checks it, makes the unit meshes, empties the cache. tiles: 64-byte
+; aligned; blocks: 16-byte aligned, both uncached; meshes: 16-byte aligned, cached or not. 1, or 0 (mt_error).
+Procedure.i MtOpen(pack.i, tiles.i, blocks.i, meshes.i)
+  Protected s.i, k.i, r.i, w.i, h.i, n.i, ku.i, kv.i, m.i, at.i, u0.i, u1.i, v0.i, v1.i
+  mt_tiles = tiles : mt_blocks = blocks : mt_meshes = meshes : mt_pack = pack
+  mt_error = #MT_E_PACK
+  ; the header goes into the first slots' memory for a moment: 32 bytes and 8 records of 64
+  LpmPiWait(LpmPiRead(pack, tiles, 32 + #MT_SURFACES * 64))
+  If PeekL(tiles) <> $504D4D54 Or PeekL(tiles + 4) <> 1 Or PeekL(tiles + 8) <> #MT_TILE Or PeekL(tiles + 12) <> 32 : ProcedureReturn 0 : EndIf
+  mt_count = PeekL(tiles + 16) : mt_pack_tiles = PeekL(tiles + 20) : mt_pack_bytes = PeekL(tiles + 24)
+  If mt_count < 1 Or mt_count > #MT_SURFACES : ProcedureReturn 0 : EndIf
+  mt_error = #MT_E_SURFACE
+  For s = 0 To mt_count - 1
+    r = tiles + 32 + s * 64
+    w = PeekL(r) : h = PeekL(r + 4) : n = PeekL(r + 8)
+    mt_w[s] = w : mt_h[s] = h : mt_n[s] = n : mt_unit[s] = PeekL(r + 12)
+    ; at most 256 tiles a side (a node's numbers are 8 bits each), at least one tile at the top, at most 4 there, and
+    ; at least 2 levels to pin
+    If w < 2 Or h < 2 Or w > 256 Or h > 256 Or n < 2 Or n > #MT_LEVELS : ProcedureReturn 0 : EndIf
+    If (w >> (n - 1)) < 1 Or (h >> (n - 1)) < 1 Or (w >> (n - 1)) * (h >> (n - 1)) > 4 : ProcedureReturn 0 : EndIf
+    If mt_unit[s] < 1 Or mt_unit[s] > #MT_UNIT_MOST : ProcedureReturn 0 : EndIf
+    CompilerIf #MT_UNIT_MOST > 2
+      If mt_unit[s] & (mt_unit[s] - 1) : ProcedureReturn 0 : EndIf
+    CompilerEndIf
+    For k = 0 To n - 1
+      at = PeekL(r + 16 + k * 4)
+      If at & (#MT_TILE - 1) Or at < #MT_TILE Or at >= mt_pack_bytes : ProcedureReturn 0 : EndIf
+      mt_first[s * #MT_LEVELS + k] = at / #MT_TILE
+    Next
+    mt_pinned[s] = n - 2
+    If mt_pinned[s] > #MT_DEEPEST : mt_pinned[s] = #MT_DEEPEST : EndIf
+  Next
+  ; THE UNIT MESHES: the square (0, 0, 0) - (1, 0, 1), U along x and V along z, positions x #MT_SIDE. It is flat in y, which
+  ; lets the pipeline work out a finer texture scale for a floor. Texture coordinates in 32nds of a texel.
+  mt_error = #MT_E_MESH
+  For kv = 0 To #MT_ACROSS - 1
+    For ku = 0 To #MT_ACROSS - 1
+      m = meshes + (kv * #MT_ACROSS + ku) * #MT_MESH_STEP
+      If LpmMeshBegin(m, LpmMeshBytes(4, 2), #MT_SHIFT) = 0 : ProcedureReturn 0 : EndIf
+      ; 992 = 31 texels in 32nds; 8 more = the quarter texel of #MT_HAIR
+      u0 = ku * 992 - #MT_HAIR : u1 = (ku + 1) * 992 + #MT_HAIR : v0 = kv * 992 - #MT_HAIR : v1 = (kv + 1) * 992 + #MT_HAIR
+      LpmMeshVertex(-#MT_PAST, 0, -#MT_PAST, 0, 32767, 0, $FFFFFF, u0, v0)
+      LpmMeshVertex(-#MT_PAST, 0, #MT_SIDE + #MT_PAST, 0, 32767, 0, $FFFFFF, u0, v1)
+      LpmMeshVertex(#MT_SIDE + #MT_PAST, 0, #MT_SIDE + #MT_PAST, 0, 32767, 0, $FFFFFF, u1, v1)
+      LpmMeshVertex(#MT_SIDE + #MT_PAST, 0, -#MT_PAST, 0, 32767, 0, $FFFFFF, u1, v0)
+      LpmMeshQuad(0, 1, 2, 3)
+      If LpmMeshEnd() <> m Or LpmMeshUsed() > #MT_MESH_STEP : ProcedureReturn 0 : EndIf
+    Next
+  Next
+  For k = 0 To #MT_HASH - 1 : mt_head[k] = -1 : Next
+  For k = 0 To #MT_SLOTS - 1
+    mt_key[k] = -1 : mt_state[k] = #MT_EMPTY : mt_used[k] = 0 : mt_chain[k] = -1 : mt_older[k] = -1 : mt_newer[k] = -1
+    CompilerIf #MT_SMOOTH
+      mt_drawn[k] = 0
+    CompilerEndIf
+  Next
+  mt_oldest = -1 : mt_newest = -1 : mt_fresh = 0 : mt_pins = 0 : mt_wants = 0 : mt_fly_in = 0 : mt_fly_out = 0
+CompilerIf #MT_SMOOTH
+  For s = 0 To mt_count - 1 : mt_order[s] = s : Next
+  mt_prefs = 0 : mt_pref_asked = 0 : mt_hold = 0 : mt_held = 0
+CompilerEndIf
+  mt_picture = #MT_KEEP
+  mt_rec[1] = 32 : mt_rec[2] = 32 : mt_rec[3] = 32 : mt_rec[4] = #LPM_TEX_RGBA16
+  mt_tint[0] = $70FF80 : mt_tint[1] = $6090FF : mt_tint[2] = $FFE850 : mt_tint[3] = $FF9040
+  mt_tint[4] = $FF60F0 : mt_tint[5] = $50F0FF : mt_tint[6] = $D0D0D0 : mt_tint[7] = $FF4040
+  mt_error = #MT_OK
+  ProcedureReturn 1
+EndProcedure
+
+; Where surface s stands: the corner of its tile (0, 0), and one unit along U and along V (each 1 or -1 on one axis).
+Procedure MtPlace(s.i, ox.i, oy.i, oz.i, ux.i, uy.i, uz.i, vx.i, vy.i, vz.i)
+  mt_o[s * 3] = ox : mt_o[s * 3 + 1] = oy : mt_o[s * 3 + 2] = oz
+  mt_u[s * 3] = ux : mt_u[s * 3 + 1] = uy : mt_u[s * 3 + 2] = uz
+  mt_v[s * 3] = vx : mt_v[s * 3 + 1] = vy : mt_v[s * 3 + 2] = vz
+EndProcedure
+
+; The object block at ob for the node (i, j) of level lv: the unit square's x along U and z along V, each as long as
+; the node is wide, its y along the surface's normal, moved to the node's corner.
+Procedure MtBlock(ob.i, s.i, lv.i, i.i, j.i)
+  Protected a.i = s * 3, w.i = mt_unit[s] << lv
+  Protected u0.i = mt_u[a], u1.i = mt_u[a + 1], u2.i = mt_u[a + 2], v0.i = mt_v[a], v1.i = mt_v[a + 1], v2.i = mt_v[a + 2]
+  LpmT3dObjectM(ob, u0 * w, u2 * v1 - u1 * v2, v0 * w, mt_o[a] + (u0 * i + v0 * j) * w, u1 * w, u0 * v2 - u2 * v0, v1 * w, mt_o[a + 1] + (u1 * i + v1 * j) * w, u2 * w, u1 * v0 - u0 * v1, v2 * w, mt_o[a + 2] + (u2 * i + v2 * j) * w)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CACHE
+; ----------------------------------------------------------------------
+
+; The slot that holds tile key (ready or on its way), or -1.
+Procedure.i MtFind(key.i)
+  Protected k.i = mt_head[key & (#MT_HASH - 1)]
+  While k >= 0
+    If mt_key[k] = key : ProcedureReturn k : EndIf
+    k = mt_chain[k]
+  Wend
+  ProcedureReturn -1
+EndProcedure
+
+; Slot k gets tile key: its hash chain, its state.
+Procedure MtEnter(k.i, key.i, state.i)
+  Protected h.i = key & (#MT_HASH - 1)
+  mt_key[k] = key : mt_state[k] = state : mt_chain[k] = mt_head[h] : mt_head[h] = k
+EndProcedure
+
+; Slot k is used in this picture: to the new end of the list (a pinned slot is in no list).
+Procedure MtUse(k.i)
+  Protected o.i, n.i
+  If mt_used[k] = mt_picture Or k < mt_pins : ProcedureReturn : EndIf
+  mt_used[k] = mt_picture
+  If k = mt_newest : ProcedureReturn : EndIf
+  o = mt_older[k] : n = mt_newer[k]
+  If o >= 0 : mt_newer[o] = n : EndIf
+  If n >= 0 : mt_older[n] = o : EndIf
+  If k = mt_oldest : mt_oldest = n : EndIf
+  mt_older[k] = mt_newest : mt_newer[k] = -1
+  If mt_newest >= 0 : mt_newer[mt_newest] = k : EndIf
+  mt_newest = k
+  If mt_oldest < 0 : mt_oldest = k : EndIf
+EndProcedure
+
+; A slot for a new tile: one never used, else the one unused longest (at least keep pictures ago), taken from its tile. -1: none may be taken yet.
+Procedure.i MtTakeKeep(keep.i)
+  Protected k.i, h.i, p.i, most.i = #MT_SLOTS
+  CompilerIf #MT_CAPS
+    most = mt_most
+  CompilerEndIf
+  If mt_fresh < most
+    k = mt_fresh : mt_fresh = mt_fresh + 1
+    ProcedureReturn k
+  EndIf
+  k = mt_oldest
+  If k < 0 : ProcedureReturn -1 : EndIf
+  If mt_used[k] > mt_picture - keep Or mt_state[k] <> #MT_READY : ProcedureReturn -1 : EndIf
+  h = mt_key[k] & (#MT_HASH - 1)
+  If mt_head[h] = k
+    mt_head[h] = mt_chain[k]
+  Else
+    p = mt_head[h]
+    While mt_chain[p] <> k : p = mt_chain[p] : Wend
+    mt_chain[p] = mt_chain[k]
+  EndIf
+  mt_state[k] = #MT_EMPTY
+  CompilerIf #MT_SMOOTH
+    mt_drawn[k] = 0
+  CompilerEndIf
+  LpmRdpTextureForget(mt_tiles + k * #MT_TILE)     ; TMEM may still hold the old tile under this address
+  mt_gone = mt_gone + 1
+  ProcedureReturn k
+EndProcedure
+
+; A slot for a new tile, keeping slots used in the last #MT_KEEP pictures.
+Procedure.i MtTake()
+  ProcedureReturn MtTakeKeep(#MT_KEEP)
+EndProcedure
+
+; The coarse levels of every surface fetched into the first slots, for good. Call it after MtPlace, before the first
+; picture. It waits for the PI. 1, or 0 (mt_error).
+Procedure.i MtPin()
+  Protected s.i, lv.i, i.i, j.i, k.i, key.i, t.i
+  For s = 0 To mt_count - 1
+    For lv = mt_pinned[s] To mt_n[s] - 1
+      k = k + (mt_w[s] >> lv) * (mt_h[s] >> lv)
+    Next
+  Next
+  If k > #MT_SLOTS / 2 : mt_error = #MT_E_PINS : ProcedureReturn 0 : EndIf
+  k = 0
+  For s = 0 To mt_count - 1
+    For lv = mt_pinned[s] To mt_n[s] - 1
+      key = mt_first[s * #MT_LEVELS + lv]
+      For j = 0 To (mt_h[s] >> lv) - 1
+        For i = 0 To (mt_w[s] >> lv) - 1
+          t = LpmPiRead(mt_pack + key * #MT_TILE, mt_tiles + k * #MT_TILE, #MT_TILE)
+          MtBlock(mt_blocks + k * #MT_BLOCK, s, lv, i, j)
+          MtEnter(k, key, #MT_READY)
+          key = key + 1 : k = k + 1
+        Next
+      Next
+    Next
+  Next
+  LpmPiWait(t)
+  mt_pins = k : mt_fresh = k
+  ProcedureReturn 1
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE LOADS
+; ----------------------------------------------------------------------
+
+; Copies that have ended make their slots ready; free places in flight go to the wanted tiles, nearest first. Quick,
+; never waits: call it often.
+Procedure MtPump()
+  Protected k.i, n.i, best.i, far.q, node.i
+  While mt_fly_out < mt_fly_in
+    If LpmPiDone(mt_fly_ticket[mt_fly_out & (#MT_FLIGHT - 1)]) = 0 : Break : EndIf
+    mt_state[mt_fly_slot[mt_fly_out & (#MT_FLIGHT - 1)]] = #MT_READY
+    mt_fly_out = mt_fly_out + 1 : mt_loads = mt_loads + 1 : mt_all_loads = mt_all_loads + 1
+  Wend
+  While mt_wants > 0 And mt_fly_in - mt_fly_out < #MT_FLIGHT
+    CompilerIf #MT_FETCH
+      If mt_asked >= #MT_FETCH
+        mt_wants = 0
+        CompilerIf #MT_SMOOTH
+          mt_prefs = 0
+        CompilerEndIf
+        ProcedureReturn
+      EndIf       ; (the next picture asks again)
+    CompilerEndIf
+    best = 0 : far = mt_want_far[0]
+    For n = 1 To mt_wants - 1
+      If mt_want_far[n] < far : far = mt_want_far[n] : best = n : EndIf
+    Next
+    CompilerIf #MT_SMOOTH
+      If MtFind(mt_want[best]) >= 0
+        mt_wants = mt_wants - 1
+        mt_want[best] = mt_want[mt_wants] : mt_want_node[best] = mt_want_node[mt_wants] : mt_want_far[best] = mt_want_far[mt_wants]
+        Continue
+      EndIf
+    CompilerEndIf
+    k = MtTake()
+    If k < 0
+      mt_noroom = mt_noroom + 1 : mt_wants = 0
+      CompilerIf #MT_SMOOTH
+        mt_prefs = 0
+      CompilerEndIf
+      ProcedureReturn
+    EndIf
+    CompilerIf #MT_FETCH
+      mt_asked = mt_asked + 1
+    CompilerEndIf
+    node = mt_want_node[best]
+    MtBlock(mt_blocks + k * #MT_BLOCK, node >> 20, (node >> 16) & 15, node & 255, (node >> 8) & 255)
+    MtEnter(k, mt_want[best], #MT_COMING)
+    MtUse(k)
+    n = mt_fly_in & (#MT_FLIGHT - 1)
+    mt_fly_slot[n] = k
+    mt_fly_ticket[n] = LpmPiRead(mt_pack + mt_want[best] * #MT_TILE, mt_tiles + k * #MT_TILE, #MT_TILE)
+    mt_fly_in = mt_fly_in + 1
+    mt_wants = mt_wants - 1                          ; the last of the list takes its place
+    mt_want[best] = mt_want[mt_wants] : mt_want_node[best] = mt_want_node[mt_wants] : mt_want_far[best] = mt_want_far[mt_wants]
+  Wend
+  CompilerIf #MT_SMOOTH
+    While mt_wants = 0 And mt_prefs > 0 And mt_fly_in - mt_fly_out < #MT_FLIGHT
+      CompilerIf #MT_FETCH
+        If mt_asked >= #MT_FETCH : mt_prefs = 0 : ProcedureReturn : EndIf
+      CompilerEndIf
+      If mt_pref_asked >= #MT_PREF_MAX : mt_prefs = 0 : ProcedureReturn : EndIf
+      best = 0 : far = mt_pref_far[0]
+      For n = 1 To mt_prefs - 1
+        If mt_pref_far[n] < far : far = mt_pref_far[n] : best = n : EndIf
+      Next
+      If MtFind(mt_pref[best]) >= 0
+        mt_prefs = mt_prefs - 1
+        mt_pref[best] = mt_pref[mt_prefs] : mt_pref_node[best] = mt_pref_node[mt_prefs] : mt_pref_far[best] = mt_pref_far[mt_prefs]
+        Continue
+      EndIf
+      k = MtTakeKeep(#MT_PREF_KEEP)
+      If k < 0 : mt_prefs = 0 : ProcedureReturn : EndIf
+      CompilerIf #MT_FETCH
+        mt_asked = mt_asked + 1
+      CompilerEndIf
+      mt_pref_asked = mt_pref_asked + 1
+      node = mt_pref_node[best]
+      MtBlock(mt_blocks + k * #MT_BLOCK, node >> 20, (node >> 16) & 15, node & 255, (node >> 8) & 255)
+      MtEnter(k, mt_pref[best], #MT_COMING)
+      MtUse(k)
+      n = mt_fly_in & (#MT_FLIGHT - 1)
+      mt_fly_slot[n] = k
+      mt_fly_ticket[n] = LpmPiRead(mt_pack + mt_pref[best] * #MT_TILE, mt_tiles + k * #MT_TILE, #MT_TILE)
+      mt_fly_in = mt_fly_in + 1
+      mt_prefs = mt_prefs - 1
+      mt_pref[best] = mt_pref[mt_prefs] : mt_pref_node[best] = mt_pref_node[mt_prefs] : mt_pref_far[best] = mt_pref_far[mt_prefs]
+    Wend
+  CompilerEndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE CHOICE
+; ----------------------------------------------------------------------
+
+; The node (i, j) of level lv of surface s, its nearest point far (squared, 256ths) from the eye, is drawn: from its
+; own tile, or from the nearest ancestor there is.
+Procedure MtNode(s.i, lv.i, i.i, j.i, far.q)
+  Protected key.i, k.i, d.i, n.i = mt_nodes, ob.i, mask.i
+  key = mt_first[s * #MT_LEVELS + lv] + j * (mt_w[s] >> lv) + i
+  k = MtFind(key)
+  If k >= 0
+    If mt_state[k] = #MT_READY
+      MtUse(k)
+      mt_r_slot[n] = k : mt_r_mesh[n] = mt_meshes : mt_r_shift[n] = 0 : mt_r_level[n] = lv
+      mt_r_block[n] = mt_blocks + k * #MT_BLOCK
+      CompilerIf #MT_SMOOTH
+        mt_r_surf[n] = s
+        mt_drawn[k] = mt_picture
+      CompilerEndIf
+      mt_hits = mt_hits + 1 : mt_nodes = n + 1
+      ProcedureReturn
+    EndIf
+    MtUse(k)                                         ; on its way: kept, not asked for twice
+  Else
+    If mt_wants < #MT_BUDGET
+      mt_want[mt_wants] = key : mt_want_far[mt_wants] = far
+      mt_want_node[mt_wants] = (s << 20) | (lv << 16) | (j << 8) | i
+      mt_wants = mt_wants + 1
+    EndIf
+  EndIf
+  mt_misses = mt_misses + 1
+  k = -1
+  While k < 0                                        ; it ends: the pinned levels are always there
+    d = d + 1
+    k = MtFind(mt_first[s * #MT_LEVELS + lv + d] + (j >> d) * (mt_w[s] >> (lv + d)) + (i >> d))
+    If k >= 0 : If mt_state[k] <> #MT_READY : k = -1 : EndIf : EndIf
+  Wend
+  MtUse(k)
+  mask = (1 << d) - 1
+  CompilerIf #MT_CAPS
+    ob = mt_blocks + (mt_most + (mt_picture & 1) * #MT_BUDGET + n) * #MT_BLOCK
+  CompilerElse
+    ob = mt_blocks + (#MT_SLOTS + (mt_picture & 1) * #MT_BUDGET + n) * #MT_BLOCK
+  CompilerEndIf
+  MtBlock(ob, s, lv, i, j)
+  mt_r_slot[n] = k : mt_r_mesh[n] = mt_meshes + ((j & mask) * #MT_ACROSS + (i & mask)) * #MT_MESH_STEP
+  mt_r_shift[n] = d : mt_r_level[n] = lv + d : mt_r_block[n] = ob
+  CompilerIf #MT_SMOOTH
+    mt_r_surf[n] = s
+  CompilerEndIf
+  mt_nodes = n + 1
+EndProcedure
+
+CompilerIf #MT_SMOOTH
+; Frustum visibility of node (s, lv, i, j): 0 outside, 1 crossing, 2 wholly inside.
+Procedure.i MtVisBox(s.i, lv.i, i.i, j.i, fu.i)
+  Protected a.i, w.i = mt_unit[s] << lv, p.i, q.i, e.i
+  For a = 0 To 2
+    p = mt_o[s * 3 + a] + (mt_u[s * 3 + a] * i + mt_v[s * 3 + a] * j) * w
+    q = p + (mt_u[s * 3 + a] + mt_v[s * 3 + a]) * w
+    If q < p : e = p : p = q : q = e : EndIf
+    mt_box[a] = p : mt_box[a + 3] = q
+  Next
+  ProcedureReturn LpmT3dFrustumBox(fu, @mt_box[0])
+EndProcedure
+
+; Squared distance in 256ths from mt_eye to node (s, lv, i, j)'s bounding box.
+Procedure.q MtFarBox(s.i, lv.i, i.i, j.i)
+  Protected a.i, w.i = mt_unit[s] << lv, p.i, q.i, e.i, far.q
+  For a = 0 To 2
+    p = mt_o[s * 3 + a] + (mt_u[s * 3 + a] * i + mt_v[s * 3 + a] * j) * w
+    q = p + (mt_u[s * 3 + a] + mt_v[s * 3 + a]) * w
+    If q < p : e = p : p = q : q = e : EndIf
+    e = mt_eye[a]
+    If e < p << 8
+      e = (p << 8) - e : far = far + e * e
+    ElseIf e > q << 8
+      e = e - (q << 8) : far = far + e * e
+    EndIf
+  Next
+  ProcedureReturn far
+EndProcedure
+CompilerEndIf
+
+; Chooses the nodes of the next picture. x y z: the eye. fu: the view's frustum (LpmT3dFrustum). pixels: the picture's
+; height in pixels / (2 x the tangent of half the angle it sees up and down): a thing of 1 unit at a distance of 1
+; unit is that many pixels high. plain 1: only the coarsest level of each surface, as a program without mega textures
+; would draw it.
+Procedure MtChoose(x.d, y.d, z.d, fu.i, pixels.d, plain.i)
+  Protected s.i, lv.i, i.i, j.i, a.i, top.i, w.i, node.i, inside.i, sp.i, rest.i, p.i, q.i, e.i, far.q, f.d, un.i, r.i, over.i
+  CompilerIf #MT_CAPS
+    Protected full.i, easy.i
+  CompilerEndIf
+  CompilerIf #MT_SMOOTH
+    Protected cur_n.i, nxt_n.i, idx.i, cur_lv.i, max_top.i, oi.i, ci.i, cj.i, c_vis.i, c_ready.i, c_recent.i, ck.i, cs.i, step_.i, cap_.i
+    Protected thresh.q, en_.q, pre_.q
+    Protected Dim c_node.l[4], Dim c_key.l[4], Dim c_ins.l[4]
+  CompilerEndIf
+  mt_picture = mt_picture + 1
+  mt_nodes = 0 : mt_grounds = 0 : mt_hits = 0 : mt_misses = 0 : mt_loads = 0 : mt_wants = 0
+  CompilerIf #MT_SMOOTH
+    mt_prefs = 0 : mt_pref_asked = 0 : mt_held = 0
+  CompilerEndIf
+  mt_eye[0] = LpmT3dTrunc(x * 256.0) : mt_eye[1] = LpmT3dTrunc(y * 256.0) : mt_eye[2] = LpmT3dTrunc(z * 256.0)
+  ; the distance from which a level's texels are no larger than a pixel: texel x pixels / bias
+  CompilerIf #MT_FETCH
+    mt_asked = 0
+  CompilerEndIf
+  For un = 1 To #MT_UNIT_MOST
+    CompilerIf #MT_UNIT_MOST > 2
+      If un & (un - 1) : Continue : EndIf
+    CompilerEndIf
+    f = un * 256.0 / 31.0 * pixels * 65536.0 / (mt_bias * mt_auto)
+    For lv = 1 To #MT_LEVELS - 1
+      f = f * 2.0
+      mt_enough[un * #MT_LEVELS + lv] = LpmT3dTrunc(f)
+      mt_enough[un * #MT_LEVELS + lv] = mt_enough[un * #MT_LEVELS + lv] * mt_enough[un * #MT_LEVELS + lv]
+    Next
+  Next
+  CompilerIf #MT_SMOOTH
+    cap_ = #MT_BUDGET
+    CompilerIf #MT_CAPS
+      cap_ = mt_cap
+    CompilerEndIf
+    cur_n = 0 : max_top = 0
+    For oi = 0 To mt_count - 1
+      s = mt_order[oi] : top = mt_n[s] - 1
+      If top > max_top : max_top = top : EndIf
+      For j = 0 To (mt_h[s] >> top) - 1
+        For i = 0 To (mt_w[s] >> top) - 1
+          r = MtVisBox(s, top, i, j, fu)
+          If r = 0 : Continue : EndIf
+          If plain = 0
+            mt_ground[mt_grounds] = MtFind(mt_first[s * #MT_LEVELS + top] + j * (mt_w[s] >> top) + i)
+            mt_ground_s[mt_grounds] = s
+            mt_grounds = mt_grounds + 1
+          EndIf
+          If cur_n < #MT_BUDGET
+            mt_cur[cur_n] = ((r >> 1) << 24) | (s << 20) | (top << 16) | (j << 8) | i
+            cur_n = cur_n + 1
+          EndIf
+        Next
+      Next
+    Next
+    If plain = 0
+      For cur_lv = max_top To 1 Step -1
+        nxt_n = 0
+        For idx = 0 To cur_n - 1
+          node = mt_cur[idx]
+          lv = (node >> 16) & 15
+          If lv <> cur_lv
+            mt_nxt[nxt_n] = node : nxt_n = nxt_n + 1
+            Continue
+          EndIf
+          i = node & 255 : j = (node >> 8) & 255 : s = (node >> 20) & 15 : inside = node >> 24
+          far = MtFarBox(s, lv, i, j)
+          en_ = mt_enough[mt_unit[s] * #MT_LEVELS + lv]
+          pre_ = (en_ * 9) >> 2
+          If far >= pre_
+            mt_nxt[nxt_n] = node : nxt_n = nxt_n + 1
+            Continue
+          EndIf
+          c_vis = 0 : c_ready = 1 : c_recent = 0
+          For cj = 0 To 1
+            For ci = 0 To 1
+              If inside
+                r = 2
+              Else
+                r = MtVisBox(s, lv - 1, (i << 1) + ci, (j << 1) + cj, fu)
+              EndIf
+              If r
+                ck = mt_first[s * #MT_LEVELS + lv - 1] + ((j << 1) + cj) * (mt_w[s] >> (lv - 1)) + ((i << 1) + ci)
+                cs = MtFind(ck)
+                If cs < 0
+                  c_ready = 0
+                ElseIf mt_state[cs] <> #MT_READY
+                  c_ready = 0 : MtUse(cs)
+                ElseIf cs >= mt_pins And mt_drawn[cs] >= mt_picture - 2
+                  c_recent = 1
+                EndIf
+                c_node[c_vis] = ((r >> 1) << 24) | (s << 20) | ((lv - 1) << 16) | (((j << 1) + cj) << 8) | ((i << 1) + ci)
+                c_key[c_vis] = ck
+                c_vis = c_vis + 1
+              EndIf
+            Next
+          Next
+          If c_vis = 0 : Continue : EndIf
+          thresh = en_
+          If c_ready And c_recent : thresh = (en_ * 11) >> 3 : EndIf
+          If far >= thresh
+            mt_nxt[nxt_n] = node : nxt_n = nxt_n + 1
+            For ci = 0 To c_vis - 1
+              If MtFind(c_key[ci]) < 0 And mt_prefs < #MT_BUDGET
+                mt_pref[mt_prefs] = c_key[ci] : mt_pref_far[mt_prefs] = far
+                mt_pref_node[mt_prefs] = c_node[ci] & $FFFFFF
+                mt_prefs = mt_prefs + 1
+              EndIf
+            Next
+          ElseIf nxt_n + (cur_n - 1 - idx) + c_vis > cap_
+            mt_nxt[nxt_n] = node : nxt_n = nxt_n + 1
+            over = 1
+          ElseIf c_ready = 0
+            ; Hold parent whole until all visible children are ready: no half-sharp/half-blurry pop
+            mt_nxt[nxt_n] = node : nxt_n = nxt_n + 1
+            mt_held = mt_held + 1
+            For ci = 0 To c_vis - 1
+              cs = MtFind(c_key[ci])
+              If cs < 0
+                If mt_wants < #MT_BUDGET
+                  mt_want[mt_wants] = c_key[ci] : mt_want_far[mt_wants] = far
+                  mt_want_node[mt_wants] = c_node[ci] & $FFFFFF
+                  mt_wants = mt_wants + 1
+                EndIf
+                mt_misses = mt_misses + 1
+              ElseIf mt_state[cs] <> #MT_READY
+                MtUse(cs)
+                mt_misses = mt_misses + 1
+              Else
+                MtUse(cs)
+              EndIf
+            Next
+          Else
+            For ci = 0 To c_vis - 1
+              mt_nxt[nxt_n] = c_node[ci] : nxt_n = nxt_n + 1
+            Next
+          EndIf
+        Next
+        For idx = 0 To nxt_n - 1 : mt_cur[idx] = mt_nxt[idx] : Next
+        cur_n = nxt_n
+      Next
+    EndIf
+    For idx = 0 To cur_n - 1
+      node = mt_cur[idx]
+      i = node & 255 : j = (node >> 8) & 255 : lv = (node >> 16) & 15 : s = (node >> 20) & 15
+      MtNode(s, lv, i, j, MtFarBox(s, lv, i, j))
+    Next
+    ; SMOOTH DAMPED AUTOMATIC BIAS: no +12.5% sawtooth collapse
+    CompilerIf #MT_CAPS
+      full = mt_full : easy = mt_easy
+    CompilerElse
+      full = #MT_FULL : easy = #MT_EASY
+    CompilerEndIf
+    If over Or mt_cost > #MT_COST_HIGH
+      If over : mt_over = mt_over + 1 : EndIf
+      step_ = mt_auto >> 5 : If step_ < 1 : step_ = 1 : EndIf
+      mt_auto = mt_auto + step_ : If mt_auto > #MT_AUTO_MOST : mt_auto = #MT_AUTO_MOST : EndIf
+      mt_hold = 20
+    ElseIf mt_nodes > full
+      step_ = mt_auto >> 7 : If step_ < 1 : step_ = 1 : EndIf
+      mt_auto = mt_auto + step_ : If mt_auto > #MT_AUTO_MOST : mt_auto = #MT_AUTO_MOST : EndIf
+      mt_hold = 12
+    ElseIf mt_hold > 0
+      mt_hold = mt_hold - 1
+    ElseIf mt_auto > 256 And mt_nodes < easy And mt_cost < #MT_COST_LOW
+      step_ = mt_auto >> 6 : If step_ < 1 : step_ = 1 : EndIf
+      mt_auto = mt_auto - step_ : If mt_auto < 256 : mt_auto = 256 : EndIf
+    EndIf
+    ProcedureReturn
+  CompilerEndIf
+  For s = 0 To mt_count - 1 : rest = rest + (mt_w[s] >> (mt_n[s] - 1)) * (mt_h[s] >> (mt_n[s] - 1)) : Next
+  For s = 0 To mt_count - 1
+    top = mt_n[s] - 1 : un = mt_unit[s]
+    sp = 0
+    For j = 0 To (mt_h[s] >> top) - 1
+      For i = 0 To (mt_w[s] >> top) - 1
+        mt_stack[sp] = (top << 16) | (j << 8) | i : sp = sp + 1
+      Next
+    Next
+    rest = rest - sp                                 ; the coarsest nodes of the surfaces still to come
+    While sp > 0
+      sp = sp - 1 : node = mt_stack[sp]
+      i = node & 255 : j = (node >> 8) & 255 : lv = (node >> 16) & 15 : inside = node >> 20
+      w = un << lv
+      ; the node's box in whole units, and the eye's squared distance from it
+      far = 0
+      For a = 0 To 2
+        p = mt_o[s * 3 + a] + (mt_u[s * 3 + a] * i + mt_v[s * 3 + a] * j) * w
+        q = p + (mt_u[s * 3 + a] + mt_v[s * 3 + a]) * w
+        If q < p : e = p : p = q : q = e : EndIf
+        mt_box[a] = p : mt_box[a + 3] = q
+        e = mt_eye[a]
+        If e < p << 8
+          e = (p << 8) - e : far = far + e * e
+        ElseIf e > q << 8
+          e = e - (q << 8) : far = far + e * e
+        EndIf
+      Next
+      If inside = 0                                  ; (a child of a node wholly in view is in view)
+        r = LpmT3dFrustumBox(fu, @mt_box[0])
+        If r = 0 : Continue : EndIf
+        inside = r >> 1
+      EndIf
+      If lv = top And plain = 0
+        mt_ground[mt_grounds] = MtFind(mt_first[s * #MT_LEVELS + top] + j * (mt_w[s] >> top) + i) : mt_grounds = mt_grounds + 1
+      EndIf
+      If lv = 0 Or plain
+        MtNode(s, lv, i, j, far)
+      ElseIf far >= mt_enough[un * #MT_LEVELS + lv]
+        MtNode(s, lv, i, j, far)
+      CompilerIf #MT_CAPS
+      ElseIf mt_nodes + sp + rest + 4 > mt_cap
+      CompilerElse
+      ElseIf mt_nodes + sp + rest + 4 > #MT_BUDGET
+      CompilerEndIf
+        MtNode(s, lv, i, j, far) : over = 1          ; no room for its children
+      Else
+        node = (inside << 20) | ((lv - 1) << 16) | (j << 9) | (i << 1)
+        mt_stack[sp] = node : mt_stack[sp + 1] = node + 1
+        mt_stack[sp + 2] = node + 256 : mt_stack[sp + 3] = node + 257
+        sp = sp + 4
+      EndIf
+    Wend
+  Next
+  ; THE AUTOMATIC BIAS
+  CompilerIf #MT_CAPS
+    full = mt_full : easy = mt_easy
+  CompilerEndIf
+  If over
+    mt_over = mt_over + 1
+    mt_auto = mt_auto + (mt_auto >> 3) : If mt_auto > #MT_AUTO_MOST : mt_auto = #MT_AUTO_MOST : EndIf
+  CompilerIf #MT_CAPS
+  ElseIf mt_nodes > full Or mt_cost > #MT_COST_HIGH
+  CompilerElse
+  ElseIf mt_nodes > #MT_FULL Or mt_cost > #MT_COST_HIGH
+  CompilerEndIf
+    If mt_auto < #MT_AUTO_MOST : mt_auto = mt_auto + (mt_auto >> 5) : EndIf
+  CompilerIf #MT_CAPS
+  ElseIf mt_auto > 256 And mt_nodes < easy And mt_cost < #MT_COST_LOW
+  CompilerElse
+  ElseIf mt_auto > 256 And mt_nodes < #MT_EASY And mt_cost < #MT_COST_LOW
+  CompilerEndIf
+    mt_auto = mt_auto - (mt_auto >> #MT_FALL) : If mt_auto < 256 : mt_auto = 256 : EndIf
+  EndIf
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE DRAWS
+; ----------------------------------------------------------------------
+
+; Draws the nodes chosen last, in frame block fr, on the RSP program rq. The caller has set the mode (LpmRdpMode3D(1,
+; 1, 0), the depth) and a combiner of the texture times the primitive colour. tint 1: that colour is the level's.
+Procedure MtDraw(rq.i, fr.i, tint.i)
+  Protected n.i, h.i, a.i, d.i, c.i
+  LpmRdpPrimColour(255, 255, 255, 255)
+  If #MT_GROUND
+    LpmRdpDepth(#LPM_Z_OFF)
+    For n = 0 To mt_grounds - 1
+      h = LpmRdpLoadTexture(mt_tiles + mt_ground[n] * #MT_TILE, 32, 32, #LPM_TEX_RGBA16)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dTexture(h) = 0 Or h = 0 : mt_refused = mt_refused + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, mt_blocks + mt_ground[n] * #MT_BLOCK, mt_meshes) = 0 : mt_refused = mt_refused + 1 : EndIf
+    Next
+    LpmRdpDepth(#LPM_Z_ON)
+  EndIf
+  For n = 0 To mt_nodes - 1
+    a = mt_tiles + mt_r_slot[n] * #MT_TILE : d = mt_r_shift[n]
+    If d = 0
+      h = LpmRdpLoadTexture(a, 32, 32, #LPM_TEX_RGBA16)
+    Else
+      mt_rec[0] = a : mt_rec[5] = d | (d << 4)       ; the tile's shift, across and down
+      h = LpmRdpLoadTextures(@mt_rec[0], 1)
+    EndIf
+    If tint
+      c = mt_tint[mt_r_level[n]]
+      LpmRdpPrimColour((c >> 16) & 255, (c >> 8) & 255, c & 255, 255)
+    EndIf
+    LpmT3dRdpFlush(rq)
+    If LpmT3dTexture(h) = 0 Or h = 0 : mt_refused = mt_refused + 1 : EndIf
+    If LpmT3dDrawObject(rq, fr, mt_r_block[n], mt_r_mesh[n]) = 0 : mt_refused = mt_refused + 1 : EndIf
+    If n & 7 = 7 : MtPump() : EndIf
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+
+CompilerIf #MT_SMOOTH
+; Draws only the chosen nodes whose surface index lies in [s_lo, s_hi] (ground_z: -1 skip ground, 0 Z_OFF, 1 Z_ON).
+Procedure MtDrawRange(rq.i, fr.i, tint.i, s_lo.i, s_hi.i, ground_z.i)
+  Protected n.i, h.i, a.i, d.i, c.i
+  LpmRdpPrimColour(255, 255, 255, 255)
+  If #MT_GROUND And ground_z >= 0
+    If ground_z : LpmRdpDepth(#LPM_Z_ON) : Else : LpmRdpDepth(#LPM_Z_OFF) : EndIf
+    For n = 0 To mt_grounds - 1
+      If mt_ground_s[n] < s_lo Or mt_ground_s[n] > s_hi : Continue : EndIf
+      h = LpmRdpLoadTexture(mt_tiles + mt_ground[n] * #MT_TILE, 32, 32, #LPM_TEX_RGBA16)
+      LpmT3dRdpFlush(rq)
+      If LpmT3dTexture(h) = 0 Or h = 0 : mt_refused = mt_refused + 1 : EndIf
+      If LpmT3dDrawObject(rq, fr, mt_blocks + mt_ground[n] * #MT_BLOCK, mt_meshes) = 0 : mt_refused = mt_refused + 1 : EndIf
+    Next
+    LpmRdpDepth(#LPM_Z_ON)
+  EndIf
+  For n = 0 To mt_nodes - 1
+    If mt_r_surf[n] < s_lo Or mt_r_surf[n] > s_hi : Continue : EndIf
+    a = mt_tiles + mt_r_slot[n] * #MT_TILE : d = mt_r_shift[n]
+    If d = 0
+      h = LpmRdpLoadTexture(a, 32, 32, #LPM_TEX_RGBA16)
+    Else
+      mt_rec[0] = a : mt_rec[5] = d | (d << 4)
+      h = LpmRdpLoadTextures(@mt_rec[0], 1)
+    EndIf
+    If tint
+      c = mt_tint[mt_r_level[n]]
+      LpmRdpPrimColour((c >> 16) & 255, (c >> 8) & 255, c & 255, 255)
+    EndIf
+    LpmT3dRdpFlush(rq)
+    If LpmT3dTexture(h) = 0 Or h = 0 : mt_refused = mt_refused + 1 : EndIf
+    If LpmT3dDrawObject(rq, fr, mt_r_block[n], mt_r_mesh[n]) = 0 : mt_refused = mt_refused + 1 : EndIf
+    If n & 7 = 7 : MtPump() : EndIf
+  Next
+  LpmT3dTexture(0)
+EndProcedure
+CompilerEndIf

@@ -1,0 +1,531 @@
+; ======================================================================
+;  ab_four.n64 - the fourth act: the court from its other side, and in it a carved slab that the lantern lights pixel by pixel
+; ======================================================================
+;  CREDITS. As the court's (ab_main.n64) and the passage's (ab_passage.n64). Independent implementations from the ideas as published.
+;
+;  THE WINDOW. The pixel light (ab_pixel.n64rsp) works on tiles of a buffer that holds stone and nothing else. So the slab's face has a small buffer of its own, a window on
+;  the same picture, in whole tiles of 16 x 8 pixels from a column that 4 divides and an even row:
+;    1. the face is drawn BLACK into the court, with its depth (FoBlack)
+;    2. its normals and its stone are drawn into the window, at the same pixels: the same camera, the same corners, and the target begins so far before the window that the
+;       picture's pixel (x, y) is the window's (FoWindow). What is not the face stays black. Before them the face's PLANE, half a foot wider to each side, is drawn into a depth of
+;       the window's own, and in no color
+;    3. the RSP lights the window's stone with one light, the lantern (FoLight). It takes each pixel's place from that depth. NOT FROM THE COURT'S: four pixels have one place, their
+;       upper left one's, and in the court that one may be a post's before the face, or a wall's behind it: beside a post and along the face's left and
+;       upper edges the light would be some steps off, or not there
+;    4. the window is ADDED to the court with one depth, that of the face's nearest corner, and the depth test (FoLay): what stands before the face stays as it was, and beside
+;       the face black is added. The RDP's sum has the pixel x 31/32 in it: the face comes out one step of 32 darker than the light made it, and never brighter
+;    5. then the shade is laid over the court as ever, and the small lamps' light: they light the face by its mesh, as all stone (ab_lamps.n64)
+;  WHEN. The library holds four targets one over the other, and the next picture's scene has three. So the next picture's window is drawn in C, before the small pictures, which
+;  need one; and lit in the step after, where B is.
+;
+;  THE MEMORY, over the passage's normals and the hall's tiles: $A0700000 the normals of two windows side by side, 160 columns each of a buffer 320 wide, 112 rows; behind them their
+;  stone, the same way, and behind that their depth, to $A0746000; from $A0748000 on free, for the wall's tiles. $80318000 its meshes, to $80340000. $A0352000 the carving's texels, 50 KB. $A02CC000 three sets, $1400 each:
+;    + 0 the light's numbers, + $100 the lantern as a light, + $200 the tiles' lists, all the same, + $C00 the RSP's clocks, + $D00 two frame blocks
+;  A COLUMN OF THE PICTURE that 32 divides is where a target may begin (64 bytes): the window's own first column is up to 28 columns behind it in its 160.
+; ======================================================================
+#FO_NORMALS = $A0700000 : #FO_STONE = $A0723000 : #FO_DEPTH = $A0734800
+#FO_HIGH = 112                            ; its lines at most
+#FO_ROWS = 14 : #FO_COLUMNS = 8           ; tiles at most
+#FO_MESHES = $80318000 : #FO_MESHES_END = $80340000
+#FO_ART = $A0352000 : #FO_ART_BYTES = 51200
+#FO_AT = $A02CC000 : #FO_SET = $1400
+#FO_SUMS = $A02CCC00
+#FO_FRAMES = $A02CCD00
+#FO_BLACK = 256                           ; a mesh's kind: drawn black into the court
+#FO_PIECES = 14                           ; the window's meshes: 0 - 7 the normals, 8 - 9 at half size, 10 - 11 the stone, 12 at half size, 13 the plane
+#FO_FULL = 90.0                           ; from so many pixels across on the carving is taken at full size: 128 texels
+#FO_REACH = 4                             ; 64 / how far the lantern's light reaches on it: 16 meters
+#FO_SPEC = 12451                          ; the highlight's strength, 32,767 is 1
+#FO_RED = 255 : #FO_GREEN = 205 : #FO_BLUE = 125
+#FO_BEFORE = 16                           ; how far before the face's nearest corner it is laid, of the depth's 32,768 steps
+
+#FO_LAYER = 4 : #FO_LAYERKIND = 512       ; the dark layer's meshes, and their kind
+#FO_NIGHT = 184                           ; its thickness without light, of 255
+#FO_TILES = $A0748000 : #FO_MOST = 240    ; the paint's places
+#FO_BIAS = 358                            ; a texel may be 1.4 pixels wide, 256 is 1: so from 35 feet on the coarsest tiles do, 20 of them
+#FO_WAYS = $A02CB400
+#FO_CLOTH = 16                            ; the banner's rows
+#FO_X = -1.7 : #FO_Y = 0.75 : #FO_Z = 1.12                 ; the cloth's middle, meters, as the curtain's is counted: its first row 2.25 up, near z = .9
+#FO_VIEWS = $A035E800 : #FO_HANGS = $A035FA00
+#FO_LONGEST = 47000                       ; microseconds: what a picture may take by the count
+#FO_TWO = 1133 : #FO_OLD = 3962           ; what two passes of the cloth save, and the map of the picture before with no banner in it (ab_four.py)
+#FO_BASE = 29030 : #FO_VERTEX = 3933 : #FO_LITVERTEX = 6416 : #FO_ROW = 140745 : #FO_WINDOW = 36670 : #FO_TILE = 89767 : #FO_STEP = 4360 : #FO_DARK = 2700      ; the count: microseconds, then thousandths of them (ab_four.py, short)
+
+; foOn (ab_main.n64): 1, the act's things stand in the court. foMeshes, foDark (ab_hall.n64): the meshes with them; the first of the dark layer's among the lit ones
+Global foSheet.i, foMost.i = #FO_LONGEST, foTwo.i, foOld.i, foFew.i                ; foTwo ..: pictures with two passes, with an old map, with fewer steps, since somebody set them 0
+Global Dim foScene.i[3], Dim foRest.i[3], Dim foFar.w[3 * #AB_ROWS]      ; a set: what its scene takes, and what comes behind it, in full; its rays' steps at most; for each row the rows up to the far plane, 0: no ray
+Global Dim foEx.d[3], Dim foEy.d[3], Dim foEz.d[3], Dim foFull.i[3], Dim foCount.i[3], Dim foBare.i[3 * #FO_LAYER], Dim foFrustum.l[48]
+Global foDoorTiles.i, foDoorUs.i           ; as haDoorTiles, haDoorUs
+Global foLits.i, foEnd.i, Dim foPiece.i[#FO_PIECES]
+Global Dim foX.i[3], Dim foY.i[3], Dim foAcross.i[3], Dim foDown.i[3], Dim foZ.i[3], Dim foHalf.i[3], Dim foAt.d[8], foLeast.d, foGreatest.d       ; a set's window: its first pixel, its tiles (0: none), the depth it is laid at
+
+; The act's file into texels and meshes: the court's own behind the court's, and lit as those are. Before the hall's (LoadHall), behind LoadLamps. 1, or 0.
+Procedure.i LoadFour()
+  Protected a.i = #SPARE, i.i, k.i, n.i, v.i, t.i, m.i, at.i = #FO_MESHES, kind.i
+  courtMeshes = meshes : courtLits = lits
+  If LoadFile(11, a, $20000) = 0 Or PeekL(a) <> $464F5552 Or PeekL(a + 4) - PeekL(a + 8) <> #FO_PIECES : ProcedureReturn 0 : EndIf
+  n = PeekL(a + 4) : k = PeekL(a + 8)
+  If meshes + k > #HA_MESH : ProcedureReturn 0 : EndIf
+  For i = 0 To #FO_ART_BYTES - 4 Step 4 : PokeL(#FO_ART + i, PeekL(a + 16 + i)) : Next
+  a = a + 16 + #FO_ART_BYTES
+  For i = 0 To n - 1
+    v = PeekL(a + 4) : t = PeekL(a + 8) : kind = PeekL(a + 12)
+    m = MakeMesh(at, #FO_MESHES_END, a + 16, v, t, 2) : If m = 0 : ProcedureReturn 0 : EndIf
+    at = (at + LpmMeshUsed() + 15) & ~15
+    If i < k
+      mesh[meshes] = m : meshTex[meshes] = PeekL(a) : meshKind[meshes] = kind : meshTris[meshes] = t
+      If kind & 128                                  ; (not every one of the act's meshes is lit)
+        If lits = #MOST_LIT - #HA_SLABS : ProcedureReturn 0 : EndIf
+        litFrom[lits] = meshes : litMesh[lits] = MakeMesh(at, #FO_MESHES_END, a + 16, v, t, 2) : If litMesh[lits] = 0 : ProcedureReturn 0 : EndIf
+        at = (at + LpmMeshUsed() + 15) & ~15 : BoxLit(lits, 2) : lits = lits + 1
+        If kind & #FO_LAYERKIND And foDark = 0 : foDark = lits - 1 : EndIf
+      EndIf
+      meshes = meshes + 1
+    Else
+      foPiece[i - k] = m
+    EndIf
+    a = a + 16 + v * 16 + t * 8
+  Next
+  foEnd = at
+  foSheet = CuSheet(at, #FO_MESHES_END - at, 2, #FO_CLOTH) : If foSheet = 0 Or lits <> foDark + #FO_LAYER : ProcedureReturn 0 : EndIf
+  at = (at + LpmMeshUsed() + 15) & ~15
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, #FO_X * #SQ, #FO_Y * #SQ, #FO_Z * #SQ) : LpmT3dObject(#FO_HANGS, #M)
+  For i = 0 To 636 Step 4 : PokeL(#FO_WAYS + i, PeekL(a + i)) : Next
+  If LoadSdf(at, #FO_MESHES_END) = 0 : ProcedureReturn 0 : EndIf
+  foMeshes = meshes : foLits = lits : meshes = courtMeshes
+  For k = 0 To 2
+    a = #FO_AT + k * #FO_SET
+    For i = 0 To #FO_SET - 4 Step 4 : PokeL(a + i, 0) : Next
+    PaSetFixed(a)
+    PokeL(a + 216, (#FO_DEPTH & $1FFFFFFF) - ((#FO_NORMALS & $1FFFFFFF) >> 1))     ; from half the normals' address to the depth: both have the same columns and rows
+    For i = 0 To #FO_ROWS * #FO_COLUMNS - 1 : PokeL(a + $200 + i * 16, $01000000) : Next       ; one light, number 0
+  Next
+  ProcedureReturn 1
+EndProcedure
+
+; The act's things into the court, 1, or out of it, with the lamps that are its own. Nothing of the RSP's may be under way.
+Procedure FoStands(on.i)
+  Protected i.i
+  foOn = on
+  LampsOf(0)
+  meshes = courtMeshes
+  If on
+    meshes = foMeshes : litLast = foDark - 1 : litAhead = #FO_LAYER : litShift = foDark + #FO_LAYER
+    lampWays = #FO_WAYS
+    For i = 0 To #LAMPS - 1 : flyR[i] = PeekW(lampWays + (i >> 3) * 320 + (i & 7) * 2 + 240) : Next
+  EndIf
+EndProcedure
+
+; THE ACT COMES: its things, its lamps, the cloth hung anew as its banner, the paint opened and its two coarsest levels fetched, 100 tiles. Everything must rest. 1, or 0.
+Procedure.i FoCome()
+  Protected c.i, u.i
+  LpmRspqWait(LpmRspqFence())
+  FoStands(1)
+  For c = 0 To 2
+    CuNumbers(c) : u = #CU_NUMBERS + c * $200
+    PokeL(u + 76, #FO_CLOTH) : PokeL(u + 84, (foSheet & $1FFFFFFF) + 80) : PokeW(u + 90, 255) : PokeW(u + 92, 0)       ; (HaMake says why)
+  Next
+  For c = 0 To 2 : foRest[c] = 0 : foScene[c] = 0 : foMarch[c] = #STEPS_MOST : Next
+  paPasses = #CU_PASSES : stale = 1                  ; (so the first picture draws a map)
+  CuStart()
+  LpmRdpTmemReset()
+  If MtOpen(FileAt(12), #FO_TILES, #FO_BLOCKS, #HA_UNITS) = 0 Or mt_count <> 5 : ProcedureReturn 0 : EndIf
+  For c = 0 To 4 : MtPlace(c, 320 - c * 128, 125, 302, -1, 0, 0, 0, -1, 0) : Next          ; in 32nds of a meter (ab_wall.py)
+  HaCap(#HA_CAP) : mt_most = #FO_MOST : mt_bias = #FO_BIAS : mt_auto = 256 : mt_cost = (#MT_COST_HIGH + #MT_COST_LOW) / 2
+  ProcedureReturn MtPin()
+EndProcedure
+
+; THE ACT GOES: no tile is on its way any more; the court as it was, the passage's numbers of the cloth, the cloth hung anew. Everything must rest.
+Procedure FoGo()
+  Protected c.i
+  LpmRspqWait(LpmRspqFence())
+  mt_wants = 0
+  While mt_fly_out < mt_fly_in : MtPump() : Wend
+  FoStands(0)
+  For c = 0 To 2 : CuNumbers(c) : Next
+  paPasses = #CU_PASSES
+  CuStart()
+  LpmRdpTmemReset()
+EndProcedure
+
+; THE DOOR INTO THE ACT, for the camera (ex .. pitch) of its first picture, set c: everything of the act, and the tiles that this picture wants. Everything must rest.
+Procedure FoEnter(c.i)
+  Protected t.i = LpmCpuCount(), n.i
+  If FoCome() = 0 : haDoorOk = 0 : EndIf
+  n = mt_all_loads
+  HaLook(c)
+  If HaFetch(#FO_BIAS, 256) = 0 : haDoorOk = 0 : EndIf
+  foDoorTiles = mt_all_loads - n
+  foDoorUs = Us(LpmCpuCount() - t)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  WHAT A PICTURE COSTS, AND WHAT GIVES WAY
+; ----------------------------------------------------------------------
+; The part of the edge from corner a to corner b that lies from 0 to most across (along 0: how far down it goes there) or down (along 1: how far across): foLeast and foGreatest grow by it.
+Procedure FoEdge(a.i, b.i, along.i, most.d)
+  Protected k.i, p.d = foAt[a * 2 + along], q.d = foAt[b * 2 + along], u.d = foAt[a * 2 + 1 - along], v.d = foAt[b * 2 + 1 - along], r.d
+  If p > q : r = p : p = q : q = r : r = u : u = v : v = r : EndIf
+  If q < 0.0 Or p > most : ProcedureReturn : EndIf
+  r = 0.0 : If q > p : r = (v - u) / (q - p) : EndIf
+  If q > most : v = u + (most - p) * r : EndIf
+  If p < 0.0 : u = u - p * r : EndIf
+  If u > v : r = u : u = v : v = r : EndIf
+  If u < foLeast : foLeast = u : EndIf
+  If v > foGreatest : foGreatest = v : EndIf
+EndProcedure
+
+; How far the face goes down the picture within its columns (along 0), or across it within its rows (along 1).
+Procedure FoSpan(along.i, most.d)
+  foLeast = 9999.0 : foGreatest = -9999.0
+  FoEdge(0, 1, along, most) : FoEdge(1, 3, along, most) : FoEdge(3, 2, along, most) : FoEdge(2, 0, along, most)
+EndProcedure
+
+; Where set c's window lies, when its view is known: round that part of the face that is in the picture. A face that leaves the picture at its side is higher out there than any part one sees.
+Procedure FoPlace(c.i)
+  Protected k.i, n.i, x.d, y.d, x0.d = 9999.0, x1.d = -9999.0, y0.d, y1.d, z.d = 99999.0, p.i = ?foCorners
+  foAcross[c] = 0 : foDown[c] = 0
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  For k = 0 To 3
+    If LpmT3dProject(#P, #V + c, PeekL(p) * 0.01 * #SQ, PeekL(p + 4) * 0.01 * #SQ, PeekL(p + 8) * 0.01 * #SQ) = 0 : ProcedureReturn : EndIf
+    p = p + 12 : x = lpm_t3d_px : y = lpm_t3d_py
+    If x < x0 : x0 = x : EndIf
+    If x > x1 : x1 = x : EndIf
+    foAt[k * 2] = x : foAt[k * 2 + 1] = y
+    If lpm_t3d_pz < z : z = lpm_t3d_pz : EndIf
+  Next
+  foHalf[c] = Bool(x1 - x0 < #FO_FULL)
+  FoSpan(0, 320.0) : y0 = foLeast : y1 = foGreatest
+  FoSpan(1, #AB_LINES) : x0 = foLeast : x1 = foGreatest
+  If x0 < 0.0 : x0 = 0.0 : EndIf
+  If y0 < 0.0 : y0 = 0.0 : EndIf
+  If x1 > 320.0 : x1 = 320.0 : EndIf
+  If y1 > #AB_LINES : y1 = #AB_LINES : EndIf
+  If x1 <= x0 Or y1 <= y0 : ProcedureReturn : EndIf
+  foX[c] = LpmT3dTrunc(x0) & ~3 : foY[c] = LpmT3dTrunc(y0) & ~1
+  k = (LpmT3dTrunc(x1) + 16 - foX[c]) >> 4 : n = (LpmT3dTrunc(y1) + 8 - foY[c]) >> 3
+  If k > #FO_COLUMNS Or n > #FO_ROWS : drawErrs = drawErrs + 1 : ProcedureReturn : EndIf       ; (the act's ground keeps the eye far enough)
+  foAcross[c] = k : foDown[c] = n
+  foZ[c] = LpmT3dTrunc(z) - #FO_BEFORE : If foZ[c] < 0 : foZ[c] = 0 : EndIf
+EndProcedure
+
+; The small picture's rows with a mirrored ray in them, for set c's view, and how many rows each goes to the far plane: as RowNumbers has them, before the steps are chosen.
+Procedure.i FoRays(c.i)
+  Protected r.i, n.i, first.i = #AB_ROWS + 1, v.i = #V + c, y.d = #CAM_TAN, q.d, u.d, w.d, rz.d, den.d, h.d = #CAM_TAN / 54.0, ny.d = LpmT3dM(v, 1, 1), nz.d = -LpmT3dM(v, 2, 1), tall.d = 1.0 / ey
+  For r = 0 To #AB_ROWS_LAST
+    n = 0 : q = y * ny + nz
+    If q < -0.01
+      rz = 1.0 - 2.0 * q * nz : w = -q * tall : u = #CAM_K * w - #CAM_B : den = y - 2.0 * q * ny - y * rz
+      If rz > 0.05 And u > 1.0 And den > 0.0
+        n = LpmT3dTrunc(u * den / (#CAM_K * rz * w * h)) + 1 : If n > r : n = r : EndIf
+        If n > 0 And first > r : first = r : EndIf
+      EndIf
+    EndIf
+    foFar[c * #AB_ROWS + r] = n
+    y = y - h
+  Next
+  ProcedureReturn #AB_ROWS + 1 - first
+EndProcedure
+
+; All the steps that set c's rays take when a ray may have so many. HALF AS MANY FOR EACH RAY ARE NOT HALF AS MANY: a row that has few rows to the far plane takes them one by one in any case.
+Procedure.i FoSteps(c.i, most.i)
+  Protected r.i, n.i, s.i, all.i
+  For r = 0 To #AB_ROWS_LAST
+    n = foFar[c * #AB_ROWS + r]
+    If n > most
+      s = (n + most - 1) / most : n = (n + s - 1) / s
+      If n * s > r : n = r / s : EndIf
+    EndIf
+    all = all + n
+  Next
+  ProcedureReturn all
+EndProcedure
+
+; Set c's rays with so many steps at most, in the numbers that are made already: no command that reads them is out yet.
+Procedure FoShorter(c.i, most.i)
+  Protected y.d = ey
+  foMarch[c] = most : march = most : ey = foEy[c]
+  RowNumbers(c)
+  march = #STEPS_MOST : ey = y
+EndProcedure
+
+; BEFORE ANYTHING OF SET c IS MADE: its view, its lamps and what they light, its window; from these what it takes, and what gives way when a step is over foMost.
+; A STEP OF THE SHOW ENDS ONE PICTURE AND DRAWS THE SCENE OF THE NEXT: the cloth, the court, the map. So the step that set c's scene is in ends the set before, old: its time is old's rest and c's
+; scene. In this order give way: c's cloth, two passes; c's map, when its last one was new; then steps of old's rays, whose numbers are written again. The count takes
+; the meshes' corners in place of the triangles that face the eye (ab_four.py, short). The paint's tiles are those of the picture chosen last. No late picture is needed to find out.
+Procedure FoSight(c.i)
+  Protected cp.d, dx.d, dy.d, dz.d, i.i, k.i, n.i, lit.i, rows.i, cost.i, full.i, less.i, old.i = (c + 2) % 3, o.i = #OBJECTS + c * #SET
+  LpmT3dSinCos(LpmT3dRad(pitch)) : cp = lpm_t3d_cos : dy = lpm_t3d_sin
+  LpmT3dSinCos(LpmT3dRad(yaw)) : dx = lpm_t3d_sin * cp : dz = -lpm_t3d_cos * cp
+  LpmT3dLookAt(#V + c, ex * #SQ, ey * #SQ, ez * #SQ, (ex + dx) * #SQ, (ey + dy) * #SQ, (ez + dz) * #SQ, 0.0, 1.0, 0.0)
+  LpmT3dIdentity(#M) : LpmT3dObject(o, #M)
+  foEx[c] = ex : foEy[c] = ey : foEz[c] = ez
+  s_view[c] = view
+  Pick(c)
+  FoPlace(c)
+  LpmT3dFrustum(@foFrustum[0], #P, #V + c)
+  For i = 0 To #FO_LAYER - 1 : foBare[c * #FO_LAYER + i] = LpmT3dVisible(@foFrustum[0], o, litMesh[foDark + i]) : Next
+  For i = 0 To picks[c] - 1
+    k = picked[c * #MOST_LIT + i] : lit = lit + ((LpmMeshVertexCount(litMesh[k]) + 15) & ~15)
+    If i < darks[c] : foBare[c * #FO_LAYER + k - foDark] = 0 : EndIf
+  Next
+  For i = 0 To meshes - 1
+    If meshKind[i] & 1 : If LpmT3dVisible(@foFrustum[0], o, mesh[i]) : n = n + LpmMeshVertexCount(mesh[i]) : EndIf : EndIf
+  Next
+  rows = FoRays(c) : full = FoSteps(c, #STEPS_MOST)
+  foScene[c] = n * #FO_VERTEX / 1000 : foMarch[c] = #STEPS_MOST : march = #STEPS_MOST
+  foRest[c] = #FO_BASE + (lit * #FO_LITVERTEX + rows * #FO_ROW + full * #FO_STEP + foAcross[c] * foDown[c] * #FO_WINDOW + mt_nodes * #FO_TILE) / 1000
+  If s_dark[c] : foRest[c] = foRest[c] + #FO_DARK : EndIf        ; (a door's dark is one more layer over the whole picture: Darken)
+  foFull[c] = foScene[c] + foRest[c]
+  cost = foScene[c] + foRest[old]                    ; (the act's first picture: nothing is before it, and nothing gives way)
+  If still <> 1
+    paPasses = #CU_PASSES
+    If cost > foMost : paPasses = 2 : cost = cost - #FO_TWO : foTwo = foTwo + 1 : EndIf
+    If cost > foMost And stale = 0 : stale = 1 : cost = cost - #FO_OLD : foOld = foOld + 1 : Else : stale = 0 : EndIf
+    If cost > foMost
+      foFew = foFew + 1 : full = FoSteps(old, #STEPS_MOST) : k = #STEPS_MOST
+      Repeat
+        k = k - 1 : less = (full - FoSteps(old, k)) * #FO_STEP / 1000
+      Until cost - less <= foMost Or k = #STEPS_LEAST
+      cost = cost - less : FoShorter(old, k)
+    EndIf
+  EndIf
+  foCount[old] = cost
+EndProcedure
+
+; Set c's light and its numbers, when its lantern is known, and the banner's wind.
+Procedure FoMake(c.i)
+  Protected u.i = #FO_AT + c * #FO_SET, p.i = u + $100
+  CuWind(c)
+  If foAcross[c] = 0 : ProcedureReturn : EndIf
+  PaWays(u, #V + c, 159.5 - foX[c], 107.5 - foY[c], foAcross[c])
+  PaWord(p, (lampX[c] - ex) * #PA_PLACE) : PaWord(p + 2, (lampY[c] - ey) * #PA_PLACE) : PaWord(p + 4, (lampZ[c] - ez) * #PA_PLACE)
+  PokeW(p + 6, #FO_REACH) : PokeW(p + 8, #FO_RED * 128) : PokeW(p + 10, #FO_GREEN * 128) : PokeW(p + 12, #FO_BLUE * 128) : PokeW(p + 14, #FO_SPEC)
+EndProcedure
+
+; Where the window of set c, buffers b, has its first pixel: of its normals, of its stone.
+Procedure.i FoNormalsAt(c.i, b.i) : ProcedureReturn #FO_NORMALS + b * 640 + (foX[c] & 31) * 4 : EndProcedure
+Procedure.i FoStoneAt(c.i, b.i) : ProcedureReturn #FO_STONE + b * 320 + (foX[c] & 31) * 2 : EndProcedure
+
+Procedure FoDraw(frame.i, c.i, m.i)
+  If LpmT3dDrawObject(rq, frame, #OBJECTS + c * #SET, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; 1. The face into the court, black, with its depth: the corners that the window's stone has.
+Procedure FoBlack(c.i)
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 0)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpPrimColour(0, 0, 0, 255)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  FoDraw(#FO_FRAMES + c * #FO_SET + $300, c, foPiece[12])
+EndProcedure
+
+; The two frame blocks: the normals with colors, the stone without. The second has the depth, for FoBlack, for the plane and for the paint. Then the banner's.
+Procedure FoFrames(c.i)
+  Protected f.i = #FO_FRAMES + c * #FO_SET, z.d
+  LpmT3dLights(0)
+  LpmT3dViewport(0, 0, 320, #AB_LINES)
+  LpmT3dFlags(#T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f, #P, #V + c)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_CULL_BACK)
+  LpmT3dFrame(f + $300, #P, #V + c)
+  ; the banner's two: the camera's, where the lantern counts as on the side one sees the cloth from (ab_hall.n64, HaLights), and the map's. Both its sides are drawn
+  z = lampZ[c] : If foEz[c] < #FO_Z : z = 2.0 * #FO_Z - z : EndIf
+  f = #FO_VIEWS + c * $600
+  LpmT3dLights(1)
+  LpmT3dAmbient(0.27, 0.30, 0.41)
+  LpmT3dLightPoint(0, lampX[c] * #SQ, lampY[c] * #SQ, z * #SQ, 1.05, 0.82, 0.52, 0.0, 0.0, 0.0, 1.0, 1.0 / (60.0 * #SQ * #SQ))
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_LIGHT)
+  LpmT3dFrame(f, #P, #V + c)
+  LpmT3dLights(0)
+  LpmT3dFlags(#T3D_F_Z)
+  LpmT3dViewport(0, 0, #SH_SIZE, #SH_SIZE)
+  LpmT3dFrame(f + $300, #LP, #LV + c)
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE BANNER
+; ----------------------------------------------------------------------
+; The steps of set c's banner and its mesh, before anything draws it: the court and the map of the same picture.
+Procedure FoCloth(c.i)
+  If still = 1 : CuBack() : EndIf                    ; (the RSP rests: the step has just begun)
+  CuSend(c)
+EndProcedure
+
+; Into the court, with its depth: a picture between two colors, x the lantern's light. The shade comes over it as over all.
+Procedure FoBanner(c.i)
+  Protected h.i
+  If LpmT3dFrustumBox(@frustum[0], ?foBox) = 0 : ProcedureReturn : EndIf
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+  LpmRdpCombiner2(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpPrimColour($F0, $D0, $8C, 255) : LpmRdpEnvColour($C0, $3C, $4C, 255)
+  h = LpmRdpLoadTextures(@paRecs[0] + #PA_PICTURES * 5 * #PA_REC, 1)
+  LpmT3dRdpFlush(rq)
+  If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+  If LpmT3dDrawObject(rq, #FO_VIEWS + c * $600, #FO_HANGS, foSheet) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; Into the map that is the target's depth.
+Procedure FoShadow(c.i)
+  If LpmT3dDrawObject(rq, #FO_VIEWS + c * $600 + $300, #FO_HANGS, foSheet) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; The fourth act's 3D distance-field inscription ("LUX IN TENEBRIS") on the slab's crowning stone lintel.
+Procedure FoText(c.i)
+  SdfDrawRun(#FO_FRAMES + c * #FO_SET + $300, #OBJECTS + c * #SET, foSdfFirst, foSdfCount, @frustum[0])
+EndProcedure
+
+; ----------------------------------------------------------------------
+;  THE PAINTED WALL
+; ----------------------------------------------------------------------
+; The tiles of set c's picture, just before it is drawn: the engine keeps one picture's list, and the numbers of two others are made by then.
+Procedure FoChoose(c.i)
+  LpmT3dFrustum(@foFrustum[0], #P, #V + c)
+  MtChoose(foEx[c] * #SQ, foEy[c] * #SQ, foEz[c] * #SQ, @foFrustum[0], #CAM_F, 0)
+  MtPump()
+EndProcedure
+
+; The paint over the shade, bright as it is on the cartridge. It stands 2 1/2 inches before the court's own south wall, whose depth is there: so a test is enough, and what stands before
+; the wall stays. The engine's own draws (MtDraw) lay the coarsest tiles under the others without a test, for floors seen at a flat angle; a wall needs them not.
+Procedure FoPaint(c.i)
+  Protected n.i, h.i, d.i, a.i, f.i = #FO_FRAMES + c * #FO_SET + $300
+  LpmRdpMode3D(1, 1, 0)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  For n = 0 To mt_nodes - 1
+    a = mt_tiles + mt_r_slot[n] * #MT_TILE : d = mt_r_shift[n]
+    If d = 0
+      h = LpmRdpLoadTexture(a, 32, 32, #LPM_TEX_RGBA16)
+    Else
+      mt_rec[0] = a : mt_rec[5] = d | (d << 4) : h = LpmRdpLoadTextures(@mt_rec[0], 1)
+    EndIf
+    LpmT3dRdpFlush(rq)
+    If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+    If LpmT3dDrawObject(rq, f, mt_r_block[n], mt_r_mesh[n]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+  MtPump()
+  LpmT3dTexture(0)
+EndProcedure
+
+; The dark layer over the paint, thinner where a lamp's light falls, as the hall's (HaDarkness). The lantern does not reach this wall.
+Procedure FoDarkness(c.i)
+  Protected i.i, f.i = #FRAMES + c * #SET + $C00
+  LpmT3dTexture(0)
+  LpmRdpMode3D(0, 0, 1)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpPrimColour(0, 0, 0, #FO_NIGHT)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To #FO_LAYER - 1
+    If foBare[c * #FO_LAYER + i] : FoDraw(f, c, mesh[litFrom[foDark + i]]) : EndIf
+  Next
+  LpmRdpCombiner(#LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_SHADE_ALPHA, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_SHADE, #LPM_CC_PRIM, #LPM_CC_ZERO)
+  LpmT3dRdpFlush(rq)
+  For i = 0 To darks[c] - 1 : FoDraw(f, c, litMesh[picked[c * #MOST_LIT + i]]) : Next
+EndProcedure
+
+; A picture of the carving into the texture memory and to the pipeline.
+Procedure FoTexture(at.i, w.i, h.i, fmt.i)
+  Protected t.i = LpmRdpLoadTexture(#FO_ART + at, w, h, fmt)
+  If t = 0 Or LpmT3dTexture(t) = 0 : drawErrs = drawErrs + 1 : EndIf
+  LpmT3dRdpFlush(rq)                                 ; the load must be with the RDP before the RSP's triangles
+EndProcedure
+
+; 2. The window of set c into buffers b: two targets, the stone's over the normals', both still attached afterwards.
+Procedure FoWindow(c.i, b.i)
+  Protected x.i = foX[c], y.i = foY[c], f.i = #FO_FRAMES + c * #FO_SET, k.i, x1.i = x + foAcross[c] * 16, y1.i = y + foDown[c] * 8
+  If x1 > 320 : x1 = 320 : EndIf
+  If y1 > #AB_LINES : y1 = #AB_LINES : EndIf
+  LpmRdpAttachTarget(#FO_NORMALS + b * 640 - y * 1280 - (x & ~31) * 4, 320, #AB_LINES, 32, 320)
+  If foAcross[c]
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmRdpScissor(x, y, x1, y1)
+    LpmRdpModeFill(0) : LpmRdpFillRect(x, y, x1, y1)
+    LpmRdpZBuffer(#FO_DEPTH + b * 320 - y * 640 - (x & ~31) * 2)
+    LpmT3dTexture(0)
+    LpmRdpMode3D(0, 0, 0)
+    LpmRdpDepth(#LPM_Z_WRITE)                        ; (nothing to be held against: so the depth needs no clearing)
+    LpmRdpPrimColour(0, 0, 0, 255)
+    LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_PRIM, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    LpmT3dRdpFlush(rq)
+    FoDraw(f + $300, c, foPiece[13])
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmRdpOtherModes(#LPM_RDP_2CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+    LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+    LpmRdpCombiner2(#LPM_CC_ENV, #LPM_CC_PRIM, #LPM_CC_TEX0, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_PRIM, #LPM_CC_SHADE, #LPM_CC_COMBINED_ALPHA, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    k = paColors[6] : LpmRdpPrimColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)          ; (PaFaces: a wall that faces north)
+    k = paColors[7] : LpmRdpEnvColour((k >> 16) & 255, (k >> 8) & 255, k & 255, 255)
+    LpmT3dRdpFlush(rq)
+    If foHalf[c]
+      For k = 0 To 1 : FoTexture(32768 + k * 4096, 64, 32, #LPM_TEX_IA16) : FoDraw(f, c, foPiece[8 + k]) : Next
+    Else
+      For k = 0 To 7 : FoTexture(k * 4096, 64, 32, #LPM_TEX_IA16) : FoDraw(f, c, foPiece[k]) : Next
+    EndIf
+  EndIf
+  LpmRdpAttachTarget(#FO_STONE + b * 320 - y * 640 - (x & ~31) * 2, 320, #AB_LINES, 16, 320)
+  If foAcross[c]
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmRdpScissor(x, y, x1, y1)
+    LpmRdpModeFill(0) : LpmRdpFillRect(x, y, x1, y1)
+    LpmRdpMode3D(1, 1, 0)
+    LpmRdpOtherModes(#LPM_RDP_1CYCLE | #LPM_RDP_PERSP | #LPM_RDP_BILERP, 0)
+    LpmRdpPrimColour($DE, $C8, $A8, 255) : LpmRdpEnvColour($3E, $30, $28, 255)
+    LpmRdpCombiner(#LPM_CC_PRIM, #LPM_CC_ENV, #LPM_CC_TEX0, #LPM_CC_ENV, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+    LpmT3dRdpFlush(rq)
+    If foHalf[c]
+      FoTexture(49152, 64, 64, #LPM_TEX_I4) : FoDraw(f + $300, c, foPiece[12])
+    Else
+      For k = 0 To 1 : FoTexture(40960 + k * 4096, 128, 64, #LPM_TEX_I4) : FoDraw(f + $300, c, foPiece[10 + k]) : Next
+    EndIf
+  EndIf
+  LpmT3dTexture(0)
+  LpmRdpScissor(0, 0, 320, #AB_LINES)
+EndProcedure
+
+; 3. The lantern's light on the window of set c: the RSP alone.
+Procedure FoLight(c.i, b.i)
+  Protected n.i = (#FO_AT + c * #FO_SET) & $1FFFFFFF, s.i = #FO_SUMS + c * #FO_SET, a.i = FoNormalsAt(c, b) & $1FFFFFFF
+  PokeL(s, 0) : PokeL(s + 4, 0)
+  If foAcross[c] = 0 : ProcedureReturn : EndIf
+  LpmRspqCmd7(rq, #AB_CMD_PIXEL, n, n + $100, (foDown[c] << 16) | (foAcross[c] << 8) | 1, n + $C00, FoStoneAt(c, b) & $1FFFFFFF, n + $200, a)
+EndProcedure
+
+; 4. The window laid into the picture, which is the target attached. Its depth is buffer b's.
+Procedure FoLay(c.i, b.i)
+  Protected x.i = foX[c], y.i = foY[c], w.i = foAcross[c] * 16, h.i = foDown[c] * 8, k.i, n.i, s.i = x & 31, strip.i
+  If w = 0 : ProcedureReturn : EndIf
+  If x + w > 320 : w = 320 - x : EndIf
+  If y + h > #AB_LINES : h = #AB_LINES - y : EndIf
+  strip = 16 : If w <= 64 : strip = 32 : EndIf       ; (2,048 texels at once)
+  LpmRdpTmemReset()                                  ; the texture memory may still hold an earlier picture's under this address
+  LpmRdpZBuffer(#ZBUFFER + b * $30000)
+  LpmRdpModeOneCycle(0)
+  LpmRdpFilter(#LPM_FILTER_POINT)
+  LpmRdpDither(#LPM_DITHER_NONE, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmRdpBlender(#LPM_BLEND_ADD)
+  LpmRdpDepth(#LPM_Z_TEST)
+  LpmRdpPrimDepth(foZ[c])
+  While k < h
+    n = strip : If k + n > h : n = h - k : EndIf
+    If LpmRdpLoadTextureSub(#FO_STONE + b * 320, 320, s, k, w, n, #LPM_TEX_RGBA16) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmRdpTextureRectSub(x, y + k, x + w, y + k + n, s * 32, k * 32, 1024, 1024)
+    k = k + n
+  Wend
+  LpmRdpPrimDepth(-1)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmRdpBlender(0)
+EndProcedure
+
+DataSection
+; The face's corners, hundredths of a meter (ab_four.py, SLAB; ab_carve.py makes the meshes from the same numbers).
+foCorners:
+  Data.l -210, 30, 190, -40, 30, 190, -210, 200, 190, -40, 200, 190
+; What the banner may reach, in 32nds of a meter: least x y z, most x y z.
+foBox:
+  Data.l -81, 10, 16, -28, 74, 60
+EndDataSection

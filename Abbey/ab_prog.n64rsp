@@ -1,0 +1,84 @@
+; ======================================================================
+;  ab_prog.n64rsp - the RSP program: the 3D pipeline, the shadow maps, the reflections, the lamps and the passage's light in one
+; ======================================================================
+;  ONE PROGRAM. The library's queue keeps the lower 1,536 bytes of the RSP's 4,096 for what stays, and loads one SEGMENT of up to
+;  2,560 bytes above it when a command needs it. The pipeline has eight segments; this program adds seven, four of which hold
+;  two procedures: the depth read and the lamps' light (ab_mirror.n64rsp, ab_light.n64rsp); the march and the resolve of the reflections
+;  (ab_mirror.n64rsp); the blur of the shadow maps (ab_shadow.n64rsp) and the curtain's mesh (ab_cloth.n64rsp); the triangles without their light
+;  (ab_tris.n64rsp) and the curtain's step (ab_cloth.n64rsp); the comparison (ab_shadow.n64rsp); the lamps' lists (ab_lists.n64rsp); the passage lit pixel by pixel (ab_pixel.n64rsp).
+;  Skinned meshes are left out of the pipeline.
+; ======================================================================
+XIncludeFile "ab_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #AB_SEG_DEPTH) | (1 << #AB_SEG_MARCH) | (1 << #AB_SEG_PIXEL) | (1 << #AB_SEG_COMPARE) | (1 << #AB_SEG_BLUR) | (1 << #AB_SEG_LISTS) | (1 << #AB_SEG_TRIS)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "ab_shadow.n64rsp"
+XIncludeFile "ab_mirror.n64rsp"
+XIncludeFile "ab_lists.n64rsp"
+XIncludeFile "ab_light.n64rsp"
+XIncludeFile "ab_tris.n64rsp"
+XIncludeFile "ab_cloth.n64rsp"
+XIncludeFile "ab_pixel.n64rsp"
+
+; RspqCommand(id): EVERY COMMAND THAT IS NOT THE KERNEL'S. Resident, documented assembly.
+; WHY ASSEMBLY: a Case of a compiled Select takes some 48 bytes of the resident 1,536. The pipeline leaves room for five; this demo's
+; techniques want twelve. Here a technique costs none: the command's number is its segment's + 32, and the first procedure
+; of every segment begins where the segment is loaded, IMEM $600. So one jump serves them all. It is written as a jump to
+; AbDepth, whose address is that of every other first procedure; they are looked at in the listing when one is changed.
+; A SEGMENT'S SECOND PROCEDURE has the number + 48. a1 tells the first one, which begins with a branch to the second: not 0 for the second.
+; A segment with one procedure has no number + 48, and nobody sends one.
+; IN     a0 the command's number. The kernel jumped here (rspq_kernel.n64rsp): ra is its own way back
+; STACK  16 bytes while the segment is loaded, none while the procedure runs
+; COST   beside the segment's load: 18 instructions, and the branch where there are two; a draw 4; a stamp 13
+; A number without a segment (or one the program was built without) does nothing.
+; THE STAMP stays here so that it can stand between two draws without taking the pipeline's segment out. Its two words go out from the
+; arguments' own place, not from the scratch, which the pipeline may still be using.
+ProcedureNaked RspqCommand()
+  ASM
+    addiu t0, zero, #T3D_DRAW
+    beq a0, t0, abc_draw
+    addiu t1, a0, -32                        ; (delay slot) t1: the segment, + 16 for its second procedure
+    sltiu t0, t1, 32                         ; unsigned: a number under 32 is out too
+    beq t0, zero, abc_back
+    andi t0, t1, 15                          ; (delay slot) t0: the segment
+    beq t0, zero, abc_stamp                  ; (48 is a stamp too: there is no segment 0)
+    nop
+    addiu sp, sp, -16
+    sw ra, 0(sp)
+    sw t1, 4(sp)
+    jal rspqsegment
+    addu a0, t0, zero                        ; (delay slot)
+    lw ra, 0(sp)
+    lw a1, 4(sp)
+    beq a0, zero, abc_back                   ; not there: nothing
+    addiu sp, sp, 16                         ; (delay slot)
+    j abdepth                                ; $600: whichever segment is in
+    andi a1, a1, 16                          ; (delay slot)
+abc_draw:
+    j t3ddraw
+    nop
+abc_stamp:
+    lw k1, global_rspqarg+0(zero)
+    mfc0 a0, $12                             ; DPC_CLOCK
+    mfc0 a1, $9                              ; DPC_END: how far the pipeline has filled its buffer
+    sw a0, global_rspqarg+0(zero)
+    sw a1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out                          ; it returns to our caller
+    addiu v0, zero, 7                        ; (delay slot)
+abc_back:
+    jr ra
+    nop
+; THE Z WORD'S CONSTANTS, which the depth read and the comparison share: 1/4, 1/8 (x 65,536), - $800, - $1000, - $1800, - $2000, 4, 8.
+; One copy of sixteen bytes: with a second one the RSP's stack would have 72 bytes left and the clipper needs 88.
+.data
+.align 16
+ab_k_depth:
+    .half 0x4000, 0x2000, 0xF800, 0xF000, 0xE800, 0xE000, 4, 8
+.text
+  EndASM
+EndProcedure
+
+LpmRspqKernel()

@@ -1,0 +1,92 @@
+; ======================================================================
+;  ab_prog2.n64rsp - the fifth act's RSP program: 3D pipeline, light shafts, SSAO, spherical UV chrome and particles
+; ======================================================================
+;  Loaded into #PROG behind the dark door entering the Ruined Sanctuary (Act 5), and replaced by ab_prog.n64rsp
+;  behind the dark door leaving it. Uses all seven free RSP code segments (1, 2, 3, 10, 12, 14, 15) alongside
+;  the 3D pipeline (segments 4-9, 11, 13; skinned meshes omitted).
+; ======================================================================
+XIncludeFile "ab_ids2.pmi"
+#LPM_RSPQ_RDP_HAND = 1
+#RSP_SEGMENT_RspqRdpHand = #GH_SEG_SPARKS
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #LS_SEG_MASK) | (1 << #LS_SEG_BLUR) | (1 << #AO_SEG_DEPTH) | (1 << #AO_SEG_OCCLUDE) | (1 << #GH_SEG_SPHERE) | (1 << #GH_SEG_SPARKS) | (1 << #AO_SEG_BLUR)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "ls_shafts.n64rsp"
+XIncludeFile "ao_rsp.n64rsp"
+XIncludeFile "gh_sphere.n64rsp"
+XIncludeFile "gh_sparks.n64rsp"
+
+; RspqCommand(id): resident assembly dispatch, matching ab_prog.n64rsp.
+; ProcedureNaked segments (1, 2, 3, 10, 15) start at IMEM $600 (LsMask).
+; Regular Procedures SphereUvLit (seg 12) and DrawParticles (seg 14) have a compiler -16 sp prologue whose epilogue
+; is bypassed by their internal ASM jr ra; ab2_call saves sp in s0 (which both procedures preserve) and restores sp.
+ProcedureNaked RspqCommand()
+  ASM
+    addiu t0, zero, #T3D_DRAW
+    beq a0, t0, ab2_draw
+    addiu t1, zero, #GH_CMD_SPARKS           ; (delay slot)
+    beq a0, t1, ab2_sparks
+    addiu t1, zero, #GH_CMD_SPHERE           ; (delay slot)
+    beq a0, t1, ab2_sphere
+    addiu t1, a0, -32                        ; (delay slot)
+    sltiu t0, t1, 16
+    beq t0, zero, ab2_back
+    andi t0, t1, 15                          ; (delay slot)
+    beq t0, zero, ab2_stamp
+    nop
+    addiu sp, sp, -16
+    sw ra, 0(sp)
+    jal rspqsegment
+    addu a0, t0, zero                        ; (delay slot)
+    lw ra, 0(sp)
+    beq a0, zero, ab2_back
+    addiu sp, sp, 16                         ; (delay slot)
+    j lsmask                                 ; $600: whichever ProcedureNaked segment is in
+    nop
+ab2_sphere:
+    addiu a0, zero, #GH_SEG_SPHERE
+    b ab2_call
+    addiu t2, zero, sphereuvlit              ; (delay slot)
+ab2_sparks:
+    addiu a0, zero, #GH_SEG_SPARKS
+    addiu t2, zero, drawparticles
+ab2_call:
+    addiu sp, sp, -16
+    sw ra, 0(sp)
+    sw s0, 4(sp)
+    sw fp, 8(sp)
+    sw t2, 12(sp)
+    jal rspqsegment
+    addu s0, sp, zero                        ; (delay slot) s0 = exact sp to restore after call
+    beq a0, zero, ab2_call_done
+    lw t2, 12(s0)                            ; (delay slot)
+    jalr t2
+    nop
+ab2_call_done:
+    addu sp, s0, zero                        ; recover any compiler-prologue sp delta
+    lw ra, 0(sp)
+    lw s0, 4(sp)
+    lw fp, 8(sp)
+    jr ra
+    addiu sp, sp, 16                         ; (delay slot)
+ab2_draw:
+    j t3ddraw
+    nop
+ab2_stamp:
+    lw k1, global_rspqarg+0(zero)
+    mfc0 a0, $12                             ; DPC_CLOCK
+    mfc0 a1, $9                              ; DPC_END
+    sw a0, global_rspqarg+0(zero)
+    sw a1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out
+    addiu v0, zero, 7                        ; (delay slot)
+ab2_back:
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+LpmRspqKernel()

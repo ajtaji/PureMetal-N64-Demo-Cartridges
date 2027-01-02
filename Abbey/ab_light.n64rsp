@@ -1,0 +1,507 @@
+; ======================================================================
+;  ab_light.n64rsp - the vertices near the lamps, each lit by the lamps its tile lists
+; ======================================================================
+;  The program of our Forward+ demo, with four changes: a vertex gets the lamps' light ALONE, as a color and a strength; each mesh names
+;  its own unit; no light is everywhere; no glass.
+;  WHY ALONE. The lantern's shade lies over the whole picture and would dim the lamps' light with it. So that light is laid over the shade:
+;  the meshes near a lamp are there a second time, with this light as their colors, and are drawn again. What the RDP lays over the picture
+;  is strength x color + (1 - strength) x picture, which no sum of lamps can carry over the largest number.
+;
+;  WHAT. AbLight works through a list of meshes, 16 vertices a turn. For these it finds the tiles they are seen in, takes the lamps from the
+;  lists of those tiles (ab_lists.n64rsp made them), adds them up, and writes red, green, blue and alpha into the mesh.
+;  THE TILE of a vertex: from the eye x right, y up, z ahead, z not less than the near plane's; column = 10 + F / 16 x x / z, row = 6.75 -
+;  F / 16 x y / z, held to the picture's 20 x 14. These are the steps of ab_lists.n64rsp, number for number.
+;  THE LISTS. Neighbors are mostly in the same tile or in the next one. Each tile is fetched once (a tile is known again when the
+;  vertex before or the one four before had it), and a lamp that two tiles list is taken once: 128 bits note which have been.
+;  THE DEPTHS. Each lamp has the span of depth it reaches. One that ends before the nearest of the 16 vertices, or begins behind the
+;  farthest, is left out.
+;  THE LIGHT of one lamp at one vertex, all 16 at a time:
+;      E = place - lamp, in radii (1 is R away)       u = E . E       t = 1 - u, 0 from the radius on
+;      light = color x max(0, normal . -E) x p(t) x t x t           p(t) = 1 + t / 2 + t x t
+;  normal . -E is the cosine times the distance. p stands for 1 / distance, without a root: within 7 % of it from half the radius on; closer
+;  to the lamp it stays finite, as if the lamp were not a point. t x t goes to 0 at the radius with no edge. A lamp out of reach of
+;  one of the 16 gives it exactly 0: so taking the lists of all 16 together changes nothing.
+;  THE SUM is held at the largest number, never wrapped round; x 4, held again. The strength is the largest of the three colors, the color
+;  each of them / the strength. Where no lamp reaches both are 0.
+;
+;  The triangles without light are taken out by the command behind this one (ab_tris.n64rsp).
+;
+;  ARGUMENTS, all addresses physical: RspqArg 0 the numbers of the picture (ab_lists.n64rsp has them), 1 the lamps' records, 2 how
+;  many, 16 at most, 3 the lists, 4 the meshes, 16 bytes each: the first vertex's address (32 bits), what one of its units is in 256ths of a
+;  meter, how many times 16 vertices, 32 at most (16 bits each), two words that are ab_tris.n64rsp's; zeros end them, 5 where the sums go.
+;  ITS NUMBERS: + 48 32767, 0.4, 0.2, 4, 512.
+;  THE SUMS: "FPLV", the vertices, the lamps worked out x the vertices, the most lamps for one 16, 0, 0, and the RCP's clock at the start and at the end.
+;  THE SECOND PROCEDURE OF ITS SEGMENT: AbDepth stands before it and sends its command here (ab_prog.n64rsp, RspqCommand).
+;
+;  THE MEMORY OF THE COMMAND, offsets into rspq_scratch (2,560 bytes):
+;       0  up to 16 lamps of 16 bytes
+;    2048  the numbers (80)                  2128  the 128 bits
+;    2144  registers kept                    2184  the mesh worked on   2200  up to 16 lamps picked, their addresses
+;    2240  the 16 vertices: places and normals of eight, of the other eight (192). Then in the same place the 16 tiles and, at 2272,
+;          their lists; last the colors that go out (128)
+;    2528  the sums
+; ======================================================================
+#RSP_SEGMENT_AbLight = #AB_SEG_DEPTH
+ProcedureNaked AbLight()
+  ASM
+    mfc0 t0, $12                                ; the RCP's clock
+    ctc2 zero, $0                               ; VCO = 0
+    sw s0, global_rspq_scratch+2144(zero)
+    sw s1, global_rspq_scratch+2148(zero)
+    sw s2, global_rspq_scratch+2152(zero)
+    sw s3, global_rspq_scratch+2156(zero)
+    sw s5, global_rspq_scratch+2164(zero)
+    sw s6, global_rspq_scratch+2168(zero)
+    sw s7, global_rspq_scratch+2172(zero)
+    sw ra, global_rspq_scratch+2176(zero)
+    sw t0, global_rspq_scratch+2552(zero)
+    sw zero, global_rspq_scratch+2540(zero)
+    sw zero, global_rspq_scratch+2544(zero)
+    sw zero, global_rspq_scratch+2548(zero)
+    lw s2, global_rspqarg+16(zero)              ; s2: the meshes to come
+    lw s3, global_rspqarg+8(zero)               ; s3: how many lights
+    lw s5, global_rspqarg+12(zero)              ; s5: the lists
+    addu s6, zero, zero                         ; s6: the lamps worked out, each for 16
+    addu s7, zero, zero                         ; s7: the turns
+    addiu k0, zero, global_rspq_scratch+2048
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in_async
+    addiu v0, zero, 79                          ; (delay slot)
+    vxor $v0, $v0, $v0                          ; $v0: 0, all through
+    addiu k0, zero, global_rspq_scratch+0
+    lw k1, global_rspqarg+4(zero)
+    sll v0, s3, 4
+    jal rspqk_dma_in_async
+    addiu v0, v0, -1                            ; (delay slot)
+
+abv_mesh:
+    addiu k0, zero, global_rspq_scratch+2184
+    addu k1, s2, zero
+    jal rspqk_dma_in                            ; waited: the numbers and the lights are here too
+    addiu v0, zero, 15                          ; (delay slot)
+    lw s1, global_rspq_scratch+2184(zero)       ; s1: the next vertices
+    lhu s0, global_rspq_scratch+2190(zero)      ; s0: turns left in this mesh
+    beq s0, zero, abv_end
+    addiu s2, s2, 16                            ; (delay slot)
+
+abv_turn:
+    addiu k0, zero, global_rspq_scratch+2240
+    addu k1, s1, zero
+    lui v0, 0x0600                              ; 2 rows of 96 bytes, 96 left out between: 96 << 20 | 1 << 12 | 95
+    jal rspqk_dma_in
+    ori v0, v0, 0x105F                          ; (delay slot)
+    addiu t0, zero, global_rspq_scratch+2240
+    addiu t1, zero, global_rspq_scratch+2048
+    lqv $v2[0], 48(t1)                          ; $v2: the light's numbers, all through
+    lqv $v3[0], 0(t0)                           ; $v3 $v4 $v5: the places of the first eight; $v6 $v7 $v8: of the others
+    vxor $v15, $v15, $v15                       ; $v15 - $v17, $v18 - $v20: the sums
+    lqv $v4[0], 16(t0)
+    vxor $v16, $v16, $v16
+    lqv $v5[0], 32(t0)
+    vxor $v17, $v17, $v17
+    lqv $v9[0], 48(t0)                          ; $v9 - $v11, $v12 - $v14: the normals
+    vxor $v18, $v18, $v18
+    lqv $v10[0], 64(t0)
+    vxor $v19, $v19, $v19
+    lqv $v11[0], 80(t0)
+    vxor $v20, $v20, $v20
+    lqv $v6[0], 96(t0)
+    vsub $v9, $v0, $v9                          ; turned round, as E is
+    lqv $v7[0], 112(t0)
+    vsub $v10, $v0, $v10
+    lqv $v8[0], 128(t0)
+    vsub $v11, $v0, $v11
+    lqv $v12[0], 144(t0)
+    lqv $v13[0], 160(t0)
+    lqv $v14[0], 176(t0)
+    lhu t2, global_rspq_scratch+2188(zero)      ; the mesh's unit
+    vsub $v12, $v0, $v12
+    mtc2 t2, $v1[0]
+    vsub $v13, $v0, $v13
+    addiu s7, s7, 1
+    vsub $v14, $v0, $v14
+    vmudh $v3, $v3, $v1[0]                      ; 256ths of a meter from here on
+    vmudh $v4, $v4, $v1[0]
+    vmudh $v5, $v5, $v1[0]
+    vmudh $v6, $v6, $v1[0]
+    vmudh $v7, $v7, $v1[0]
+    vmudh $v8, $v8, $v1[0]
+    addiu a4, zero, global_rspq_scratch+2200    ; a4: the end of the lamps picked
+
+    ; ---------------- the tiles of the 16 ----------------
+    lqv $v29[0], 0(t1)
+    lqv $v30[0], 16(t1)
+    lqv $v31[0], 32(t1)
+    vsub $v21, $v3, $v30[1]                     ; from the eye
+    vsub $v22, $v4, $v30[2]
+    vsub $v23, $v5, $v30[3]
+    vmulf $v24, $v21, $v29[0]                   ; x, to the right
+    vmacf $v24, $v22, $v29[1]
+    vmacf $v24, $v23, $v29[2]
+    vmulf $v25, $v21, $v29[3]                   ; y, up
+    vmacf $v25, $v22, $v29[4]
+    vmacf $v25, $v23, $v29[5]
+    vmulf $v26, $v21, $v29[6]                   ; z, ahead
+    vmacf $v26, $v22, $v29[7]
+    vmacf $v26, $v23, $v30[0]
+    vge $v23, $v26, $v30[4]                     ; not under the near plane's
+    vadd $v1, $v0, $v26                         ; $v1: the first eight's z
+    vrcp $v27, $v0, $v23[0]                     ; $v28 $v27: 2^31 / z
+    vrcph $v28, $v0, $v0[0]
+    vrcp $v27, $v1, $v23[1]
+    vrcph $v28, $v1, $v0[1]
+    vrcp $v27, $v2, $v23[2]
+    vrcph $v28, $v2, $v0[2]
+    vrcp $v27, $v3, $v23[3]
+    vrcph $v28, $v3, $v0[3]
+    vrcp $v27, $v4, $v23[4]
+    vrcph $v28, $v4, $v0[4]
+    vrcp $v27, $v5, $v23[5]
+    vrcph $v28, $v5, $v0[5]
+    vrcp $v27, $v6, $v23[6]
+    vrcph $v28, $v6, $v0[6]
+    vrcp $v27, $v7, $v23[7]
+    vrcph $v28, $v7, $v0[7]
+    vmudm $v21, $v24, $v27
+    vmadh $v21, $v24, $v28
+    vmudm $v22, $v25, $v27
+    vmadh $v22, $v25, $v28
+    vsub $v23, $v6, $v30[1]                     ; the other eight, from the eye
+    vsub $v24, $v7, $v30[2]
+    vsub $v25, $v8, $v30[3]
+    vmulf $v21, $v21, $v31[0]                   ; 1024ths of a tile from the middle
+    vmulf $v22, $v22, $v31[1]
+    vmulf $v26, $v23, $v29[6]                   ; their z
+    vmacf $v26, $v24, $v29[7]
+    vmacf $v26, $v25, $v30[0]
+    vadd $v21, $v21, $v31[2]
+    vadd $v22, $v22, $v31[3]
+    vlt $v27, $v1, $v26                         ; the nearest and the farthest of the 16, two by two
+    vge $v28, $v1, $v26
+    vmudm $v21, $v21, $v31[4]                   ; whole tiles
+    vmudm $v22, $v22, $v31[4]
+    vlt $v27, $v27, $v27[1q]
+    vge $v28, $v28, $v28[1q]
+    vge $v21, $v21, $v0
+    vge $v22, $v22, $v0
+    vlt $v27, $v27, $v27[2h]
+    vge $v28, $v28, $v28[2h]
+    vlt $v21, $v21, $v31[5]
+    vlt $v22, $v22, $v31[6]
+    vlt $v27, $v27, $v27[4]
+    vge $v28, $v28, $v28[4]
+    vmudh $v22, $v22, $v31[7]                   ; the list's place: (20 x row + column) x 16
+    vmadh $v22, $v21, $v30[6]
+    vlt $v27, $v27, $v30[7]                     ; (under 32 meters: the span's bytes end there)
+    vge $v28, $v28, $v0
+    vmulf $v21, $v23, $v29[0]
+    vmacf $v21, $v24, $v29[1]
+    vmacf $v21, $v25, $v29[2]                   ; $v21: x
+    sqv $v22[0], 0(t0)
+    mfc2 a2, $v27[0]
+    vmulf $v22, $v23, $v29[3]
+    mfc2 a3, $v28[0]
+    vmacf $v22, $v24, $v29[4]
+    sra a2, a2, 5                               ; a2: the nearest, in eighths of a meter
+    vmacf $v22, $v25, $v29[5]                   ; $v22: y
+    sra a3, a3, 5                               ; a3: the farthest
+    vge $v23, $v26, $v30[4]
+    vrcp $v27, $v0, $v23[0]
+    vrcph $v28, $v0, $v0[0]
+    vrcp $v27, $v1, $v23[1]
+    vrcph $v28, $v1, $v0[1]
+    vrcp $v27, $v2, $v23[2]
+    vrcph $v28, $v2, $v0[2]
+    vrcp $v27, $v3, $v23[3]
+    vrcph $v28, $v3, $v0[3]
+    vrcp $v27, $v4, $v23[4]
+    vrcph $v28, $v4, $v0[4]
+    vrcp $v27, $v5, $v23[5]
+    vrcph $v28, $v5, $v0[5]
+    vrcp $v27, $v6, $v23[6]
+    vrcph $v28, $v6, $v0[6]
+    vrcp $v27, $v7, $v23[7]
+    vrcph $v28, $v7, $v0[7]
+    vmudm $v24, $v21, $v27
+    vmadh $v24, $v21, $v28
+    vmudm $v25, $v22, $v27
+    vmadh $v25, $v22, $v28
+    vmulf $v24, $v24, $v31[0]
+    vmulf $v25, $v25, $v31[1]
+    vadd $v24, $v24, $v31[2]
+    vadd $v25, $v25, $v31[3]
+    vmudm $v24, $v24, $v31[4]
+    vmudm $v25, $v25, $v31[4]
+    vge $v24, $v24, $v0
+    vge $v25, $v25, $v0
+    vlt $v24, $v24, $v31[5]
+    vlt $v25, $v25, $v31[6]
+    vmudh $v25, $v25, $v31[7]
+    vmadh $v25, $v24, $v30[6]
+    sqv $v25[0], 16(t0)
+
+    ; ---------------- their lists fetched, each once ----------------
+    addiu a0, zero, global_rspq_scratch+2272    ; a0: a list's place here
+    addiu a1, zero, 16                          ; a1: vertices left
+    addiu t2, zero, -1                          ; t2: the tile before
+    addiu v0, zero, 15
+abv_fetch:
+    lh t3, 0(t0)
+    addiu a1, a1, -1
+    beq t3, t2, abv_known
+    slti at, a1, 12                             ; (delay slot) the first four have none four before
+    beq at, zero, abv_new
+    addu t2, t3, zero                           ; (delay slot)
+    lh at, -8(t0)
+    beq at, t3, abv_known
+abv_new:
+    addu k0, a0, zero                           ; (delay slot, harmless)
+    jal rspqk_dma_in_async
+    addu k1, s5, t3                             ; (delay slot)
+    addiu a0, a0, 16
+abv_known:
+    bne a1, zero, abv_fetch
+    addiu t0, t0, 2                             ; (delay slot)
+    jal rspqk_dma_idle
+    addu a1, a0, zero                           ; (delay slot) a1: the lists' end
+
+    ; ---------------- the lights picked ----------------
+    addiu t1, zero, global_rspq_scratch+2128
+    sqv $v0[0], 0(t1)                           ; no light taken yet
+    addiu a5, zero, global_rspq_scratch+2272    ; a5: the number to look at
+    addiu t2, zero, 1
+abv_list:
+    addiu a6, a5, 16                            ; a6: the end of this list
+abv_number:
+    lb t8, 0(a5)                                ; a number, or 255: the list has no more
+    addiu a5, a5, 1
+    bltz t8, abv_nextlist
+    srl t9, t8, 3                               ; (delay slot) taken already?
+    lbu gp, global_rspq_scratch+2128(t9)
+    andi t3, t8, 7
+    sllv t3, t2, t3
+    and at, gp, t3
+    or gp, gp, t3
+    bne at, zero, abv_skip
+    sll t8, t8, 4                               ; (delay slot) its record
+    sb gp, global_rspq_scratch+2128(t9)
+    lbu t9, global_rspq_scratch+14(t8)          ; its nearest depth
+    lbu t3, global_rspq_scratch+15(t8)          ; its farthest
+    slt t9, a3, t9                              ; it begins behind all of them
+    slt t3, t3, a2                              ; it ends before all of them
+    or t9, t9, t3
+    bne t9, zero, abv_skip
+    addiu t8, t8, global_rspq_scratch+0         ; (delay slot)
+    sh t8, 0(a4)
+    addiu a4, a4, 2
+    addiu at, zero, global_rspq_scratch+2232
+    bne a4, at, abv_skip
+    nop
+    jal abv_add                                 ; 16 of them: they are added up now
+    nop
+abv_skip:
+    bne a5, a6, abv_number
+    nop
+abv_nextlist:
+    bne a6, a1, abv_list
+    addu a5, a6, zero                           ; (delay slot)
+    jal abv_add
+    nop
+    lw t0, global_rspq_scratch+2540(zero)       ; the most for one 16
+    lw t1, global_rspq_scratch+2544(zero)
+    sw zero, global_rspq_scratch+2544(zero)
+    slt at, t0, t1
+    beq at, zero, abv_lit
+    nop
+    sw t1, global_rspq_scratch+2540(zero)
+
+    ; ---------------- the colors into the mesh ----------------
+abv_lit:
+    vmudh $v15, $v15, $v2[3]                    ; x 4, held at 32767
+    vmudh $v16, $v16, $v2[3]
+    vmudh $v17, $v17, $v2[3]
+    vmudh $v18, $v18, $v2[3]
+    vmudh $v19, $v19, $v2[3]
+    vmudh $v20, $v20, $v2[3]
+    vge $v21, $v15, $v16                        ; $v21, $v24: the strength
+    addiu k0, zero, global_rspq_scratch+2240
+    vge $v24, $v18, $v19
+    addiu k1, s1, 96
+    vge $v21, $v21, $v17
+    lui v0, 0x0800                              ; 2 rows of 64 bytes, 128 left out between: 128 << 20 | 1 << 12 | 63
+    vge $v24, $v24, $v20
+    ori v0, v0, 0x103F
+    vrcp $v22, $v0, $v21[0]                     ; $v23 $v22: 2^31 / the strength
+    vrcph $v23, $v0, $v0[0]
+    vrcp $v22, $v1, $v21[1]
+    vrcph $v23, $v1, $v0[1]
+    vrcp $v22, $v2, $v21[2]
+    vrcph $v23, $v2, $v0[2]
+    vrcp $v22, $v3, $v21[3]
+    vrcph $v23, $v3, $v0[3]
+    vrcp $v22, $v4, $v21[4]
+    vrcph $v23, $v4, $v0[4]
+    vrcp $v22, $v5, $v21[5]
+    vrcph $v23, $v5, $v0[5]
+    vrcp $v22, $v6, $v21[6]
+    vrcph $v23, $v6, $v0[6]
+    vrcp $v22, $v7, $v21[7]
+    vrcph $v23, $v7, $v0[7]
+    vrcp $v25, $v0, $v24[0]                     ; $v26 $v25: 2^31 / the strength
+    vrcph $v26, $v0, $v0[0]
+    vrcp $v25, $v1, $v24[1]
+    vrcph $v26, $v1, $v0[1]
+    vrcp $v25, $v2, $v24[2]
+    vrcph $v26, $v2, $v0[2]
+    vrcp $v25, $v3, $v24[3]
+    vrcph $v26, $v3, $v0[3]
+    vrcp $v25, $v4, $v24[4]
+    vrcph $v26, $v4, $v0[4]
+    vrcp $v25, $v5, $v24[5]
+    vrcph $v26, $v5, $v0[5]
+    vrcp $v25, $v6, $v24[6]
+    vrcph $v26, $v6, $v0[6]
+    vrcp $v25, $v7, $v24[7]
+    vrcph $v26, $v7, $v0[7]
+    vmudm $v27, $v15, $v22                      ; the color / the strength, 32768 is 1, held there
+    vmadh $v27, $v15, $v23
+    vmudm $v28, $v16, $v22
+    vmadh $v28, $v16, $v23
+    vmudm $v29, $v17, $v22
+    vmadh $v29, $v17, $v23
+    vmudm $v30, $v18, $v25
+    vmadh $v30, $v18, $v26
+    vmudm $v31, $v19, $v25
+    vmadh $v31, $v19, $v26
+    vmudm $v1, $v20, $v25
+    vmadh $v1, $v20, $v26
+    vmudl $v27, $v27, $v2[4]                    ; 0 to 255
+    vmudl $v28, $v28, $v2[4]
+    vmudl $v29, $v29, $v2[4]
+    vmudl $v21, $v21, $v2[4]
+    vmudl $v30, $v30, $v2[4]
+    sqv $v27[0], 0(k0)
+    vmudl $v31, $v31, $v2[4]
+    sqv $v28[0], 16(k0)
+    vmudl $v1, $v1, $v2[4]
+    sqv $v29[0], 32(k0)
+    vmudl $v24, $v24, $v2[4]
+    sqv $v21[0], 48(k0)
+    addiu s0, s0, -1
+    sqv $v30[0], 64(k0)
+    addiu s1, s1, 384
+    sqv $v31[0], 80(k0)
+    sqv $v1[0], 96(k0)
+    jal rspqk_dma_out
+    sqv $v24[0], 112(k0)                        ; (delay slot)
+    bne s0, zero, abv_turn
+    nop
+
+    j abv_mesh
+    nop
+
+abv_end:
+    ; the sums, the registers back
+    lui t0, 0x4650
+    ori t0, t0, 0x4C56
+    sw t0, global_rspq_scratch+2528(zero)
+    sll t1, s7, 4
+    sw t1, global_rspq_scratch+2532(zero)
+    sll t1, s6, 4
+    sw t1, global_rspq_scratch+2536(zero)
+    sw zero, global_rspq_scratch+2544(zero)
+    mfc0 t0, $12
+    sw t0, global_rspq_scratch+2556(zero)
+    addiu k0, zero, global_rspq_scratch+2528
+    lw k1, global_rspqarg+20(zero)
+    jal rspqk_dma_out
+    addiu v0, zero, 31                          ; (delay slot)
+    lw s0, global_rspq_scratch+2144(zero)
+    lw s1, global_rspq_scratch+2148(zero)
+    lw s2, global_rspq_scratch+2152(zero)
+    lw s3, global_rspq_scratch+2156(zero)
+    lw s5, global_rspq_scratch+2164(zero)
+    lw s6, global_rspq_scratch+2168(zero)
+    lw s7, global_rspq_scratch+2172(zero)
+    lw ra, global_rspq_scratch+2176(zero)
+    jr ra
+    nop
+
+    ; ======================================================================
+    ;  abv_add: the lights picked, from + 2200 to a4, added to the 16 sums; then a4 is back at the start. Both eights are worked on in turns,
+    ;  so that one waits while the other's numbers come out of the multiplier. USES t0, t3, t8, t9, $v1, $v21 - $v30.
+    ; ======================================================================
+abv_add:
+    addiu t0, zero, global_rspq_scratch+2200
+    subu t3, a4, t0
+    beq t3, zero, abv_added
+    addu a4, t0, zero                           ; (delay slot)
+    srl t3, t3, 1                               ; t3: how many
+    addu s6, s6, t3
+    lw t8, global_rspq_scratch+2544(zero)       ; this 16's own count
+    addu t8, t8, t3
+    sw t8, global_rspq_scratch+2544(zero)
+    lhu t8, 0(t0)
+    lqv $v1[0], 0(t8)                           ; $v1: x y z, 128 / R, red green blue
+abv_one:
+    vsub $v21, $v3, $v1[0]                      ; E, both eights
+    addiu t0, t0, 2
+    vsub $v24, $v6, $v1[0]
+    lhu t8, 0(t0)                               ; (past the end: a number nobody uses)
+    vsub $v22, $v4, $v1[1]
+    addiu t3, t3, -1
+    vsub $v25, $v7, $v1[1]
+    andi t8, t8, 0xFF0
+    vsub $v23, $v5, $v1[2]
+    vsub $v26, $v8, $v1[2]
+    vmudh $v21, $v21, $v1[3]                    ; 1 is the radius; held there
+    vmudh $v24, $v24, $v1[3]
+    vmudh $v22, $v22, $v1[3]
+    vmudh $v25, $v25, $v1[3]
+    vmudh $v23, $v23, $v1[3]
+    vmudh $v26, $v26, $v1[3]
+    vmulf $v27, $v21, $v21                      ; u
+    vmacf $v27, $v22, $v22
+    vmacf $v27, $v23, $v23
+    vmulf $v28, $v24, $v24
+    vmacf $v28, $v25, $v25
+    vmacf $v28, $v26, $v26
+    vmulf $v29, $v21, $v9                       ; the cosine x the distance, 0 or more
+    vmacf $v29, $v22, $v10
+    vmacu $v29, $v23, $v11
+    vmulf $v30, $v24, $v12
+    vmacf $v30, $v25, $v13
+    vmacu $v30, $v26, $v14
+    vxor $v27, $v27, $v2[0]                     ; t = 1 - u
+    vxor $v28, $v28, $v2[0]
+    vmulf $v21, $v27, $v27                      ; t x t
+    vmulf $v24, $v28, $v28
+    vmulf $v22, $v27, $v2[2]                    ; 0.4 p = 0.4 + 0.2 t + 0.4 t t
+    vmacf $v22, $v21, $v2[1]
+    vmulf $v25, $v28, $v2[2]
+    vmacf $v25, $v24, $v2[1]
+    vmulf $v29, $v29, $v21
+    vmulf $v30, $v30, $v24
+    vadd $v22, $v22, $v2[1]
+    vadd $v25, $v25, $v2[1]
+    vmulf $v22, $v22, $v29
+    vmulf $v25, $v25, $v30
+    vmulf $v21, $v22, $v1[4]                    ; x the color
+    vmulf $v23, $v22, $v1[5]
+    vmulf $v27, $v22, $v1[6]
+    vmulf $v24, $v25, $v1[4]
+    vmulf $v26, $v25, $v1[5]
+    vadd $v15, $v15, $v21
+    vmulf $v28, $v25, $v1[6]
+    lqv $v1[0], 0(t8)                           ; the next light
+    vadd $v16, $v16, $v23
+    vadd $v17, $v17, $v27
+    vadd $v18, $v18, $v24
+    vadd $v19, $v19, $v26
+    bne t3, zero, abv_one
+    vadd $v20, $v20, $v28                       ; (delay slot)
+abv_added:
+    jr ra
+    nop
+  EndASM
+EndProcedure

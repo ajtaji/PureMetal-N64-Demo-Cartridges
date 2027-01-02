@@ -1,0 +1,198 @@
+; ======================================================================
+;  ab_curtain.n64 - the passage's curtain: its numbers, its start, its wind, its steps sent to the RSP, its draws
+; ======================================================================
+;  CREDITS. Thomas Jakobsen, "Advanced Character Physics", 2001. Independent implementation from the method as published, by way of the Cloth demo.
+;
+;  WHAT IT IS. 16 x 24 points, sewn to an oak bar before the arch's south side by its whole first row, a little narrower than the cloth is wide: so it
+;  hangs in folds. A draft from the north lifts it. Three steps of a 60th of a second a picture, four passes each (ab_cloth.n64rsp: AbStep), then its
+;  mesh, whose colors are the normals (AbWeave). One mesh is enough for two pictures under way: only the RSP reads it, and in the queue's order.
+;  ITS LIGHT is the passage's own (ab_pixel.n64rsp), pixel by pixel: it is drawn into the normals, with depth, and into the stone.
+;    the normals   the front as its colors are; then the back alone with every color turned round, 256 - c: there the normal points the other way
+;    the stone     once, both sides, where the depth is the curtain's own (decal): what the normals' pass has drawn in front gets the color
+;  The bar goes the same way, because from the north the arch hides a part of it.
+;
+;  THE MEMORY, between the court's mirrors and the passage's normals: + 0 the places, + $2000 the places before, + $4000 the normals, 24 rows of 256 bytes
+;  each; + $6000 the numbers, one for each set, $200 each; + $6600 the RSP's clocks, $20 a set: three steps, the mesh; + $8000 a copy of the
+;  first three, for a view that stands still; the mesh at + $10000, below the normals.
+; ======================================================================
+#CU_AT = $A06D0000 : #CU_NUMBERS = $A06D6000 : #CU_CLOCKS = $A06D6600 : #CU_KEPT = $8000
+#CU_MESH = $806E0000 : #CU_MESH_ROOM = $10000
+#CU_OBJECT = $A02CA080
+#CU_W = 16 : #CU_H = 24
+#CU_REST = 1000                           ; an edge, 8,192 to a meter
+#CU_STEPS = 3 : #CU_PASSES = 4
+#CU_X = -0.91 : #CU_Y = 1.5 : #CU_Z = 0.6 ; its middle, meters: its places are counted from there
+#CU_LEFT = -0.75 : #CU_STEP = 0.1         ; its first column from there, and from pin to pin
+#CU_HANG = -0.22 : #CU_FOLD = 0.085       ; the bar from there, and half a fold's depth at the pins: five columns a fold
+#CU_DRAFT = 0.5                           ; the draft's strength, m / s
+#CU_TAKE = 1638                           ; how much of the wind a point takes, of 32,768
+#CU_BAR = 385                             ; the bar's mesh (ab_passage.py)
+#CU_ART = 71424                           ; its picture in the passage's texels
+
+Global cuMesh.i, Dim cuSeen.i[3]
+
+Procedure.i CuPlace(i.i)                             ; column i's place in a row: the even ones first
+  ProcedureReturn (i >> 1) * 2 + (i & 1) * 32
+EndProcedure
+
+; One kind of constraint: its length, its stiffness 0 to 1.
+Procedure CuKind(at.i, rest.d, stiff.d)
+  Protected r.i = LpmT3dTrunc(rest + 0.5), k.i = 23170 / r
+  PokeW(at, k) : PokeW(at + 2, (r * k * r * k) >> 15) : PokeW(at + 4, LpmT3dTrunc(stiff * 16384.0)) : PokeW(at + 6, 0)
+EndProcedure
+
+; One family of constraints: from the columns ac, ac + 2 ... to bc, bc + 2 ..., arow and brow rows on, with the numbers at kind.
+Procedure CuFamily(at.i, ac.i, arow.i, bc.i, brow.i, kind.i)
+  Protected k.i, m.i
+  For k = 0 To 7
+    If ac + k * 2 < #CU_W And bc + k * 2 < #CU_W : m = m | (1 << k) : EndIf
+  Next
+  PokeW(at, CuPlace(ac)) : PokeW(at + 2, arow * 4) : PokeW(at + 4, CuPlace(bc)) : PokeW(at + 6, brow * 4)
+  PokeW(at + 8, kind) : PokeW(at + 10, m) : PokeL(at + 12, 0)
+EndProcedure
+
+; What never changes of set c's numbers (ab_cloth.n64rsp lists them).
+Procedure CuNumbers(c.i)
+  Protected u.i = #CU_NUMBERS + c * $200, i.i, p.i = #CU_AT & $1FFFFFFF
+  For i = 0 To $1FC Step 4 : PokeL(u + i, 0) : Next
+  PokeW(u, 32440) : PokeW(u + 2, #CU_TAKE) : PokeW(u + 4, 1200) : PokeW(u + 6, -1200) : PokeW(u + 8, -22)     ; 0.99 is left; 8.8 m / s; 9.8 m / s / s
+  CuKind(u + 32, #CU_REST, 1.0) : CuKind(u + 40, #CU_REST * 1.41421356, 0.8) : CuKind(u + 48, #CU_REST * 2.0, 0.3) : CuKind(u + 56, #CU_REST * 3.0, 0.3)
+  PokeL(u + 64, p) : PokeL(u + 68, p + $2000) : PokeL(u + 72, p + $4000) : PokeL(u + 76, #CU_H) : PokeL(u + 80, #CU_PASSES)
+  PokeL(u + 84, (cuMesh & $1FFFFFFF) + 80)           ; (its vertices follow its head)
+  PokeW(u + 88, 5000 / #CU_REST) : PokeW(u + 90, 128) : PokeW(u + 92, 108)
+  PokeW(u + 192, 0) : PokeW(u + 194, 32) : PokeW(u + 196, 30) : PokeW(u + 198, 1)                              ; (30: its first element is replaced)
+  PokeW(u + 200, 32) : PokeW(u + 202, 2) : PokeW(u + 204, 0) : PokeW(u + 206, 0)
+  i = u + 256                                        ; the even passes: the edges, a cell's two diagonals
+  CuFamily(i, 0, 0, 1, 0, 32) : CuFamily(i + 16, 1, 0, 2, 0, 32) : CuFamily(i + 32, 0, 0, 0, 1, 32) : CuFamily(i + 48, 1, 0, 1, 1, 32)
+  CuFamily(i + 64, 0, 0, 1, 1, 40) : CuFamily(i + 80, 1, 0, 2, 1, 40) : CuFamily(i + 96, 1, 0, 0, 1, 40) : CuFamily(i + 112, 1, 1, 2, 0, 40)
+  i = u + 384                                        ; the odd ones: the edges, over three columns, over two rows
+  CuFamily(i, 0, 0, 1, 0, 32) : CuFamily(i + 16, 1, 0, 2, 0, 32) : CuFamily(i + 32, 0, 0, 3, 0, 56) : CuFamily(i + 48, 1, 0, 4, 0, 56)
+  CuFamily(i + 64, 0, 0, 0, 1, 32) : CuFamily(i + 80, 1, 0, 1, 1, 32) : CuFamily(i + 96, 0, 0, 0, 2, 48) : CuFamily(i + 112, 1, 0, 1, 2, 48)
+EndProcedure
+
+; The passes of a step (PaLoad) and the draft at the clock, into set c's numbers: gusts that run down the cloth, and along it. 273 is a meter a second when a gust of 1 is 16,384.
+Procedure CuWind(c.i)
+  Protected u.i = #CU_NUMBERS + c * $200, i.i, t.d = now * 0.05, g.d
+  g = 1.0 + 0.55 * LpmT3dSin(t * 0.9) + 0.45 * LpmT3dSin(t * 2.1 + 1.0)
+  PokeL(u + 80, paPasses)
+  PokeW(u + 16, LpmT3dTrunc(0.3 * #CU_DRAFT * 273.0 * LpmT3dSin(t * 0.7))) : PokeW(u + 20, LpmT3dTrunc(g * #CU_DRAFT * 273.0))
+  For i = 0 To #CU_H - 1
+    PokeW(u + 128 + i * 2, LpmT3dTrunc(16384.0 * (0.75 + 0.25 * (LpmT3dSin(3.1 * t - i * 0.35) + 0.6 * LpmT3dSin(7.3 * t - i * 0.6)))))
+  Next
+  For i = 0 To #CU_W - 1
+    PokeW(u + 96 + (i >> 1) * 2 + (i & 1) * 16, LpmT3dTrunc(16384.0 * 0.35 * LpmT3dSin(2.3 * t + i * 0.5)))
+  Next
+EndProcedure
+
+; Column i's pin.
+Procedure.i CuPinX(i.i) : ProcedureReturn LpmT3dTrunc((#CU_LEFT + i * #CU_STEP) * 8192.0) : EndProcedure
+Procedure.i CuPinZ(i.i) : ProcedureReturn LpmT3dTrunc((#CU_HANG + #CU_FOLD * LpmT3dSin(i * 1.25663706)) * 8192.0) : EndProcedure
+
+; It hangs straight down, at rest. Its mesh is made once, for the first step's wind needs the normals. Nothing of the RSP's may be under way.
+Procedure CuStart()
+  Protected i.i, j.i, k.i, x.i, y.i, z.i, at.i
+  For i = 0 To $5FFC Step 4 : PokeL(#CU_AT + i, 0) : Next
+  For i = 0 To #CU_W - 1
+    x = CuPinX(i) : z = CuPinZ(i)
+    For j = 0 To #CU_H - 1
+      y = LpmT3dTrunc((3.0 - #CU_Y) * 8192.0) - j * #CU_REST : at = #CU_AT + j * 256 + CuPlace(i)
+      For k = 0 To 1
+        PokeW(at, x) : PokeW(at + 64, y) : PokeW(at + 128, z)
+        If k = 0 And j > 0 : PokeW(at + 192, -1) : EndIf                                       ; not pinned
+        at = at + $2000
+      Next
+    Next
+  Next
+  LpmRspqCmd(rq, #AB_CMD_WEAVE, #CU_NUMBERS & $1FFFFFFF, #CU_CLOCKS & $1FFFFFFF, 0)
+  WaitRsp()
+EndProcedure
+
+; Its three fields put aside, and put back: so a view that stands still has one curtain.
+Procedure CuCopy(from.i, to_.i)
+  Protected k.i, i.i
+  For k = 0 To $4000 Step $2000
+    For i = k To k + #CU_H * 256 - 4 Step 4 : PokeL(to_ + i, PeekL(from + i)) : Next
+  Next
+EndProcedure
+
+Procedure CuKeep() : CuCopy(#CU_AT, #CU_AT + #CU_KEPT) : EndProcedure
+Procedure CuBack() : CuCopy(#CU_AT + #CU_KEPT, #CU_AT) : EndProcedure
+
+; The next picture's curtain, with set c's wind.
+Procedure CuSend(c.i)
+  Protected u.i = (#CU_NUMBERS + c * $200) & $1FFFFFFF, at.i = (#CU_CLOCKS + c * $20) & $1FFFFFFF, s.i
+  For s = 0 To #CU_STEPS - 1 : LpmRspqCmd(rq, #AB_CMD_STEP, u, at + s * 8, 0) : Next
+  LpmRspqCmd(rq, #AB_CMD_WEAVE, u, at + #CU_STEPS * 8, 0)
+EndProcedure
+
+; The mesh: 24 rows of 16 points, the even columns' eight and the odd ones', as AbWeave writes them. THE PLACES GIVEN HERE are only the box it
+; may reach: the library takes its bounds from them, and the textures' precision from those; AbWeave writes the true ones over them.
+; part: its triangles use every column, 1, or every second one and the last, 2 (far off: ab_hall.n64). rows: #CU_H, or fewer (ab_four.n64). It, at at, or 0.
+Procedure.i CuSheet(at.i, room.i, part.i, rows.i)
+  Protected i.i, j.i, k.i, a.i, b.i, n.i, z.i
+  If LpmMeshBegin(at, room, 8) = 0 : ProcedureReturn 0 : EndIf
+  For j = 0 To rows - 1
+    For k = 0 To 15
+      i = (k & 7) * 2 + (k >> 3) : z = 5400 : If i & 1 : z = -5400 : EndIf
+      If LpmMeshVertex(i * 1040 - 7800, 13200 - j * 1148, z, 0, 0, 32767, $8080FF, i * #CU_REST / 3, j * #CU_REST / 3) < 0 : ProcedureReturn 0 : EndIf
+    Next
+  Next
+  For j = 0 To rows - 2
+    For i = 0 To #CU_W - 2 Step part
+      n = i + part : If n > #CU_W - 1 : n = #CU_W - 1 : EndIf
+      a = j * 16 + (i >> 1) + (i & 1) * 8 : b = j * 16 + (n >> 1) + (n & 1) * 8
+      If LpmMeshQuad(a, a + 16, b + 16, b) = 0 : ProcedureReturn 0 : EndIf
+    Next
+  Next
+  ProcedureReturn LpmMeshEnd()
+EndProcedure
+
+; The passage's own: its mesh, where it hangs, its numbers, its start. 1, or 0.
+Procedure.i CuMake()
+  Protected i.i
+  cuMesh = CuSheet(#CU_MESH, #CU_MESH_ROOM, 1, #CU_H)
+  If cuMesh = 0 Or paMesh[#CU_BAR] = 0 : ProcedureReturn 0 : EndIf
+  LpmT3dIdentity(#M) : LpmT3dTranslate(#M, #CU_X * #SQ, #CU_Y * #SQ, #CU_Z * #SQ) : LpmT3dObject(#CU_OBJECT, #M)
+  For i = 0 To 2 : CuNumbers(i) : Next
+  now = 0 : CuWind(0)
+  CuStart()
+  ProcedureReturn 1
+EndProcedure
+
+Procedure CuDraw(frame.i, ob.i, m.i)
+  If LpmT3dDrawObject(rq, frame, ob, m) = 0 : drawErrs = drawErrs + 1 : EndIf
+EndProcedure
+
+; The bar and the curtain into the normals, frame blocks from fr on: the last of them. The colors run from corner to corner.
+Procedure CuNormals(c.i, fr.i)
+  If cuSeen[c] = 0 : ProcedureReturn : EndIf
+  LpmT3dTexture(0)
+  LpmRdpCombiner2(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  CuDraw(fr, #PA_OBJECT, paMesh[#CU_BAR]) : CuDraw(fr, #CU_OBJECT, cuMesh)
+  LpmRdpPrimColour(255, 255, 255, 255)
+  LpmRdpCombiner2(#LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_PRIM, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_COMBINED, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  CuDraw(fr + $600, #CU_OBJECT, cuMesh)
+EndProcedure
+
+; And into the stone, after all of it, with the stone's mode and combiner: only where the depth in buffer b is their own.
+Procedure CuStone(c.i, b.i, fr.i)
+  Protected k.i, h.i
+  If cuSeen[c] = 0 : ProcedureReturn : EndIf
+  LpmRdpZBuffer(#ZBUFFER + b * $30000)
+  LpmRdpDepth(#LPM_Z_TEST) : LpmRdpZMode(#LPM_ZMODE_DECAL)
+  For k = 0 To 1
+    If k
+      PaTwo(c, $F0D08C, $C03C4C)
+      h = LpmRdpLoadTextures(@paRecs[0] + #PA_PICTURES * 5 * #PA_REC, 1)
+    Else
+      PaTwo(c, $B48250, $2C1A10)
+      h = LpmRdpLoadTextures(@paRecs[0] + (#PT_DOOR * 5 + 3) * #PA_REC, 1)
+    EndIf
+    If h = 0 Or LpmT3dTexture(h) = 0 : drawErrs = drawErrs + 1 : EndIf
+    LpmT3dRdpFlush(rq)
+    If k : CuDraw(fr, #CU_OBJECT, cuMesh) : Else : CuDraw(fr, #PA_OBJECT, paMesh[#CU_BAR]) : EndIf
+  Next
+  LpmRdpZMode(#LPM_ZMODE_AUTO) : LpmRdpDepth(#LPM_Z_OFF)
+EndProcedure

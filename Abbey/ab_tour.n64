@@ -1,0 +1,181 @@
+; ======================================================================
+;  ab_tour.n64 - the show's four acts and the tour's camera in each (ab_walk.py reads the stops and the views from here)
+; ======================================================================
+;  ONE TOUR THROUGH ALL: its pictures 0 to #COURT_PICTURES - 1 are the court's, the passage's follow, then the hall's, then the fourth act's, then it begins again. It leaves the court backward, by
+;  the south; the passage's south door is next. It leaves the passage by its north door and comes into the long hall at its south end; it leaves the hall from the board of small
+;  print at the north wall, and comes into the court again, under its arcade, where the fourth act looks south. That one ends before the painted wall, and the court begins at it.
+;  A DOOR: the last #DOOR_DARK pictures of an act go dark and the first ones of the next come out of it. The acts change while nothing is seen.
+#LEG = 60                                 ; pictures from one stop of the court's tour to the next
+#STOPS = 10
+#PA_LEG = 40 : #PA_STOPS = 9              ; the passage's: it begins at its first stop and ends at its last one
+#COURT_PICTURES = 600                     ; #LEG x #STOPS
+#PASSAGE_PICTURES = 320                   ; #PA_LEG x (#PA_STOPS - 1)
+#HA_LEG = 50 : #HA_STOPS = 9              ; the hall's, as the passage's
+#HALL_PICTURES = 400                      ; #HA_LEG x (#HA_STOPS - 1)
+#FO_LEG = 40 : #FO_STOPS = 9              ; the fourth act's, as the passage's
+#FOUR_PICTURES = 320                      ; #FO_LEG x (#FO_STOPS - 1)
+#NA_LEG = 40 : #NA_STOPS = 9              ; the fifth act's (the ruined sanctuary)
+#NAVE_PICTURES = 320                      ; #NA_LEG x (#NA_STOPS - 1)
+#TOUR_LENGTH = 1960                       ; all five acts
+#DOOR_DARK = 8
+
+; The act of the tour's picture i: 0 the court, 1 the passage, 2 the hall, 3 the fourth act, 4 the ruined sanctuary.
+Procedure.i ActOf(i.i)
+  ProcedureReturn Bool(i >= #COURT_PICTURES) + Bool(i >= #COURT_PICTURES + #PASSAGE_PICTURES) + Bool(i >= #COURT_PICTURES + #PASSAGE_PICTURES + #HALL_PICTURES) + Bool(i >= #COURT_PICTURES + #PASSAGE_PICTURES + #HALL_PICTURES + #FOUR_PICTURES)
+EndProcedure
+
+; How dark the door makes picture i: 0 not at all, #DOOR_DARK black.
+Procedure.i DoorDark(i.i)
+  Protected n.i = #COURT_PICTURES
+  If i >= n : i = i - n : n = #PASSAGE_PICTURES : If i >= n : i = i - n : n = #HALL_PICTURES : If i >= n : i = i - n : n = #FOUR_PICTURES : If i >= n : i = i - n : n = #NAVE_PICTURES : EndIf : EndIf : EndIf : EndIf
+  If i < #DOOR_DARK : ProcedureReturn #DOOR_DARK - i : EndIf
+  If i >= n - #DOOR_DARK : ProcedureReturn i + 1 + #DOOR_DARK - n : EndIf
+  ProcedureReturn 0
+EndProcedure
+
+; The camera at the eye (ex ey ez), looking at x y z.
+Procedure Aim(x.d, y.d, z.d)
+  x = x - ex : y = y - ey : z = z - ez
+  yaw = LpmT3dAtan2(x, -z) * 57.2957795
+  pitch = LpmT3dAtan2(y, LpmT3dSqrt(x * x + z * z)) * 57.2957795
+EndProcedure
+
+; The camera f (0 to 1) of the way from stop b to stop c, on a smooth curve (Catmull and Rom's); a is the stop before, d the one after.
+Procedure Between(a.i, b.i, c.i, d.i, f.d)
+  Protected k.i, f2.d = f * f, f3.d, wa.d, wb.d, wc.d, wd.d
+  Protected Dim at.d[6]
+  f3 = f2 * f
+  wa = (2.0 * f2 - f - f3) * 0.005 : wb = (2.0 - 5.0 * f2 + 3.0 * f3) * 0.005                       ; (the stops are in hundredths)
+  wc = (f + 4.0 * f2 - 3.0 * f3) * 0.005 : wd = (f3 - f2) * 0.005
+  For k = 0 To 5
+    at[k] = PeekL(a + k * 4) * wa + PeekL(b + k * 4) * wb + PeekL(c + k * 4) * wc + PeekL(d + k * 4) * wd
+  Next
+  ex = at[0] : ey = at[1] : ez = at[2]
+  Aim(at[3], at[4], at[5])
+EndProcedure
+
+; The view that the list at a gives picture i.
+Procedure Marked(a.i, i.i)
+  While i >= PeekL(a) : view = PeekL(a + 4) : a = a + 8 : Wend
+EndProcedure
+
+; The camera at picture i of an act that begins at the first of its stops and ends at the last one; leg: pictures from one to the next.
+Procedure Along(stops_.i, count.i, leg.i, i.i)
+  Protected n.i = i / leg, a.i, d.i, f.d = i % leg
+  a = n - 1 : If a < 0 : a = 0 : EndIf
+  d = n + 2 : If d > count - 1 : d = count - 1 : EndIf
+  Between(stops_ + a * 24, stops_ + n * 24, stops_ + n * 24 + 24, stops_ + d * 24, f / leg)
+EndProcedure
+
+; The camera at the hall's picture i.
+Procedure HaTour(i.i)
+  If i >= #HALL_PICTURES : i = #HALL_PICTURES - 1 : EndIf
+  Along(?haStops, #HA_STOPS, #HA_LEG, i)
+EndProcedure
+
+; The tour's camera and view at its picture i. The court's last stop leads to its first.
+Procedure Tour(i.i)
+  Protected n.i, f.d
+  If i < #COURT_PICTURES
+    Marked(?marks, i)
+    n = i / #LEG : f = i % #LEG : f = f / #LEG
+    Between(?stops + ((n + #STOPS - 1) % #STOPS) * 24, ?stops + n * 24, ?stops + ((n + 1) % #STOPS) * 24, ?stops + ((n + 2) % #STOPS) * 24, f)
+  ElseIf i >= #COURT_PICTURES + #PASSAGE_PICTURES + #HALL_PICTURES + #FOUR_PICTURES
+    i = i - #COURT_PICTURES - #PASSAGE_PICTURES - #HALL_PICTURES - #FOUR_PICTURES
+    Marked(?naMarks, i)
+    Along(?naStops, #NA_STOPS, #NA_LEG, i)
+  ElseIf i >= #COURT_PICTURES + #PASSAGE_PICTURES + #HALL_PICTURES
+    view = 0
+    Along(?foStops, #FO_STOPS, #FO_LEG, i - #COURT_PICTURES - #PASSAGE_PICTURES - #HALL_PICTURES)
+  ElseIf i >= #COURT_PICTURES + #PASSAGE_PICTURES
+    i = i - #COURT_PICTURES - #PASSAGE_PICTURES
+    Marked(?haMarks, i)
+    HaTour(i)
+  Else
+    i = i - #COURT_PICTURES
+    Marked(?paMarks, i)
+    Along(?paStops, #PA_STOPS, #PA_LEG, i)
+  EndIf
+EndProcedure
+
+DataSection
+; The tour's stops: the eye, x y z, and the point it looks at, in hundredths of a meter. Worked out from the meshes: in 7 of 10 pictures
+; a tenth or more of what the lantern reaches lies in shadow, and nothing is ever nearer than 8.5 feet.
+stops:
+  Data.l 150, 130, 768, -100, 200, -200                ; from the south: the lantern and the whole court
+  Data.l -432, 256, 44, -118, 172, -732                ; the broken column's shadow, the statue
+  Data.l -460, 256, 104, -639, 103, -361                ; the west wall
+  Data.l -452, 260, -43, -169, 92, -757                ; the statue and the arcade
+  Data.l -292, 182, 52, -283, 152, -724
+  Data.l 242, 224, -20, 569, 152, -830                ; the column
+  Data.l 445, 256, 39, 690, 83, -372                ; the east wall, the arcade's shadows
+  Data.l 380, 215, -3, 870, 131, -494
+  Data.l 408, 208, 74, 527, 164, -242
+  Data.l 375, 166, 279, 270, 175, -214                ; back to the south
+; The views: from this picture of the tour on, this view. From picture 360 on the techniques come back one by one.
+marks:
+  Data.l 0, 0, 150, 4, 240, 0, 360, 3, 390, 1, 420, 5, 450, 0, $7FFFFFFF, 0
+; The view after each, by the button: 0 all, 5 without the reflections, 1 the shadows alone, 3 none, 2 the reflections alone, 4 off and on.
+nextView:
+  Data.l 5, 3, 4, 2, 0, 1
+; ... in the passage: 0 all, 1 without the maps, 2 the maps on the right half only, 3 the normals, 4 the light alone.
+  Data.l 1, 2, 3, 4, 0, 0
+; ... in the hall: 0 all, 1 each level of the paint its color, 2 the coarsest paint alone, 3 the paint without the lamps.
+  Data.l 1, 2, 3, 0, 0, 0
+; ... in the fourth act, the court's: 0 all, 5 without the reflections, 1 the shadows alone, 4 off and on.
+  Data.l 5, 4, 0, 0, 0, 1
+; ... in the fifth act (the ruined sanctuary): 0 all five, 1 off and on, 2 SSAO alone, 3 light shafts alone, 4 plain.
+  Data.l 1, 2, 3, 4, 0, 0
+; The passage's stops. In from the south door, close along the left wall, along the curtain, past its free edge through the arch, round to the left
+; until the curtain's other side is seen, and on to the north door.
+paStops:
+  Data.l 30, 165, 500, -20, 150, -600
+  Data.l -35, 160, 385, -180, 155, 130
+  Data.l -10, 160, 250, -180, 175, 40
+  Data.l 44, 160, 182, -70, 140, 30
+  Data.l 66, 165, 20, -10, 160, -400
+  Data.l 62, 160, -90, -170, 160, -190
+  Data.l 50, 160, -200, -170, 150, -50
+  Data.l 20, 160, -310, -180, 160, -460
+  Data.l 0, 162, -480, -10, 140, -700
+paMarks:
+  Data.l 0, 0, 125, 1, 150, 2, 190, 0, $7FFFFFFF, 0
+; The hall's: the eye, the point it looks at, hundredths of a meter. Down the hall, to the east wall, past the banner to the west wall, and to the board of small print.
+haStops:
+  Data.l 0, 170, 1480, 0, 170, -1600
+  Data.l -50, 170, 1030, 180, 190, -800
+  Data.l -170, 160, 520, 350, 180, 0
+  Data.l 20, 160, 20, -400, 190, -500
+  Data.l 80, 160, -400, -400, 190, -900
+  Data.l 40, 165, -850, -100, 160, -1600
+  Data.l 0, 170, -1230, 0, 160, -1600
+  Data.l -45, 175, -1497, -45, 175, -1600
+  Data.l 45, 175, -1497, 45, 175, -1600
+; From picture 205 on, before the long west wall, each level of the paint has its color.
+haMarks:
+  Data.l 0, 0, 205, 1, 245, 0, $7FFFFFFF, 0
+; The fourth act's. From under the arcade toward the slab; then the way where everything is in the picture (ab_four.py), round the column and to the painted wall.
+foStops:
+  Data.l 40, 170, -395, -20, 195, 300
+  Data.l 35, 170, -310, -80, 195, 190
+  Data.l 55, 170, -250, -90, 192, 190
+  Data.l 140, 170, -230, -50, 198, 190
+  Data.l 205, 170, -198, -25, 198, 190
+  Data.l 265, 170, -165, -10, 200, 190
+  Data.l 345, 172, -70, -60, 205, 500
+  Data.l 415, 175, 40, -160, 215, 944
+  Data.l 450, 175, 130, 170, 215, 944
+; The fifth act's (the ruined sanctuary): in from the south arch down the moonlit nave, past the left colonnade, round the chrome teapot and embers, across to the right colonnade, and back under the moonbeams.
+naStops:
+  Data.l 0, 175, 860, 0, 310, -1200
+  Data.l -120, 175, 520, 0, 270, -850
+  Data.l -260, 175, 160, 0, 240, -720
+  Data.l -290, 175, -240, 0, 200, -680
+  Data.l -140, 180, -320, 0, 185, -620
+  Data.l 160, 180, -310, 0, 210, -720
+  Data.l 280, 175, -80, 0, 250, -900
+  Data.l 180, 175, 360, 0, 290, -1100
+  Data.l 0, 175, 760, 0, 320, -1200
+naMarks:
+  Data.l 0, 0, 110, 1, 155, 2, 190, 3, 225, 0, $7FFFFFFF, 0
+EndDataSection

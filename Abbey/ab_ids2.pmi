@@ -1,0 +1,22 @@
+; ======================================================================
+;  ab_ids2.pmi - numbers shared by ab_nave.n64 and the fifth act's RSP program (ab_prog2.n64rsp)
+; ======================================================================
+;  The 3D pipeline uses segments 4-9, 11 and 13. The remaining seven segments (1, 2, 3, 10, 12, 14, 15) hold
+;  all four RSP techniques of the Ruined Sanctuary: volumetric light shafts, SSAO, spherical UV chrome and
+;  3D Z-buffered textured particles (with RspqRdpHand).
+#AB2_CMD_STAMP = 32
+#LS_SEG_MASK = 1
+#LS_SEG_BLUR = 2
+#AO_SEG_DEPTH = 3
+#AO_SEG_OCCLUDE = 10
+#GH_SEG_SPHERE = 12
+#GH_SEG_SPARKS = 14
+#AO_SEG_BLUR = 15
+; Command IDs = segment + 32
+#LS_CMD_MASK = 33
+#LS_CMD_BLUR = 34
+#AO_CMD_DEPTH = 35
+#AO_CMD_OCCLUDE = 42
+#GH_CMD_SPHERE = 44
+#GH_CMD_SPARKS = 46
+#AO_CMD_BLUR = 47

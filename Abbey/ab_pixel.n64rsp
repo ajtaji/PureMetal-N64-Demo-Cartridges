@@ -1,0 +1,708 @@
+; ======================================================================
+;  ab_pixel.n64rsp - the passage's lighting, pixel by pixel, on the RSP's vector unit
+; ======================================================================
+;  FROM nm_light.n64rsp: its four blocks of vector code (unpack, reach, lit, out) stand here unchanged, in the order its
+;  tool chose. What is different: how many tiles there are is an argument, and where the depth lies.
+;
+;  THE COMMAND takes a picture's normals, its depth and its stone, and lights the stone where it lies, in tiles of 16 x 8 pixels of a
+;  picture 320 wide. Its arguments, addresses as the RCP counts them:
+;    0 the numbers, 224 bytes       1 the lights, 16 bytes each
+;    2 rows << 16 | columns << 8 | lights: the tiles down and across, 1 to 20 across; the lights, 1 to 16 (0: a time stamp, below)
+;    3 where the sums go, 16 bytes: "NRML", groups lit (a light each), the RCP's clock at the start and at the end
+;    4 the stone's color, 16 bits a pixel, which becomes the picture: the first tile's first pixel
+;    5 the tiles' lists, 16 bytes each, row after row: how many lights, then up to 15 numbers x 16
+;    6 the normals, 32 bits a pixel. Its Z buffer is at half of that address + the numbers' + 216
+;  With no lights it writes the RCP's clock and how far the RDP's commands have been written (DPC_END), 8 bytes, to argument 3.
+;
+;  FOR EACH GROUP OF 16 x 2 PIXELS, four a tile:
+;    1. unpack   the normals from their colors, brought to 0.42 long (the filter and the map leave them shorter or longer); the
+;                place of every second pixel each way, a QUAD of 2 x 2, from its depth; the way to it
+;    2. reach    for each light of the tile's list: is any quad of the group within 0.9 of its radius? If none is, the next
+;       lit      the way to the light and the half vector (Blinn, 1977) for each quad, the two angles for each of its four pixels:
+;                light = fall-off x (N.L + shine x the highlight), summed for red, green and blue. The highlight is N.H
+;                less its edge, 1 in the middle, to the fourth power
+;    3. out      the stone x (the light everywhere + the sum) x number + 102 (#PA_BRIGHT, 7), held at full, dithered, 5 bits a color
+;  So the normal and both angles are each pixel's own; the place, the fall-off and the two directions are a quad's.
+;
+;  THE NUMBERS (PaWays, PaSetFixed in ab_passage.n64; 16 bits each): + 0, + 16, + 32 how the way goes on over the pixels
+;  0 8 2 10 4 12 6 14 of a row, x y z; + 48 to + 143 constants, the dither's two rows the last 32 of them; + 144 the step two rows
+;  down, x y z 0, then the light everywhere, r g b 0; + 160 the dither's columns; + 176 the way through the upper left pixel, x y z 0;
+;  + 184 a step of 16 pixels to the right; + 192 the step from a row's last tile to the next row's first (it knows the columns too);
+;  + 216, 32 bits, from half a tile's normals' address to its Z words (PaSetFixed: the whole picture's; FoLight: a window's).
+;  A way of length 1 is 22,784.
+;  A LIGHT: its place from the eye, 511.75 a meter, 64 / its radius, red green blue (32,767 is full), the highlight's strength.
+;
+;  THE SCRATCH (2,560 bytes): 0 the lights; 256 and 1168 two sets, this tile's and the next one's: 512 normals, 128 Z words, 256
+;  pixels, 16 the list; 2080 what a group keeps, 256; 2336 the numbers. In their + 200 to + 211, once they have been read: the
+;  return address, argument 3 and the clock.
+;  REGISTERS: every one is the program's own while its command runs (rspq_kernel.n64rsp), so none is kept for the caller. s5 the columns,
+;  s1 and s7 the normals' and the pixels' bytes in a row of tiles, all through.
+;  THE SEGMENT holds this alone: it begins at $600, where RspqCommand jumps (ab_prog.n64rsp), and there is no second procedure to branch to.
+; ======================================================================
+#RSP_SEGMENT_AbPixel = #AB_SEG_PIXEL
+ProcedureNaked AbPixel()
+  ASM
+    lw v0, global_rspqarg+8(zero)            ; how many lights?
+    mfc0 t0, $12                             ; the RCP's clock
+    mfc0 t1, $9                              ; DPC_END
+    bne v0, zero, apx_work
+    lw k1, global_rspqarg+12(zero)           ; (delay slot) where the sums go
+    sw t0, global_rspqarg+0(zero)            ; none: the clock alone
+    sw t1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out                          ; it returns to our caller
+    addiu v0, zero, 7                        ; (delay slot)
+apx_work:
+    ; ---- the arguments; the numbers and the lights in ----
+    addu a4, ra, zero
+    addu a5, k1, zero
+    addu a6, t0, zero
+    addiu t3, zero, global_rspq_scratch+2336 ; t3: the numbers, all through
+    srl s0, v0, 16                           ; s0: the rows
+    srl s5, v0, 8
+    andi s5, s5, 255                         ; s5: the columns
+    andi v0, v0, 255
+    sll a7, v0, 4                            ; the lights' bytes
+    addu k0, t3, zero
+    lw k1, global_rspqarg+0(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 223                      ; (delay slot)
+    addiu k0, zero, global_rspq_scratch+0
+    lw k1, global_rspqarg+4(zero)
+    jal rspqk_dma_in_async
+    addiu v0, a7, -1                         ; (delay slot)
+    lw s6, global_rspqarg+16(zero)           ; s6: the pixels, in the picture, of the tile that comes in
+    lw a2, global_rspqarg+20(zero)           ; a2: its list
+    lw s4, global_rspqarg+24(zero)           ; s4: its normals; its Z words are at half of that + the numbers' + 216
+    sw a4, 200(t3)                           ; the return address, where the sums go, the clock at the start
+    sw a5, 204(t3)
+    sw a6, 208(t3)
+    ctc2 zero, $0                            ; VCO = 0, as every step here expects it
+    vxor $v31, $v31, $v31                    ; $v31: zero
+    lqv $v7[0], 48(t3)                       ; $v7: the light's numbers
+    lqv $v0[0], 64(t3)
+    vadd $v8, $v31, $v0[4]                   ; $v8: 0x4000 everywhere
+    addiu a0, zero, global_rspq_scratch+256  ; a0: this tile's set
+    addiu a1, zero, global_rspq_scratch+1168 ; a1: the other, the next tile's
+    addiu s3, zero, 1                        ; s3: tiles left, and one before them: see below
+apx_count:
+    addiu s0, s0, -1
+    bne s0, zero, apx_count
+    addu s3, s3, s5                          ; (delay slot) a row of them
+    sll s1, s5, 6                            ; s1: a row of tiles in the normals, bytes
+    sll s7, s5, 5                            ; s7: and in the picture
+    addu v1, zero, zero                      ; v1: groups lit, a light each
+    addu s2, s5, zero                        ; s2: columns left, for the tile that comes in
+    ; The loop works on a tile while the next one comes in. So it goes round once before the first tile, on whatever is in this
+    ; set, without a light; what that writes goes where the first tile is, which has been read by then and is written after it.
+    addu a3, s6, zero                        ; a3: this tile's pixels in the picture
+    sb zero, 896(a0)
+
+apx_tile:
+    addiu k0, a1, 0                          ; the next tile's normals start on their way
+    addu k1, s4, zero
+    lui v0, 0x4C00                           ; 8 rows of 64 bytes, 1,216 from one to the next: 1216 << 20 | 7 << 12 | 63
+    jal rspqk_dma_in_async
+    ori v0, v0, 0x703F                       ; (delay slot)
+    addiu k0, a1, 512                        ; and its Z words
+    srl k1, s4, 1
+    lw v0, 216(t3)                           ; from there to its Z words: a number of the command's
+    addu k1, k1, v0
+    lui v0, 0x4E00                           ; 4 rows of 32 bytes, every other line: 1248 << 20 | 3 << 12 | 31
+    jal rspqk_dma_in_async
+    ori v0, v0, 0x301F                       ; (delay slot)
+    addu t0, a0, zero                        ; t0: the group's normals
+    addiu t1, a0, 512                        ; t1: its Z words
+    addiu t2, zero, global_rspq_scratch+2080 ; t2: what is kept for a group
+    addiu a4, a0, 640                        ; a4: its pixels
+    addu t9, zero, zero                      ; t9: the group, 0 to 3
+
+apx_group:
+    ; ---- 1. the group made ready (rsp/unpack_in.s) ----
+    lqv $v5[0], 144(t3)                      ; the light everywhere
+    llv $v1[0], 96(t0)                       ; the lower left: pixel 8
+    addiu a6, zero, 0x55                     ; the even elements
+    lqv $v4[0], 0(t3)                        ; the columns' part of the way, x
+    ctc2 a6, $1                              ; VCC
+    lqv $v2[0], 64(t3)                       ; the depth's numbers
+    vadd $v3, $v31, $v5[5]                   ; the sums begin with it, green
+    llv $v6[0], 36(t0)                       ; the upper right: pixel 9
+    llv $v0[0], 4(t0)                        ; the upper right: pixel 1
+    llv $v9[0], 68(t0)                       ; the lower right: pixel 1
+    llv $v1[4], 104(t0)                      ; the lower left: pixel 10
+    lqv $v10[0], 16(t1)                      ; 8 - 15
+    lqv $v11[0], 0(t1)                       ; the upper row's Z words, pixels 0 - 7
+    llv $v12[0], 64(t0)                      ; the lower left: pixel 0
+    llv $v13[0], 100(t0)                     ; the lower right: pixel 9
+    lqv $v14[0], 32(t3)                      ; the columns' part of the way, z
+    llv $v9[4], 76(t0)                       ; the lower right: pixel 3
+    vmrg $v10, $v11, $v10[0q]                ; the Z words of the upper left pixels, the same order
+    llv $v9[8], 84(t0)                       ; the lower right: pixel 5
+    vadd $v4, $v4, $v30[0]                   ; the way through each upper left pixel, x
+    llv $v6[4], 44(t0)                       ; the upper right: pixel 11
+    vadd $v11, $v31, $v5[4]                  ; the sums begin with it, red
+    llv $v13[4], 108(t0)                     ; the lower right: pixel 11
+    llv $v13[8], 116(t0)                     ; the lower right: pixel 13
+    vand $v15, $v10, $v2[0]                  ; the mantissa x 4
+    lqv $v16[0], 80(t3)                      ; the polynomial's and the masks
+    llv $v9[12], 92(t0)                      ; the lower right: pixel 7
+    llv $v0[4], 12(t0)                       ; the upper right: pixel 3
+    llv $v0[8], 20(t0)                       ; the upper right: pixel 5
+    vadd $v14, $v14, $v30[2]                 ; the way through each upper left pixel, z
+    vsub $v15, $v15, $v2[1]                  ; less 16384
+    llv $v6[8], 52(t0)                       ; the upper right: pixel 13
+    llv $v13[12], 124(t0)                    ; the lower right: pixel 15
+    llv $v0[12], 28(t0)                      ; the upper right: pixel 7
+    vadd $v17, $v31, $v5[6]                  ; the sums begin with it, blue
+    llv $v6[12], 60(t0)                      ; the upper right: pixel 15
+    llv $v1[8], 112(t0)                      ; the lower left: pixel 12
+    llv $v12[4], 72(t0)                      ; the lower left: pixel 2
+    vmrg $v5, $v9, $v13[0q]                  ; red and green, pixels 0 8 2 10 4 12 6 14 of the lower right
+    vmudn $v18, $v10, $v16[5]                ; the next bit up
+    llv $v19[0], 32(t0)                      ; the upper left pixels: pixel 8
+    vmrg $v20, $v0, $v6[0q]                  ; red and green, pixels 0 8 2 10 4 12 6 14 of the upper right
+    llv $v12[8], 80(t0)                      ; the lower left: pixel 4
+    vmudn $v21, $v5, $v16[4]                 ; green up into the high byte
+    llv $v12[12], 88(t0)                     ; the lower left: pixel 6
+    llv $v1[12], 120(t0)                     ; the lower left: pixel 14
+    vmudh $v15, $v15, $v2[2]                 ; x -2: 32768 at the near plane
+    llv $v22[0], 0(t0)                       ; the upper left pixels: pixel 0
+    llv $v19[4], 40(t0)                      ; the upper left pixels: pixel 10
+    vmudn $v23, $v18, $v16[5]                ; the last one
+    llv $v19[8], 48(t0)                      ; the upper left pixels: pixel 12
+    vmudn $v24, $v20, $v16[4]                ; green up into the high byte
+    llv $v22[4], 8(t0)                       ; the upper left pixels: pixel 2
+    vmrg $v25, $v12, $v1[0q]                 ; red and green, pixels 0 8 2 10 4 12 6 14 of the lower left
+    llv $v19[12], 56(t0)                     ; the upper left pixels: pixel 14
+    vmudm $v26, $v15, $v2[3]                 ; a 16th
+    vxor $v21, $v21, $v16[3]                 ; y
+    llv $v22[8], 16(t0)                      ; the upper left pixels: pixel 4
+    vxor $v27, $v5, $v16[3]                  ; x: 128 is 0, and turned round
+    llv $v22[12], 24(t0)                     ; the upper left pixels: pixel 6
+    addiu a6, zero, 0xAA                     ; the odd elements
+    vmudn $v5, $v25, $v16[4]                 ; green up into the high byte
+    vxor $v20, $v20, $v16[3]                 ; x: 128 is 0, and turned round
+    vxor $v24, $v24, $v16[3]                 ; y
+    vmrg $v28, $v22, $v19[0q]                ; red and green, pixels 0 8 2 10 4 12 6 14 of the upper left pixels
+    vlt $v10, $v10, $v31                     ; bit 15 of the exponent
+    vxor $v10, $v25, $v16[3]                 ; x: 128 is 0, and turned round
+    sqv $v3[0], 176(t2)
+    vmrg $v15, $v26, $v15
+    ctc2 a6, $1                              ; VCC
+    vmudn $v25, $v28, $v16[4]                ; green up into the high byte
+    sqv $v11[0], 160(t2)
+    vmrg $v6, $v6, $v0[1q]                   ; blue and alpha
+    vxor $v0, $v28, $v16[3]                  ; x: 128 is 0, and turned round
+    vmrg $v1, $v1, $v12[1q]                  ; blue and alpha
+    vmrg $v12, $v19, $v22[1q]                ; blue and alpha
+    vxor $v19, $v25, $v16[3]                 ; y
+    vmudm $v22, $v15, $v2[4]                 ; a quarter
+    vmrg $v9, $v13, $v9[1q]                  ; blue and alpha
+    vlt $v13, $v18, $v31
+    vxor $v12, $v12, $v16[3]                 ; z
+    vmrg $v13, $v22, $v15
+    lqv $v15[0], 16(t3)                      ; the columns' part of the way, y
+    vmulf $v18, $v0, $v0                     ; the length squared ...
+    vmacf $v18, $v19, $v19
+    vmacf $v18, $v12, $v12                   ; ... 1 to 2 times 0.4835
+    vmudm $v22, $v13, $v2[5]                 ; a half
+    vxor $v6, $v6, $v16[3]                   ; z
+    sqv $v11[0], 112(t2)
+    vxor $v5, $v5, $v16[3]                   ; y
+    vlt $v23, $v23, $v31
+    vmrg $v13, $v22, $v13                    ; 32768 x (far - depth)
+    vmulf $v22, $v20, $v20                   ; the length squared ...
+    vmacf $v22, $v24, $v24
+    vmacf $v22, $v6, $v6                     ; ... 1 to 2 times 0.4835
+    vmulf $v23, $v18, $v16[2]                ; 1 / the length, by a parabola
+    vmudm $v13, $v13, $v2[6]                 ; x (far - near) / far
+    sqv $v17[0], 144(t2)
+    vadd $v15, $v15, $v30[1]                 ; the way through each upper left pixel, y
+    sqv $v17[0], 240(t2)
+    vmulf $v25, $v22, $v16[2]                ; 1 / the length, by a parabola
+    vadd $v23, $v23, $v16[1]
+    vadd $v2, $v13, $v2[7]                   ; + near / far: 32768 x near / w
+    sqv $v11[0], 208(t2)
+    vxor $v1, $v1, $v16[3]                   ; z
+    vxor $v9, $v9, $v16[3]                   ; z
+    vmulf $v13, $v10, $v10                   ; the length squared ...
+    sqv $v11[0], 64(t2)
+    vmacf $v11, $v5, $v5
+    vmacf $v11, $v1, $v1                     ; ... 1 to 2 times 0.4835
+    vadd $v13, $v25, $v16[1]
+    vrcp $v25, $v0, $v2[0]                   ; 2^31 / it
+    vmulf $v18, $v23, $v18
+    vmulf $v23, $v11, $v16[2]                ; 1 / the length, by a parabola
+    vmulf $v26, $v4, $v4                     ; the way's length squared
+    vmacf $v26, $v15, $v15
+    vmacf $v26, $v14, $v14
+    sqv $v3[0], 224(t2)
+    vadd $v18, $v18, $v16[0]
+    vrcph $v28, $v0, $v31[0]
+    vadd $v23, $v23, $v16[1]
+    vmulf $v29, $v27, $v27                   ; the length squared ...
+    vmacf $v29, $v21, $v21
+    vmacf $v29, $v9, $v9                     ; ... 1 to 2 times 0.4835
+    vmulf $v0, $v0, $v18                     ; x, 0.42 long
+    vrcp $v25, $v1, $v2[1]                   ; 2^31 / it
+    vmulf $v19, $v19, $v18                   ; y, 0.42 long
+    vrcph $v28, $v1, $v31[1]
+    vmulf $v13, $v13, $v22
+    vrcp $v25, $v2, $v2[2]                   ; 2^31 / it
+    vmulf $v11, $v23, $v11
+    sqv $v0[0], 0(t0)                        ; the upper left pixels, x
+    vrcph $v28, $v2, $v31[2]
+    sqv $v3[0], 80(t2)
+    vrcp $v25, $v3, $v2[3]                   ; 2^31 / it
+    vrcph $v28, $v3, $v31[3]
+    vadd $v0, $v13, $v16[0]
+    vmulf $v12, $v12, $v18                   ; z, 0.42 long
+    vmulf $v13, $v26, $v16[2]                ; 1 / the length
+    vrcp $v25, $v4, $v2[4]                   ; 2^31 / it
+    vrcph $v28, $v4, $v31[4]
+    vmulf $v18, $v29, $v16[2]                ; 1 / the length, by a parabola
+    vrcp $v25, $v5, $v2[5]                   ; 2^31 / it
+    vadd $v13, $v13, $v16[1]
+    vmulf $v20, $v20, $v0                    ; x, 0.42 long
+    vadd $v18, $v18, $v16[1]
+    vadd $v11, $v11, $v16[0]
+    sqv $v19[0], 16(t0)                      ; the upper left pixels, y
+    vrcph $v28, $v5, $v31[5]
+    vrcp $v25, $v6, $v2[6]                   ; 2^31 / it
+    vmulf $v18, $v18, $v29
+    vrcph $v28, $v6, $v31[6]
+    vmulf $v13, $v13, $v26
+    vmulf $v10, $v10, $v11                   ; x, 0.42 long
+    vrcp $v25, $v7, $v2[7]                   ; 2^31 / it
+    vrcph $v28, $v7, $v31[7]
+    vmulf $v2, $v24, $v0                     ; y, 0.42 long
+    sqv $v12[0], 32(t0)                      ; the upper left pixels, z
+    vmulf $v6, $v6, $v0                      ; z, 0.42 long
+    vmulf $v1, $v1, $v11                     ; z, 0.42 long
+    vadd $v0, $v18, $v16[0]
+    sqv $v17[0], 96(t2)
+    sqv $v20[0], 48(t0)                      ; the upper right, x
+    vmudl $v12, $v25, $v16[6]                ; w in 1473rds
+    vmadn $v12, $v28, $v16[6]
+    vadd $v13, $v13, $v16[0]
+    sqv $v2[0], 64(t0)                       ; the upper right, y
+    vmulf $v2, $v21, $v0                     ; y, 0.42 long
+    sqv $v6[0], 80(t0)                       ; the upper right, z
+    sqv $v10[0], 96(t0)                      ; the lower left, x
+    vmulf $v6, $v5, $v11                     ; y, 0.42 long
+    vmulf $v9, $v9, $v0                      ; z, 0.42 long
+    sqv $v3[0], 128(t2)
+    vmulf $v5, $v15, $v13                    ; the way 0.42 long, y
+    sqv $v1[0], 0(t2)                        ; the lower left, z
+    sqv $v2[0], 32(t2)                       ; the lower right, y
+    vmulf $v3, $v27, $v0                     ; x, 0.42 long
+    vmudm $v1, $v4, $v12                     ; the place from the eye, 512ths, x
+    vmulf $v4, $v4, $v13                     ; the way 0.42 long, x
+    sqv $v17[0], 192(t2)
+    vmudm $v2, $v15, $v12                    ; the place from the eye, 512ths, y
+    sqv $v9[0], 48(t2)                       ; the lower right, z
+    sqv $v3[0], 16(t2)                       ; the lower right, x
+    vmudm $v3, $v14, $v12                    ; the place from the eye, 512ths, z
+    sqv $v6[0], 112(t0)                      ; the lower left, y
+    vmulf $v6, $v14, $v13                    ; the way 0.42 long, z
+    ; ---- 2. the tile's lights ----
+    lbu a7, 896(a0)                          ; a7: how many
+    addiu a6, a0, 897                        ; a6: the list
+    beq a7, zero, apx_dark
+    andi a5, t9, 1                           ; (delay slot)
+    lbu t8, 0(a6)                            ; the light's number x 16
+apx_light:
+    addiu a7, a7, -1
+    addiu a6, a6, 1
+    addiu t8, t8, global_rspq_scratch+0
+    ; does it reach any of the group's quads? (rsp/reach_in.s)
+    lqv $v9[0], 0(t8)                        ; the light
+    vsub $v14, $v1, $v9[0]                   ; from the light to the place, x
+    vsub $v15, $v2, $v9[1]                   ; from the light to the place, y
+    vsub $v16, $v3, $v9[2]                   ; from the light to the place, z
+    vmudh $v10, $v14, $v9[3]                 ; 1.0 is its radius; held there
+    vmudh $v11, $v15, $v9[3]                 ; 1.0 is its radius; held there
+    vmudh $v12, $v16, $v9[3]                 ; 1.0 is its radius; held there
+    vmulf $v13, $v10, $v10                   ; the distance squared
+    vmacf $v13, $v11, $v11
+    vmacf $v13, $v12, $v12
+    vlt $v14, $v13, $v7[5]                   ; below 1?
+    cfc2 at, $1
+    beq at, zero, apx_next                    ; none
+    nop
+    addiu v1, v1, 1
+    ; its light and its highlight on the 32 pixels (rsp/lit_in.s)
+    vrsq $v0, $v0, $v13[0]                   ; 2^31 / the root of it
+    lqv $v14[0], 112(t2)                     ; the sum so far
+    vrsqh $v15, $v0, $v31[0]
+    lqv $v16[0], 64(t0)                      ; the upper right: the normal, y
+    vrsq $v0, $v1, $v13[1]                   ; 2^31 / the root of it
+    vrsqh $v15, $v1, $v31[1]
+    vrsq $v0, $v2, $v13[2]                   ; 2^31 / the root of it
+    vrsqh $v15, $v2, $v31[2]
+    vrsq $v0, $v3, $v13[3]                   ; 2^31 / the root of it
+    vrsqh $v15, $v3, $v31[3]
+    vrsq $v0, $v4, $v13[4]                   ; 2^31 / the root of it
+    lqv $v17[0], 32(t2)                      ; the lower right: the normal, y
+    vrsqh $v15, $v4, $v31[4]
+    lqv $v18[0], 48(t2)                      ; the lower right: the normal, z
+    vrsq $v0, $v5, $v13[5]                   ; 2^31 / the root of it
+    vrsqh $v15, $v5, $v31[5]
+    vrsq $v0, $v6, $v13[6]                   ; 2^31 / the root of it
+    vrsqh $v15, $v6, $v31[6]
+    lqv $v19[0], 80(t0)                      ; the upper right: the normal, z
+    lqv $v20[0], 16(t2)                      ; the lower right: the normal, x
+    vrsq $v0, $v7, $v13[7]                   ; 2^31 / the root of it
+    vrsqh $v15, $v7, $v31[7]
+    vmudl $v0, $v0, $v7[1]                   ; 0.42 / the distance, 16 bits of fraction
+    vmadm $v0, $v15, $v7[1]
+    vmadn $v15, $v31, $v31[0]
+    vxor $v13, $v13, $v7[0]                  ; 1 - the distance squared
+    vmudm $v21, $v11, $v15                   ; from the light, 0.42 long, y
+    vmadh $v11, $v11, $v0
+    vmudm $v21, $v10, $v15                   ; from the light, 0.42 long, x
+    vmadh $v10, $v10, $v0
+    lqv $v21[0], 112(t0)                     ; the lower left: the normal, y
+    vmudm $v15, $v12, $v15                   ; from the light, 0.42 long, z
+    vmadh $v0, $v12, $v0
+    vadd $v12, $v10, $v4                     ; Blinn's half way between the light's way and the eye's, x
+    vadd $v15, $v11, $v5                     ; Blinn's half way between the light's way and the eye's, y
+    vadd $v22, $v0, $v6                      ; Blinn's half way between the light's way and the eye's, z
+    vmulf $v13, $v13, $v13                   ; squared: the fall-off
+    vmulf $v23, $v12, $v12                   ; its length squared
+    vmacf $v23, $v15, $v15
+    vmacf $v23, $v22, $v22
+    lqv $v24[0], 96(t0)                      ; the lower left: the normal, x
+    vmulf $v25, $v20, $v10                   ; normal . light
+    vmacf $v25, $v17, $v11
+    vmacu $v25, $v18, $v0                    ; 0 or more
+    vrsq $v26, $v0, $v23[0]                  ; 2^31 / the root of it
+    vrsqh $v27, $v0, $v31[0]
+    vrsq $v26, $v1, $v23[1]                  ; 2^31 / the root of it
+    vrsqh $v27, $v1, $v31[1]
+    lqv $v28[0], 48(t0)                      ; the upper right: the normal, x
+    vrsq $v26, $v2, $v23[2]                  ; 2^31 / the root of it
+    vrsqh $v27, $v2, $v31[2]
+    vrsq $v26, $v3, $v23[3]                  ; 2^31 / the root of it
+    vrsqh $v27, $v3, $v31[3]
+    vrsq $v26, $v4, $v23[4]                  ; 2^31 / the root of it
+    vrsqh $v27, $v4, $v31[4]
+    vrsq $v26, $v5, $v23[5]                  ; 2^31 / the root of it
+    vrsqh $v27, $v5, $v31[5]
+    vrsq $v26, $v6, $v23[6]                  ; 2^31 / the root of it
+    vrsqh $v27, $v6, $v31[6]
+    vrsq $v26, $v7, $v23[7]                  ; 2^31 / the root of it
+    vrsqh $v27, $v7, $v31[7]
+    vmudl $v23, $v26, $v7[2]                 ; 0.97 / its length
+    vmadm $v23, $v27, $v7[2]
+    vmadn $v26, $v31, $v31[0]
+    vmulf $v27, $v28, $v10                   ; normal . light
+    vmacf $v27, $v16, $v11
+    vmacu $v27, $v19, $v0                    ; 0 or more
+    vmudm $v29, $v15, $v26                   ; 0.97 long, y
+    vmadh $v15, $v15, $v23
+    vmudm $v29, $v22, $v26                   ; 0.97 long, z
+    vmadh $v22, $v22, $v23
+    lqv $v29[0], 0(t2)                       ; the lower left: the normal, z
+    vmudm $v26, $v12, $v26                   ; 0.97 long, x
+    vmadh $v12, $v12, $v23
+    vmulf $v23, $v24, $v10                   ; normal . light
+    vmacf $v23, $v21, $v11
+    vmacu $v23, $v29, $v0                    ; 0 or more
+    lqv $v26[0], 16(t0)                      ; the upper left pixels: the normal, y
+    vmulf $v24, $v24, $v12                   ; normal . half way
+    vmacf $v21, $v21, $v15
+    lqv $v21[0], 0(t0)                       ; the upper left pixels: the normal, x
+    vmacf $v24, $v29, $v22
+    vmacu $v24, $v8, $v7[4]                  ; less the highlight's edge, 0 or more
+    lqv $v29[0], 32(t0)                      ; the upper left pixels: the normal, z
+    vmulf $v28, $v28, $v12                   ; normal . half way
+    vmacf $v16, $v16, $v15
+    vmacf $v16, $v19, $v22
+    vmacu $v16, $v8, $v7[4]                  ; less the highlight's edge, 0 or more
+    vmulf $v19, $v21, $v12                   ; normal . half way
+    lqv $v19[0], 144(t2)                     ; the sum so far
+    vmacf $v28, $v26, $v15
+    vmacf $v28, $v29, $v22
+    vmacu $v28, $v8, $v7[4]                  ; less the highlight's edge, 0 or more
+    vmulf $v12, $v20, $v12                   ; normal . half way
+    vmacf $v12, $v17, $v15
+    lqv $v12[0], 176(t2)                     ; the sum so far
+    vmacf $v15, $v18, $v22
+    vmacu $v15, $v8, $v7[4]                  ; less the highlight's edge, 0 or more
+    vmudh $v17, $v28, $v7[3]                 ; 1 in the middle
+    vmudh $v16, $v16, $v7[3]                 ; 1 in the middle
+    lqv $v18[0], 192(t2)                     ; the sum so far
+    vmulf $v20, $v13, $v9[7]                 ; the shine's
+    lqv $v22[0], 64(t2)                      ; the sum so far
+    vmudh $v15, $v15, $v7[3]                 ; 1 in the middle
+    vmudh $v24, $v24, $v7[3]                 ; 1 in the middle
+    vmulf $v17, $v17, $v17                   ; squared
+    vmulf $v16, $v16, $v16                   ; squared
+    vmulf $v10, $v21, $v10                   ; normal . light
+    vmacf $v10, $v26, $v11
+    vmacu $v0, $v29, $v0                     ; 0 or more
+    vmulf $v10, $v24, $v24                   ; squared
+    vmulf $v11, $v15, $v15                   ; squared
+    lqv $v15[0], 128(t2)                     ; the sum so far
+    vmulf $v17, $v17, $v17                   ; and again
+    lqv $v21[0], 208(t2)                     ; the sum so far
+    vmulf $v16, $v16, $v16                   ; and again
+    vmulf $v10, $v10, $v10                   ; and again
+    vmulf $v11, $v11, $v11                   ; and again
+    vmulf $v24, $v27, $v13                   ; x the fall-off
+    vmacf $v16, $v16, $v20                   ; + the highlight x its
+    vmulf $v0, $v0, $v13                     ; x the fall-off
+    vmacf $v0, $v17, $v20                    ; + the highlight x its
+    lqv $v17[0], 160(t2)                     ; the sum so far
+    vmulf $v23, $v23, $v13                   ; x the fall-off
+    vmacf $v10, $v10, $v20                   ; + the highlight x its
+    vmulf $v23, $v16, $v9[4]                 ; x the light's red
+    vmulf $v13, $v25, $v13                   ; x the fall-off
+    lqv $v13[0], 96(t2)                      ; the sum so far
+    vmacf $v11, $v11, $v20                   ; + the highlight x its
+    vmulf $v20, $v0, $v9[4]                  ; x the light's red
+    vmulf $v24, $v16, $v9[5]                 ; x the light's green
+    vmulf $v25, $v0, $v9[6]                  ; x the light's blue
+    vmulf $v0, $v0, $v9[5]                   ; x the light's green
+    lqv $v26[0], 224(t2)                     ; the sum so far
+    vmulf $v27, $v10, $v9[4]                 ; x the light's red
+    vadd $v14, $v14, $v23                    ; added
+    vadd $v20, $v22, $v20                    ; added
+    vmulf $v22, $v10, $v9[5]                 ; x the light's green
+    vadd $v15, $v15, $v24                    ; added
+    lqv $v23[0], 240(t2)                     ; the sum so far
+    vadd $v13, $v13, $v25                    ; added
+    lqv $v24[0], 80(t2)                      ; the sum so far
+    vmulf $v10, $v10, $v9[6]                 ; x the light's blue
+    vmulf $v16, $v16, $v9[6]                 ; x the light's blue
+    vadd $v12, $v12, $v22                    ; added
+    vmulf $v22, $v11, $v9[5]                 ; x the light's green
+    sqv $v14[0], 112(t2)
+    vadd $v14, $v17, $v27                    ; added
+    vmulf $v17, $v11, $v9[4]                 ; x the light's red
+    vmulf $v9, $v11, $v9[6]                  ; x the light's blue
+    sqv $v20[0], 64(t2)
+    vadd $v0, $v24, $v0                      ; added
+    sqv $v13[0], 96(t2)
+    sqv $v14[0], 160(t2)
+    vadd $v11, $v26, $v22                    ; added
+    sqv $v15[0], 128(t2)
+    vadd $v10, $v18, $v10                    ; added
+    sqv $v12[0], 176(t2)
+    vadd $v9, $v23, $v9                      ; added
+    sqv $v0[0], 80(t2)
+    vadd $v0, $v19, $v16                     ; added
+    vadd $v12, $v21, $v17                    ; added
+    sqv $v11[0], 224(t2)
+    sqv $v10[0], 192(t2)
+    sqv $v9[0], 240(t2)
+    sqv $v0[0], 144(t2)
+    sqv $v12[0], 208(t2)
+apx_next:
+    bne a7, zero, apx_light
+    lbu t8, 0(a6)                            ; (delay slot) the next (past the end: a byte nobody uses)
+apx_dark:
+    ; ---- 3. the stone x the light, into the picture's pixels (rsp/out_in.s) ----
+    sll a5, a5, 4
+    addu a5, a5, t3
+    addiu a5, a5, 112                        ; a5: the dither of an even or an odd pair of rows
+    lqv $v0[0], 0(a4)                        ; pixels 0 - 7
+    lqv $v1[0], 0(a5)                        ; the dither's part of the quads
+    lqv $v2[0], 160(t3)                      ; and of the four pixels in each
+    lqv $v3[0], 16(a4)                       ; 8 - 15
+    addiu a6, zero, 0xAA                     ; the odd
+    lqv $v4[0], 48(a4)                       ; 8 - 15
+    ctc2 a6, $1                              ; VCC
+    vadd $v5, $v1, $v2[2]                    ; the dither
+    vmrg $v6, $v3, $v0[1q]                   ; 1 9 3 11 5 13 7 15
+    lqv $v9[0], 32(a4)                       ; pixels 0 - 7
+    vadd $v10, $v1, $v2[1]                   ; the dither
+    lqv $v11[0], 96(t3)                      ; the numbers
+    vadd $v12, $v1, $v2[0]                   ; the dither
+    lqv $v13[0], 96(t2)                      ; the upper left pixels: the light
+    addiu a6, zero, 0x55                     ; the even elements
+    vadd $v1, $v1, $v2[3]                    ; the dither
+    vmrg $v14, $v4, $v9[1q]                  ; the row below
+    ctc2 a6, $1                              ; VCC
+    vmudl $v15, $v6, $v11[7]                 ; red, 5 bits at bit 14 (what is below them does no harm)
+    vmudn $v16, $v6, $v11[2]                 ; blue
+    lqv $v17[0], 240(t2)                     ; the lower right: the light
+    lqv $v18[0], 208(t2)                     ; the lower right: the light
+    vmrg $v4, $v9, $v4[0q]                   ; the row below
+    vmudn $v9, $v14, $v11[2]                 ; blue
+    vmrg $v0, $v0, $v3[0q]                   ; pixels 0 8 2 10 4 12 6 14
+    vmudl $v3, $v14, $v11[7]                 ; red, 5 bits at bit 14 (what is below them does no harm)
+    vmudn $v6, $v6, $v11[1]                  ; green
+    vmudl $v19, $v4, $v11[7]                 ; red, 5 bits at bit 14 (what is below them does no harm)
+    lqv $v20[0], 160(t2)                     ; the lower left: the light
+    vmudn $v21, $v0, $v11[2]                 ; blue
+    lqv $v22[0], 128(t2)                     ; the upper right: the light
+    lqv $v23[0], 144(t2)                     ; the upper right: the light
+    vmudn $v14, $v14, $v11[1]                ; green
+    lqv $v24[0], 112(t2)                     ; the upper right: the light
+    vmudn $v25, $v4, $v11[1]                 ; green
+    vmulf $v3, $v3, $v18                     ; x the light
+    vand $v6, $v6, $v11[0]
+    lqv $v18[0], 224(t2)                     ; the lower right: the light
+    lqv $v26[0], 64(t2)                      ; the upper left pixels: the light
+    vand $v14, $v14, $v11[0]
+    vmudn $v4, $v4, $v11[2]                  ; blue
+    lqv $v27[0], 80(t2)                      ; the upper left pixels: the light
+    lqv $v28[0], 176(t2)                     ; the lower left: the light
+    vand $v25, $v25, $v11[0]
+    vmudn $v29, $v0, $v11[1]                 ; green
+    vmudl $v0, $v0, $v11[7]                  ; red, 5 bits at bit 14 (what is below them does no harm)
+    vand $v4, $v4, $v11[0]
+    vand $v16, $v16, $v11[0]
+    vmulf $v14, $v14, $v18                   ; x the light
+    vand $v18, $v21, $v11[0]
+    vand $v21, $v29, $v11[0]
+    lqv $v29[0], 192(t2)                     ; the lower left: the light
+    vand $v9, $v9, $v11[0]
+    vmulf $v25, $v25, $v28                   ; x the light
+    vmulf $v6, $v6, $v22                     ; x the light
+    vmulf $v16, $v16, $v23                   ; x the light
+    vmulf $v13, $v18, $v13                   ; x the light
+    vmulf $v18, $v19, $v20                   ; x the light
+    vmudh $v19, $v25, $v11[3]                ; x number + 102, held at full
+    vmudh $v6, $v6, $v11[3]                  ; x number + 102, held at full
+    addiu a6, zero, 0x55                     ; the even elements
+    vmulf $v4, $v4, $v29                     ; x the light
+    vmulf $v9, $v9, $v17                     ; x the light
+    ctc2 a6, $1                              ; VCC
+    vmudh $v14, $v14, $v11[3]                ; x number + 102, held at full
+    vmulf $v15, $v15, $v24                   ; x the light
+    vadd $v6, $v6, $v10
+    vmulf $v0, $v0, $v26                     ; x the light
+    vmulf $v17, $v21, $v27                   ; x the light
+    vmudh $v9, $v9, $v11[3]                  ; x number + 102, held at full
+    addiu a6, zero, 0xAA                     ; the odd
+    vmudh $v3, $v3, $v11[3]                  ; x number + 102, held at full
+    vmudh $v4, $v4, $v11[3]                  ; x number + 102, held at full
+    vmudh $v17, $v17, $v11[3]                ; x number + 102, held at full
+    vmudh $v0, $v0, $v11[3]                  ; x number + 102, held at full
+    vmudh $v13, $v13, $v11[3]                ; x number + 102, held at full
+    vadd $v9, $v9, $v1
+    vmudh $v18, $v18, $v11[3]                ; x number + 102, held at full
+    vmudh $v15, $v15, $v11[3]                ; x number + 102, held at full
+    vadd $v0, $v0, $v12
+    vadd $v19, $v19, $v5
+    vadd $v4, $v4, $v5
+    vadd $v14, $v14, $v1
+    vmudh $v16, $v16, $v11[3]                ; x number + 102, held at full
+    vadd $v15, $v15, $v10
+    vadd $v13, $v13, $v12
+    vand $v9, $v9, $v11[0]
+    vand $v14, $v14, $v11[0]
+    vadd $v5, $v18, $v5
+    vand $v18, $v19, $v11[0]
+    vand $v13, $v13, $v11[0]
+    vadd $v10, $v16, $v10
+    vand $v0, $v0, $v11[0]
+    vadd $v1, $v3, $v1
+    vand $v3, $v5, $v11[0]
+    vand $v5, $v15, $v11[0]
+    vand $v6, $v6, $v11[0]
+    vand $v1, $v1, $v11[0]
+    vand $v4, $v4, $v11[0]
+    vmudl $v14, $v14, $v11[5]                ; green into its place
+    vmadl $v9, $v9, $v11[6]                  ; blue
+    vmadn $v1, $v1, $v11[4]                  ; red
+    vand $v9, $v10, $v11[0]
+    vadd $v10, $v17, $v12
+    vmudl $v12, $v18, $v11[5]                ; green into its place
+    vmadl $v4, $v4, $v11[6]                  ; blue
+    vmadn $v3, $v3, $v11[4]                  ; red
+    vand $v4, $v10, $v11[0]
+    vmudl $v6, $v6, $v11[5]                  ; green into its place
+    vmadl $v6, $v9, $v11[6]                  ; blue
+    vmadn $v5, $v5, $v11[4]                  ; red
+    vmudl $v4, $v4, $v11[5]                  ; green into its place
+    vmadl $v4, $v13, $v11[6]                 ; blue
+    vmadn $v0, $v0, $v11[4]                  ; red
+    vmrg $v4, $v3, $v1[0q]
+    vmrg $v6, $v0, $v5[0q]                   ; pixels 0 - 7
+    vor $v4, $v4, $v2[7]                     ; the lowest bit: a whole pixel
+    ctc2 a6, $1                              ; VCC
+    vmrg $v0, $v5, $v0[1q]                   ; 8 - 15
+    vmrg $v1, $v1, $v3[1q]
+    vor $v3, $v6, $v2[7]                     ; the lowest bit: a whole pixel
+    vor $v0, $v0, $v2[7]                     ; the lowest bit: a whole pixel
+    vor $v1, $v1, $v2[7]                     ; the lowest bit: a whole pixel
+    sqv $v4[0], 32(a4)
+    sqv $v3[0], 0(a4)
+    sqv $v0[0], 16(a4)
+    sqv $v1[0], 48(a4)
+    lqv $v0[0], 144(t3)
+    addiu t0, t0, 128
+    addiu t1, t1, 32
+    addiu a4, a4, 64
+    addiu t9, t9, 1
+    vadd $v30, $v30, $v0                     ; two rows further down
+    ; the next tile's list and pixels, after the first group: so they do not wait for a place in the DMA's queue
+    addiu at, zero, 1
+    bne t9, at, apx_more
+    addiu at, zero, 4                        ; (delay slot)
+    addiu k0, a1, 896
+    addu k1, a2, zero
+    jal rspqk_dma_in_async
+    addiu v0, zero, 15                       ; (delay slot)
+    addiu k0, a1, 640
+    addu k1, s6, zero
+    lui v0, 0x2600                           ; 8 rows of 32 bytes: 608 << 20 | 7 << 12 | 31
+    addiu ra, zero, apx_group
+    j rspqk_dma_in_async                     ; it returns to apx_group
+    ori v0, v0, 0x701F                       ; (delay slot)
+apx_more:
+    bne t9, at, apx_group
+    addiu k0, a0, 640                        ; (delay slot) where the finished pixels are
+apx_tiledone:
+    ; ---- the finished pixels leave; the next tile becomes this one ----
+    jal rspqk_dma_idle                       ; its four transfers have landed, long ago as a rule
+    addu k1, a3, zero                        ; (delay slot)
+    lui v0, 0x2600
+    jal rspqk_dma_out_async
+    ori v0, v0, 0x701F                       ; (delay slot)
+    addu t0, a0, zero
+    addu a0, a1, zero
+    addu a1, t0, zero
+    addu a3, s6, zero
+    ldv $v30[0], 176(t3)                     ; its way
+    ; the tile that comes in after it: a step to the right, or to the next row's first
+    addiu s2, s2, -1
+    bne s2, zero, apx_step
+    addiu t0, t3, 184                        ; (delay slot)
+    addu s2, s5, zero
+    addiu s4, s4, 10240                      ; eight of the picture's rows down, and back to the left
+    subu s4, s4, s1
+    addiu s6, s6, 5120
+    subu s6, s6, s7
+    addiu t0, t3, 192
+apx_step:
+    ldv $v0[0], 0(t0)
+    vaddc $v0, $v0, $v30                     ; without a limit: a row's length is past 32,767
+    ctc2 zero, $0                            ; (it left its carries in VCO)
+    sdv $v0[0], 176(t3)
+    addiu s4, s4, 64
+    addiu s6, s6, 32
+    addiu s3, s3, -1
+    bne s3, zero, apx_tile
+    addiu a2, a2, 16                         ; (delay slot)
+    ; ---- the end: the sums out ----
+    jal rspqk_dma_idle                       ; the last tile has landed
+    lui t0, 0x4E52                           ; (delay slot) "NRML"
+    ori t0, t0, 0x4D4C
+    sw t0, global_rspqarg+0(zero)
+    sw v1, global_rspqarg+4(zero)
+    lw t1, 208(t3)
+    mfc0 t2, $12
+    sw t1, global_rspqarg+8(zero)
+    sw t2, global_rspqarg+12(zero)
+    lw ra, 200(t3)
+    lw k1, 204(t3)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out                          ; it returns to our caller
+    addiu v0, zero, 15                       ; (delay slot)
+  EndASM
+EndProcedure
