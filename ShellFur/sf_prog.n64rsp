@@ -1,0 +1,49 @@
+; ======================================================================
+;  sf_prog.n64rsp - ShellFur RSP program (lpm_t3d + SfExtrude shell kernel)
+; ======================================================================
+XIncludeFile "sf_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d_opts.pmi"
+#LPM_T3D_OPTIONS = #LPM_T3D_OPT_ALL & ~#LPM_T3D_OPT_SKIN
+#LPM_SEG_PROGRAM = (1 << #SF_SEG_SHELL)
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64rsp"
+XIncludeFile "sf_rsp.n64rsp"
+
+ProcedureNaked RspqCommand()
+  ASM
+    addiu t0, zero, #T3D_DRAW
+    beq a0, t0, sf_draw
+    addiu t1, a0, -32                        ; (delay slot)
+    sltiu t0, t1, 16
+    beq t0, zero, sf_back
+    andi t0, t1, 15                          ; (delay slot)
+    beq t0, zero, sf_stamp
+    nop
+    addiu sp, sp, -16
+    sw ra, 0(sp)
+    jal rspqsegment
+    addu a0, t0, zero                        ; (delay slot)
+    lw ra, 0(sp)
+    beq a0, zero, sf_back
+    addiu sp, sp, 16                         ; (delay slot)
+    j sfextrude                              ; $600: active ProcedureNaked segment
+    nop
+sf_draw:
+    j t3ddraw
+    nop
+sf_stamp:
+    lw k1, global_rspqarg+0(zero)
+    mfc0 a0, $12                             ; DPC_CLOCK
+    mfc0 a1, $9                              ; DPC_END
+    sw a0, global_rspqarg+0(zero)
+    sw a1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out
+    addiu v0, zero, 7                        ; (delay slot)
+sf_back:
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+LpmRspqKernel()

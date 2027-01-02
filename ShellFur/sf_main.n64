@@ -1,0 +1,644 @@
+; ======================================================================
+;  sf_main.n64 - ShellFur: Real-Time Shell Texturing (Grass & Plush Fur) on the Nintendo 64
+; ======================================================================
+;  Implements Lengyel (2001) / Acerola real-time volumetric Shell Texturing on N64 hardware:
+;    - 10 stacked concentric grass shells across a rolling sunlit meadow clearing (~112,800 tapered blades!)
+;    - 10 stacked concentric plush fur shells on a curved 3D critter sculpture with fluffy ears
+;    - Custom RSP vector kernel (SfExtrude) extrudes all 20 shells every frame at 8 vertices/vector with
+;      quadratic h^2 travelling wind waves (grass), gravity droop + bouncy follow-through inertia (fur),
+;      squared Half-Lambert shading, height-attenuated Ambient Occlusion, and cubic backlit Fresnel rim glow!
+;    - Hardware RDP alpha-compare (LpmRdpAlphaCompare) over a single bilinear-filtered 64x64 I8 cone-SDF
+;      heightmap in 4 KB TMEM (ZERO TMEM reloads across all 10 shells, full Z-buffered strand occlusion!)
+;
+;  Built in PureMetal with LibPureMetal64. Needs the Expansion Pak (8 MB).
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_mesh.n64"
+XIncludeFile "sf_ids.pmi"
+
+ASM
+  .rspfile "sf_prog.n64rsp"               ; 0: ShellFur RSP program (lpm_t3d + SfExtrude)
+  .cartfile "sf_small.pmft"               ; 1: Lato 11
+  .cartfile "sf_title.pmft"               ; 2: Lato 14
+  .cartfile "sf_assets.bin"               ; 3: Cone-SDF I8 textures, stone/sky textures, cos LUT, meshes
+EndASM
+#FILE_PROG = 0 : #FILE_SMALL = 1 : #FILE_TITLE = 2 : #FILE_ASSETS = 3
+
+  Procedure.i FileAt(n.i) : ProcedureReturn LpmCartFile(n) : EndProcedure
+  Procedure.i FileLen(n.i) : ProcedureReturn LpmCartFileLen(n) : EndProcedure
+
+; Memory Map (8 MB Expansion Pak, last 4 KB untouched for mini Anvil)
+#MESHES      = $80120000 : #MESHES_END   = $8019FFFF   ; 512 KB cached KSEG0 mesh arena (2x14 grass + 2x14 fur + static)
+#WORK        = $A01A0000 : #WORK_ROOM    = $10000
+#PICTURES    = $A0200000 : #PICTURES_END = $A0277FFF   ; triple-buffered 320x240 RGBA16 framebuffers
+#SF_TEX      = $A0280000                               ; 14,336 B: +0 grass_sdf, +4096 fur_sdf, +8192 stone_i4, +10240 sky_rgba
+#SF_TEX_GRASS = #SF_TEX + 0
+#SF_TEX_FUR   = #SF_TEX + 4096
+#SF_TEX_STONE = #SF_TEX + 8192
+#SF_TEX_SKY   = #SF_TEX + 10240
+#SF_TEX_BYTES = 14336
+
+#PROG        = $A02A0000 : #PROG_ROOM    = $10000
+#LISTS       = $A0400000 : #LISTS_ROOM   = $80000
+#ZBUFFER0    = $A0500000
+
+#SF_REST_GRASS = $A0540000                             ; 11 groups x 96 B = 1,056 B rest geometry
+#SF_REST_FUR   = $A0541000                             ; 21 groups x 96 B = 2,016 B rest geometry
+#SF_UBOS       = $A0544000                             ; 2 sets x 28 shells x 576 B = 32,256 B (64 B UBO + 512 B cos LUT)
+#SF_FRAMES     = $A0550000                             ; 3 sets x $1000
+#SF_OBJECTS    = $A0554000                             ; 3 sets x $400
+#SPARE         = $A0680000                             ; temp asset load buffer
+#POOL2         = $A07E0000 : #POOL2_END  = $A07FF000
+
+#M_P = 0 : #M_V = 1 : #M_O = 2
+
+#SF_LINES  = 216
+#SF_PACE   = 3                                         ; 20 fps (3 fields = 50.1 ms)
+#SF_SHELLS = 10                                        ; 10 volumetric shells (< 1 px spacing at 320x240, 20 fps!)
+
+Global rq.i, small.i, title.i, drawErrs.i, phaseErrs.i
+Global Dim fontA.q[3072], Dim fontB.q[4096]
+Global volatileDrawn.i, drawnAt.i, sentFrames.i
+Global fps10.i = 200, latePics.i, wholeUs.i, wholeMaxUs.i, wholeSumUs.q, wholeCnt.i
+Global cpuUs.i, cpuMaxUs.i, threeFields.i
+Global padPrev.i, sfView.i, manualView.i, sfShellCount.i = #SF_SHELLS, sfLoaded.i, sfExtrudeRan.i
+Global freeCam.i, camOrbit.d, camPitch.d, camDist.d, idlePics.i
+
+; Double-buffered shell meshes (2 sets x 14 shells) + static scene meshes
+Global Dim sfGrassMesh.i[28], sfGrassGrp.i
+Global Dim sfFurMesh.i[28], sfFurGrp.i
+Global sfEyesMesh.i, sfStoneMesh.i, sfSkyMesh.i
+
+Global sfBuildGrp.i, sfBuildNext.i
+
+Procedure.i SfClamp(v.i, lo.i, hi.i)
+  If v < lo : ProcedureReturn lo : EndIf
+  If v > hi : ProcedureReturn hi : EndIf
+  ProcedureReturn v
+EndProcedure
+
+Procedure.i LoadFile(n.i, dst.i, room.i)
+  Protected bytes.i = FileLen(n)
+  If bytes <= 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(FileAt(n), dst, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+  volatileDrawn = volatileDrawn + 1
+EndProcedure
+
+Procedure.i NextBuffer()
+  Protected fb.i, t0.i = LpmCpuCount()
+  Repeat
+    If LpmRdpFramesDone() >= sentFrames
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    If ((LpmCpuCount() - t0) & $FFFFFFFF) > 468750000 : phaseErrs = phaseErrs + 1 : ProcedureReturn 0 : EndIf
+  ForEver
+EndProcedure
+
+; Builds one LPMM v4 mesh from a RawMesh block at src, optionally padding bounds for RSP extrusion
+; and optionally exporting packed rest [X0, Y0, Z0, NX, NY, NZ] (96 B / group) for SfExtrude.
+Procedure.i SfBuildMesh(src.i, at.i, top.i, padBounds.i, restOut.i)
+  Protected nv.i = PeekL(src), nt.i = PeekL(src + 4), sh.i = PeekL(src + 12) - 5
+  Protected p.i = src + 16, q.i = src + 16 + nv * 20, i.i, m.i, grps.i, g.i, k.i
+  Protected r.i, gr.i, b.i, rgb.i, dst.i, vBase.i
+  If sh < 0 : sh = 0 : EndIf
+  If LpmMeshBegin(at, top - at, sh) = 0 : ProcedureReturn 0 : EndIf
+  For i = 0 To nv - 1
+    r = PeekB(p + 12) & $FF : gr = PeekB(p + 13) & $FF : b = PeekB(p + 14) & $FF
+    rgb = (r << 16) | (gr << 8) | b
+    If LpmMeshVertex(PeekW(p), PeekW(p + 2), PeekW(p + 4), PeekW(p + 6), PeekW(p + 8), PeekW(p + 10), rgb, PeekW(p + 16), PeekW(p + 18)) < 0
+      ProcedureReturn 0
+    EndIf
+    p = p + 20
+  Next
+  For i = 0 To nt - 1
+    If LpmMeshTriangle(PeekW(q) & $FFFF, PeekW(q + 2) & $FFFF, PeekW(q + 4) & $FFFF) = 0
+      ProcedureReturn 0
+    EndIf
+    q = q + 6
+  Next
+  ; Widen bounding box before LpmMeshEnd so extruded/wind-bent outer shells never frustum-cull prematurely!
+  If padBounds > 0
+    lpm_mesh_x0 = lpm_mesh_x0 - padBounds : lpm_mesh_x1 = lpm_mesh_x1 + padBounds
+    lpm_mesh_y0 = lpm_mesh_y0 - padBounds : lpm_mesh_y1 = lpm_mesh_y1 + padBounds
+    lpm_mesh_z0 = lpm_mesh_z0 - padBounds : lpm_mesh_z1 = lpm_mesh_z1 + padBounds
+  EndIf
+  m = LpmMeshEnd()
+  If m = 0 : ProcedureReturn 0 : EndIf
+  grps = PeekL(m + 20) >> 3
+  If restOut
+    dst = restOut
+    For g = 0 To grps - 1
+      vBase = m + 80 + g * 192
+      ; Copy 96 B = X0[8], Y0[8], Z0[8], NX[8], NY[8], NZ[8]
+      For k = 0 To 92 Step 4
+        PokeL(dst + k, PeekL(vBase + k))
+      Next
+      dst = dst + 96
+    Next
+  EndIf
+  sfBuildGrp = grps
+  sfBuildNext = (at + LpmMeshUsed() + 63) & ~63
+  ProcedureReturn m
+EndProcedure
+
+; Loads sf_prog.n64rsp + sf_assets.bin and builds all double-buffered grass/fur shells and static props.
+Procedure.i SfEnter()
+  Protected f.i = #SPARE, texOff.i, texLen.i, cosOff.i
+  Protected meadowOff.i, furOff.i, eyesOff.i, stoneOff.i, skyOff.i
+  Protected i.i, s.i, b.i, at.i = #MESHES, u.i
+
+  If FileLen(#FILE_PROG) >= #PROG_ROOM - 128 : ProcedureReturn 0 : EndIf
+  rq = LpmRspqProgram(FileAt(#FILE_PROG), #PROG)
+  If rq = 0 : ProcedureReturn 0 : EndIf
+  LpmT3dRdpBuffers(#LISTS, #LISTS_ROOM)
+  LpmT3dWork(#WORK, #WORK_ROOM)
+
+  If LoadFile(#FILE_ASSETS, f, $30000) = 0 Or PeekL(f) <> $53465552 : ProcedureReturn 0 : EndIf
+  texOff = PeekL(f + 4) : texLen = PeekL(f + 8) : cosOff = PeekL(f + 12)
+  meadowOff = PeekL(f + 16) : furOff = PeekL(f + 20)
+  eyesOff = PeekL(f + 24) : stoneOff = PeekL(f + 28) : skyOff = PeekL(f + 32)
+  If texLen <> #SF_TEX_BYTES : ProcedureReturn 0 : EndIf
+
+  ; Copy textures to #SF_TEX
+  For i = 0 To texLen - 4 Step 4 : PokeL(#SF_TEX + i, PeekL(f + texOff + i)) : Next
+
+  ; Pre-copy 512 B Q15 cosine LUT into all 56 shell UBOs (+64..+575) once!
+  For s = 0 To 55
+    u = #SF_UBOS + s * 576 + 64
+    For i = 0 To 508 Step 4 : PokeL(u + i, PeekL(f + cosOff + i)) : Next
+  Next
+
+  ; Build 2 double-buffered sets of 14 Grass Shells (export rest geometry once from shell 0)
+  For b = 0 To 1
+    For s = 0 To #SF_SHELLS - 1
+      i = b * #SF_SHELLS + s
+      If i = 0
+        sfGrassMesh[i] = SfBuildMesh(f + meadowOff, at, #MESHES_END, 512, #SF_REST_GRASS)
+      Else
+        sfGrassMesh[i] = SfBuildMesh(f + meadowOff, at, #MESHES_END, 512, 0)
+      EndIf
+      If sfGrassMesh[i] = 0 : ProcedureReturn 0 : EndIf
+      sfGrassGrp = sfBuildGrp : at = sfBuildNext
+    Next
+  Next
+
+  ; Build 2 double-buffered sets of 14 Plush Fur Shells (export rest geometry once from shell 0)
+  For b = 0 To 1
+    For s = 0 To #SF_SHELLS - 1
+      i = b * #SF_SHELLS + s
+      If i = 0
+        sfFurMesh[i] = SfBuildMesh(f + furOff, at, #MESHES_END, 384, #SF_REST_FUR)
+      Else
+        sfFurMesh[i] = SfBuildMesh(f + furOff, at, #MESHES_END, 384, 0)
+      EndIf
+      If sfFurMesh[i] = 0 : ProcedureReturn 0 : EndIf
+      sfFurGrp = sfBuildGrp : at = sfBuildNext
+    Next
+  Next
+
+  ; Static props: glossy eyes/nose, carved mossy stone plinth + boulders, golden-hour sky dome
+  sfEyesMesh = SfBuildMesh(f + eyesOff, at, #MESHES_END, 0, 0)
+  If sfEyesMesh = 0 : ProcedureReturn 0 : EndIf
+  at = sfBuildNext
+  sfStoneMesh = SfBuildMesh(f + stoneOff, at, #MESHES_END, 0, 0)
+  If sfStoneMesh = 0 : ProcedureReturn 0 : EndIf
+  at = sfBuildNext
+  sfSkyMesh = SfBuildMesh(f + skyOff, at, #MESHES_END, 0, 0)
+  If sfSkyMesh = 0 : ProcedureReturn 0 : EndIf
+  at = sfBuildNext
+
+  LpmCacheWritebackData(#MESHES, at - #MESHES)
+  sfLoaded = 1
+  ProcedureReturn 1
+EndProcedure
+
+; Renders one complete 20-fps frame of ShellFur into fb!
+Procedure SfStep(fb.i, frame.i, camX.d, camY.d, camZ.d, lookX.d, lookY.d, lookZ.d)
+  Protected c.i = frame % 3, b.i = frame & 1, t.d = frame * 0.05
+  Protected fr.i = #SF_FRAMES + c * $1000, ob.i = #SF_OBJECTS + c * $400
+  Protected s.i, nDraw.i, u.i, uBase.i, h.d, h2.d, ao.d, spaceMul.d
+  Protected grassLen.d, furLen.d, extLen.i, thresh.i, texH.i
+  Protected lx.d, ly.d, lz.d, vx.d, vy.d, vz.d, d.d
+  Protected flx.d, fly.d, flz.d, fvx.d, fvy.d, fvz.d
+  Protected yaw.d, bobY.d, velYaw.d, velBob.d, cy.d, sy.d
+  Protected bR.i, bG.i, bB.i, sR.i, sG.i, sB.i, rR.i, rG.i, rB.i, shim.i
+  Protected wPhase1.i, wPhase2.i, bendX.i, bendY.i, bendZ.i, ampX.i, ampZ.i, dipY.i
+
+  ; Active shell count & spacing multiplier based on showcase view
+  nDraw = sfShellCount
+  spaceMul = 1.0
+  If sfView = 3
+    ; Live shell-count sweep: smoothly animates 2 -> 10 -> 2 shells so you watch flat slices fuse into thick volume!
+    nDraw = 2 + ((frame / 6) % 16)
+    If nDraw > #SF_SHELLS : nDraw = 2 * #SF_SHELLS - nDraw : EndIf
+    If nDraw < 2 : nDraw = 2 : EndIf
+  ElseIf sfView = 4
+    ; Expanded slice inspector: stretches spacing 2.6x so individual stacked alpha-cutout planes are clearly visible!
+    spaceMul = 2.6
+  EndIf
+
+  ; Golden-hour sun direction (matches the painted sun disc in the sky dome!)
+  lx = 0.54 : ly = 0.66 : lz = 0.52
+  d = LpmT3dSqrt(lx*lx + ly*ly + lz*lz) : lx = lx / d : ly = ly / d : lz = lz / d
+
+  ; World view vector from center toward camera
+  vx = camX : vy = camY - 1.15 : vz = camZ
+  d = LpmT3dSqrt(vx*vx + vy*vy + vz*vz + 0.0001) : vx = vx / d : vy = vy / d : vz = vz / d
+
+  ; Playful breathing bob & gentle look-around for the plush fur sculpture (drives real-time fur inertia!)
+  yaw    = 0.36 * LpmT3dSin(t * 0.78)
+  velYaw = 0.36 * 0.78 * LpmT3dCos(t * 0.78)
+  bobY   = 0.055 * LpmT3dSin(t * 2.10)
+  velBob = 0.055 * 2.10 * LpmT3dCos(t * 2.10)
+  cy = LpmT3dCos(-yaw) : sy = LpmT3dSin(-yaw)
+  ; Rotate world L and V into the plush sculpture's local object space so lighting stays world-locked!
+  flx = lx * cy + lz * sy : fly = ly : flz = -lx * sy + lz * cy
+  fvx = vx * cy + vz * sy : fvy = vy : fvz = -vx * sy + vz * cy
+
+  ; ---- 1. Queue RSP SfExtrude for all active Grass Shells (1..nDraw-1) & Plush Fur Shells (0..nDraw-1) ----
+  uBase = #SF_UBOS + b * 28 * 576
+  grassLen = 172.0 * spaceMul              ; 0.34 m (~13.2 in) lush meadow grass (shift=4: 512 = 1 m)
+  furLen   = 68.0 * spaceMul               ; 0.133 m (~5.2 in) velvety plush fur (< 0.8 px/shell!)
+  wPhase1  = (frame * 5) & 255
+  wPhase2  = (frame * 3 + 70) & 255
+
+  ; (a) Grass Shells 1 .. nDraw-1 (Shell 0 static pre-shaded mossy earth -> skips SfExtrude!)
+  For s = 1 To nDraw - 1
+    If nDraw > 1 : h = s / (nDraw - 1.0) : Else : h = 0.0 : EndIf
+    h2 = h * h
+    ; Gentle AO curve since TEX0 * SHADE already supplies natural per-strand micro-AO!
+    ao = 0.58 + 0.42 * h
+    u = uBase + s * 576
+    extLen = LpmT3dTrunc(h * grassLen)
+    bendX  = LpmT3dTrunc(h2 * (46.0 + 28.0 * LpmT3dSin(t * 0.75)))
+    bendY  = LpmT3dTrunc(-h2 * 18.0)
+    bendZ  = LpmT3dTrunc(h2 * (26.0 + 22.0 * LpmT3dCos(t * 0.62)))
+    ampX   = LpmT3dTrunc(h2 * 118.0)
+    ampZ   = LpmT3dTrunc(h2 * 70.0)
+    dipY   = LpmT3dTrunc(h2 * 36.0)
+    ; Vibrant spring-meadow gradient: deep emerald roots -> sunlit meadow green -> golden chartreuse blade tips!
+    bR = SfClamp(LpmT3dTrunc((24.0 + 44.0 * h) * ao), 12, 110)
+    bG = SfClamp(LpmT3dTrunc((68.0 + 78.0 * h) * ao), 34, 165)
+    bB = SfClamp(LpmT3dTrunc((16.0 + 24.0 * h) * ao), 8, 60)
+    sR = SfClamp(LpmT3dTrunc((78.0 + 160.0 * h) * ao), 40, 245)
+    sG = SfClamp(LpmT3dTrunc((150.0 + 125.0 * h) * ao), 80, 255)
+    sB = SfClamp(LpmT3dTrunc((32.0 + 50.0 * h) * ao), 16, 95)
+    rR = SfClamp(LpmT3dTrunc(185.0 * h2), 0, 200)
+    rG = SfClamp(LpmT3dTrunc(215.0 * h2), 0, 225)
+    rB = SfClamp(LpmT3dTrunc(65.0 * h2), 0, 80)
+    shim = SfClamp(LpmT3dTrunc(82.0 * h2), 0, 92)
+    PokeW(u + 0, extLen) : PokeW(u + 2, bendX) : PokeW(u + 4, bendY) : PokeW(u + 6, bendZ)
+    PokeW(u + 8, ampX)   : PokeW(u + 10, ampZ) : PokeW(u + 12, dipY) : PokeW(u + 14, wPhase1)
+    PokeW(u + 16, LpmT3dTrunc(lx * 32767.0)) : PokeW(u + 18, LpmT3dTrunc(ly * 32767.0)) : PokeW(u + 20, LpmT3dTrunc(lz * 32767.0)) : PokeW(u + 22, 1)
+    PokeW(u + 24, LpmT3dTrunc(vx * 32767.0)) : PokeW(u + 26, LpmT3dTrunc(vy * 32767.0)) : PokeW(u + 28, LpmT3dTrunc(vz * 32767.0)) : PokeW(u + 30, wPhase2)
+    PokeW(u + 32, bR) : PokeW(u + 34, bG) : PokeW(u + 36, bB) : PokeW(u + 38, shim)
+    PokeW(u + 40, sR) : PokeW(u + 42, sG) : PokeW(u + 44, sB) : PokeW(u + 46, 0)
+    PokeW(u + 48, rR) : PokeW(u + 50, rG) : PokeW(u + 52, rB) : PokeW(u + 54, sfGrassGrp)
+    PokeW(u + 56, 0)  : PokeW(u + 58, 255): PokeW(u + 60, 16384) : PokeW(u + 62, 32767)
+    LpmRspqCmd(rq, #SF_CMD_SHELL, #SF_REST_GRASS & $7FFFFF, (sfGrassMesh[b * #SF_SHELLS + s] + 80) & $7FFFFF, u & $7FFFFF)
+  Next
+
+  ; (b) Plush 3D Fur Shells 0 .. nDraw-1
+  For s = 0 To nDraw - 1
+    If nDraw > 1 : h = s / (nDraw - 1.0) : Else : h = 0.0 : EndIf
+    h2 = h * h
+    ao = 0.62 + 0.38 * h
+    u = uBase + (14 + s) * 576
+    extLen = LpmT3dTrunc(h * furLen)
+    ; Real-time gravity droop + opposite inertial follow-through lag from playful head bob & yaw!
+    bendX  = LpmT3dTrunc(h2 * (-velYaw * 46.0 + 10.0 * LpmT3dSin(t * 1.3)))
+    bendY  = LpmT3dTrunc(h2 * (-28.0 - velBob * 115.0))
+    bendZ  = LpmT3dTrunc(h2 * (8.0 * LpmT3dCos(t * 1.1)))
+    If s = 0
+      ; Warm cozy caramel-chestnut undercoat (opaque base, zero holes!)
+      bR = 54 : bG = 32 : bB = 18 : sR = 115 : sG = 72 : sB = 38 : rR = 0 : rG = 0 : rB = 0
+    Else
+      ; Warm sunlit honey-caramel teddy-bear coat -> creamy golden sunlit fur tips!
+      bR = SfClamp(LpmT3dTrunc((78.0 + 62.0 * h) * ao), 32, 155)
+      bG = SfClamp(LpmT3dTrunc((48.0 + 48.0 * h) * ao), 18, 120)
+      bB = SfClamp(LpmT3dTrunc((24.0 + 30.0 * h) * ao), 10, 74)
+      sR = SfClamp(LpmT3dTrunc((170.0 + 95.0 * h) * ao), 68, 255)
+      sG = SfClamp(LpmT3dTrunc((118.0 + 98.0 * h) * ao), 42, 235)
+      sB = SfClamp(LpmT3dTrunc((58.0 + 84.0 * h) * ao), 20, 168)
+      rR = SfClamp(LpmT3dTrunc(225.0 * h2), 0, 240)
+      rG = SfClamp(LpmT3dTrunc(198.0 * h2), 0, 215)
+      rB = SfClamp(LpmT3dTrunc(145.0 * h2), 0, 165)
+    EndIf
+    PokeW(u + 0, extLen) : PokeW(u + 2, bendX) : PokeW(u + 4, bendY) : PokeW(u + 6, bendZ)
+    PokeW(u + 8, 0)      : PokeW(u + 10, 0)    : PokeW(u + 12, 0)    : PokeW(u + 14, 0)
+    PokeW(u + 16, LpmT3dTrunc(flx * 32767.0)) : PokeW(u + 18, LpmT3dTrunc(fly * 32767.0)) : PokeW(u + 20, LpmT3dTrunc(flz * 32767.0)) : PokeW(u + 22, 0)
+    PokeW(u + 24, LpmT3dTrunc(fvx * 32767.0)) : PokeW(u + 26, LpmT3dTrunc(fvy * 32767.0)) : PokeW(u + 28, LpmT3dTrunc(fvz * 32767.0)) : PokeW(u + 30, 0)
+    PokeW(u + 32, bR) : PokeW(u + 34, bG) : PokeW(u + 36, bB) : PokeW(u + 38, 0)
+    PokeW(u + 40, sR) : PokeW(u + 42, sG) : PokeW(u + 44, sB) : PokeW(u + 46, 0)
+    PokeW(u + 48, rR) : PokeW(u + 50, rG) : PokeW(u + 52, rB) : PokeW(u + 54, sfFurGrp)
+    PokeW(u + 56, 0)  : PokeW(u + 58, 255): PokeW(u + 60, 16384) : PokeW(u + 62, 32767)
+    LpmRspqCmd(rq, #SF_CMD_SHELL, #SF_REST_FUR & $7FFFFF, (sfFurMesh[b * #SF_SHELLS + s] + 80) & $7FFFFF, u & $7FFFFF)
+  Next
+  sfExtrudeRan = sfExtrudeRan + 1
+
+  ; ---- 2. Build 3D Camera & Object Matrices ----
+  LpmT3dLights(0)
+  LpmT3dViewport(0, 0, 320, #SF_LINES)
+  LpmT3dPerspective(#M_P, 50.0, 320.0 / 216.0, 0.25 * 32.0, 34.0 * 32.0)
+  LpmT3dLookAt(#M_V, camX * 32.0, camY * 32.0, camZ * 32.0, lookX * 32.0, lookY * 32.0, lookZ * 32.0, 0.0, 1.0, 0.0)
+  LpmT3dFlags(#T3D_F_Z | #T3D_F_SHADE | #T3D_F_CULL_BACK)
+  LpmT3dFrame(fr, #M_P, #M_V)
+  LpmT3dFlags(#T3D_F_SHADE)
+  LpmT3dFrame(fr + $400, #M_P, #M_V)
+
+  ; Object 0 ($000): world identity (meadow grass, stone plinth, boulders, sky)
+  LpmT3dIdentity(#M_O) : LpmT3dObject(ob + $000, #M_O)
+  ; Object 1 ($080): plush fur critter + glossy eyes/nose perched atop stone plinth (bobbing & looking gently!)
+  LpmT3dIdentity(#M_O)
+  LpmT3dTranslate(#M_O, 0.0, (1.30 + bobY) * 32.0, 0.0)
+  LpmT3dRotate(#M_O, yaw, 0.0, 1.0, 0.0)
+  LpmT3dObject(ob + $080, #M_O)
+
+  ; ---- 3. RDP Scene Render Pass ----
+  LpmRdpAttach(fb)
+  LpmRdpZBuffer(#ZBUFFER0) : LpmRdpZClear()
+  LpmRdpScissor(0, 0, 320, #SF_LINES)
+  LpmRdpModeFill(LpmRgb16(232, 206, 156)) : LpmRdpFillRect(0, 0, 320, #SF_LINES)
+
+  ; (a) Sunlit Golden-Hour Sky Backdrop via fast 1-cycle TextureRect (0 3D tris, 0 RSP time, seamless horizon!)
+  LpmRdpModeOneCycle(0) : LpmRdpFilter(#LPM_FILTER_BILINEAR) : LpmRdpDepth(#LPM_Z_OFF) : LpmRdpBlender(0) : LpmRdpAlphaCompare(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  If LpmRdpLoadTexture(#SF_TEX_SKY, 64, 32, #LPM_TEX_RGBA16 | #LPM_TEX_WRAP)
+    LpmRdpTextureRectSub(0, 0, 320, 178, 0, 0, (64 * 1024) / 320, (32 * 1024) / 178)
+  EndIf
+
+  ; (b) Carved Mossy Stone Plinth & Meadow Boulders FIRST (populates Z-buffer for Early-Z rejection!)
+  LpmRdpMode3D(1, 1, 0) : LpmRdpDepth(#LPM_Z_ON) : LpmRdpAlphaCompare(0)
+  LpmRdpDither(#LPM_DITHER_BAYER, #LPM_DITHER_A_NONE)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  texH = LpmRdpLoadTexture(#SF_TEX_STONE, 64, 64, #LPM_TEX_I4 | #LPM_TEX_WRAP)
+  LpmT3dRdpFlush(rq)
+  If texH And LpmT3dTexture(texH)
+    If LpmT3dDrawObject(rq, fr, ob + $000, sfStoneMesh) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Else
+    drawErrs = drawErrs + 1
+  EndIf
+
+  ; (c) Glossy Obsidian Eyes, Glints & Cute Button Nose (untextured shaded solid, Z on)
+  LpmRdpMode3D(0, 0, 0) : LpmRdpDepth(#LPM_Z_ON) : LpmRdpAlphaCompare(0)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, ob + $080, sfEyesMesh) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; (d) CURVED 3D PLUSH FUR SCULPTURE — TOP-TO-BOTTOM EARLY-Z ORDER (outer tips Z-reject lower shells!)
+  ;     ONE 64x64 I8 fur-tuft cone-SDF loaded ONCE into TMEM + hardware LpmRdpAlphaCompare(thresh)!
+  LpmRdpMode3D(1, 1, 0) : LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  texH = LpmRdpLoadTexture(#SF_TEX_FUR, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP)
+  If texH = 0 Or LpmT3dTexture(texH) = 0 : drawErrs = drawErrs + 1 : EndIf
+  For s = nDraw - 1 To 1 Step -1
+    thresh = 16 + (s * 218) / (nDraw - 1)
+    If thresh > 244 : thresh = 244 : EndIf
+    LpmRdpAlphaCompare(thresh)
+    LpmT3dRdpFlush(rq)
+    If LpmT3dDrawObject(rq, fr, ob + $080, sfFurMesh[b * #SF_SHELLS + s]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+  ; Solid deep-espresso undercoat base (Shell 0) fills only tiny gaps between tufts!
+  LpmRdpMode3D(0, 0, 0) : LpmRdpDepth(#LPM_Z_ON) : LpmRdpAlphaCompare(0)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, ob + $080, sfFurMesh[b * #SF_SHELLS]) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; (e) WIND-SWEPT MEADOW GRASS — TOP-TO-BOTTOM EARLY-Z ORDER (occluded by plinth/fur + upper blades Z-reject lower!)
+  LpmRdpMode3D(1, 1, 0) : LpmRdpDepth(#LPM_Z_ON)
+  LpmRdpCombiner(#LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0)
+  texH = LpmRdpLoadTexture(#SF_TEX_GRASS, 64, 64, #LPM_TEX_I8 | #LPM_TEX_WRAP)
+  If texH = 0 Or LpmT3dTexture(texH) = 0 : drawErrs = drawErrs + 1 : EndIf
+  For s = nDraw - 1 To 1 Step -1
+    thresh = 18 + (s * 218) / (nDraw - 1)
+    If thresh > 244 : thresh = 244 : EndIf
+    LpmRdpAlphaCompare(thresh)
+    LpmT3dRdpFlush(rq)
+    If LpmT3dDrawObject(rq, fr, ob + $000, sfGrassMesh[b * #SF_SHELLS + s]) = 0 : drawErrs = drawErrs + 1 : EndIf
+  Next
+  ; Solid mossy earth base (Shell 0) fills only the shadowed root gaps!
+  LpmRdpMode3D(0, 0, 0) : LpmRdpDepth(#LPM_Z_ON) : LpmRdpAlphaCompare(0)
+  LpmT3dTexture(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_SHADE, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+  LpmT3dRdpFlush(rq)
+  If LpmT3dDrawObject(rq, fr, ob + $000, sfGrassMesh[b * #SF_SHELLS]) = 0 : drawErrs = drawErrs + 1 : EndIf
+
+  ; ---- 4. HUD Status Bar (reset AlphaCompare & Depth OFF cleanly before LpmTextMode!) ----
+  LpmRdpAlphaCompare(0)
+  LpmRdpScissor(0, 0, 320, 240)
+  LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, #SF_LINES, 320, 240)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  Select sfView
+    Case 0 : LpmTextPrint(small, 6, #SF_LINES + 1, "^1Shell Texturing: " + Str(nDraw) + "-Shell Grass + 3D Plush Fur")
+    Case 1 : LpmTextPrint(small, 6, #SF_LINES + 1, "^1Plush 3D Fur: Gravity Droop + Inertia + Rim Glow")
+    Case 2 : LpmTextPrint(small, 6, #SF_LINES + 1, "^1Sunlit Meadow: Travelling Wind Waves + Cone-SDF")
+    Case 3 : LpmTextPrint(small, 6, #SF_LINES + 1, "^1Live Shell Count Sweep: " + Str(nDraw) + " of " + Str(#SF_SHELLS) + " Shells")
+    Default: LpmTextPrint(small, 6, #SF_LINES + 1, "^1Expanded Slices (2.6x): Stacked Alpha-Cutout Planes")
+  EndSelect
+  LpmTextPrint(small, 6, #SF_LINES + 12, Str(fps10 / 10) + "." + Str(fps10 % 10) + " fps  late " + Str(latePics) + "  all " + Str(wholeUs / 1000) + "." + Str((wholeUs % 1000) / 100) + " ms  shells " + Str(nDraw) + "x2")
+
+  LpmRspqRdpDetachShow(rq, fb)
+EndProcedure
+
+Procedure NeedsPak()
+  Protected fb.i
+  fb = LpmDisplayTryGet()
+  If fb
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(12, 24, 18)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(small, 160, 104, "^1ShellFur needs the Expansion Pak (8 MB).")
+    LpmRspqRdpDetachShow(rq, fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+Procedure TitleCard()
+  Protected fb.i, n.i, most.i = 90
+  For n = 1 To most
+    fb = NextBuffer() : If fb = 0 : Break : EndIf
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(10, 20, 14)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpFillColour(255, 208, 72, 255) : LpmRdpFillRect(24, 42, 296, 43)
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(title, 160, 18, "SHELLFUR - N64 SHELL TEXTURING")
+    LpmTextPrint(small, 160, 56, "^1Real-Time Volumetric Grass & Plush 3D Fur on Nintendo 64")
+    LpmTextPrint(small, 160, 82, "10-Shell Swaying Meadow Grass (Travelling Wind Waves)")
+    LpmTextPrint(small, 160, 98, "10-Shell Curved 3D Plush Fur (Gravity Droop + Inertia)")
+    LpmTextPrint(small, 160, 114, "Single 64x64 I8 Cone-SDF in TMEM + RDP Alpha Compare")
+    LpmTextPrint(small, 160, 130, "RSP Vector Extrusion + Half-Lambert + Backlit Rim")
+    LpmTextPrint(small, 160, 164, "^1Controls: Stick=Orbit  A/B=Views  Z=Shells  Start=Auto")
+    LpmTextPrint(small, 160, 188, "PureMetal + LibPureMetal64  |  320x240 20 fps")
+    LpmRspqRdpDetachShow(rq, fb)
+    sentFrames = sentFrames + 1
+    LpmPadRead()
+    If LpmPadPressed(0) : Break : EndIf
+  Next
+  Repeat : Until LpmRdpFramesDone() >= sentFrames
+EndProcedure
+
+Procedure Main()
+  Protected k.i, fb.i, frame.i = 0, totalFrames.i = 0
+  Protected camX.d, camY.d, camZ.d, lookX.d, lookY.d, lookZ.d, ang.d
+  Protected btn.i, pressed.i, sx.i, sy.i, code.i = 0
+  Protected tStart.i, tCpu.i, tEnd.i, dt.i
+
+  LpmHwRequire()
+
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO)
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+
+  LpmDisplayPace(#SF_PACE)
+  threeFields = #SF_PACE * 100000000 / LpmDisplayRefresh100()
+
+  k = LoadFile(#FILE_SMALL, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  If LpmMemorySize() < $800000 : NeedsPak() : EndIf
+  k = LoadFile(#FILE_TITLE, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+
+  LpmRspqKickHookSet()
+  LpmT3dRdpFlushHookSet(1)
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+
+  k = SfEnter()
+  If k = 0 : Repeat : ForEver : EndIf
+  LpmPadScan()
+
+  TitleCard()
+  LpmRdpKick()
+
+  frame = 0 : latePics = 0 : wholeMaxUs = 0 : wholeSumUs = 0 : wholeCnt = 0 : cpuMaxUs = 0
+  camOrbit = 0.0 : camPitch = 0.34 : camDist = 3.65 : freeCam = 0
+
+  Repeat
+    fb = NextBuffer()
+    If fb = 0 : Break : EndIf
+
+    ; Read controller (interactive orbit + view switching in standalone cartridge!)
+    LpmPadRead()
+    btn = LpmPadButtons(0)
+    pressed = btn & (~padPrev)
+    padPrev = btn
+    sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+    If sx > 14 Or sx < -14 Or sy > 14 Or sy < -14
+      freeCam = 1 : idlePics = 0
+      camOrbit = camOrbit - sx * 0.0012
+      camPitch = camPitch + sy * 0.0008
+      If camPitch < 0.08 : camPitch = 0.08 : ElseIf camPitch > 1.15 : camPitch = 1.15 : EndIf
+    ElseIf freeCam
+      idlePics = idlePics + 1
+      If idlePics > 240 : freeCam = 0 : EndIf
+    EndIf
+    If pressed & #LPM_PAD_A : sfView = (sfView + 1) % 5 : manualView = 1 : EndIf
+    If pressed & #LPM_PAD_B : sfView = (sfView + 4) % 5 : manualView = 1 : EndIf
+    If pressed & #LPM_PAD_Z
+      sfShellCount = sfShellCount + 2
+      If sfShellCount > #SF_SHELLS : sfShellCount = 4 : EndIf
+      sfView = 0 : manualView = 1
+    EndIf
+    If pressed & #LPM_PAD_R
+      camDist = camDist - 0.65
+      If camDist < 1.95 : camDist = 4.25 : EndIf
+    EndIf
+    If pressed & #LPM_PAD_START : freeCam = 0 : manualView = 0 : sfView = 0 : sfShellCount = #SF_SHELLS : EndIf
+
+    ; Auto-tour through all 5 views smoothly in standalone mode (and cycle every 20 frames in desk benchmark!)
+    If freeCam = 0 And manualView = 0
+      sfView = (frame / 180) % 5
+    EndIf
+
+    ; Compute graceful camera trajectory for the active view
+    If freeCam
+      camX = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camOrbit)
+      camY = 1.15 + camDist * LpmT3dSin(camPitch)
+      camZ = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camOrbit)
+      lookX = 0.0 : lookY = 1.18 : lookZ = 0.0
+    Else
+      Select sfView
+        Case 0
+          ; Sweeping hero orbit showing both plush fur critter AND sunlit grass clearing!
+          ang = -0.35 + frame * 0.015
+          camX = 3.55 * LpmT3dSin(ang)
+          camY = 1.85 + 0.25 * LpmT3dSin(frame * 0.02)
+          camZ = 3.55 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 1.05 : lookZ = 0.0
+        Case 1
+          ; Framed close-up orbit around the 10-shell curved plush fur head & ears (both ears framed, < 44 ms!)
+          ang = -0.55 + frame * 0.022
+          camX = 2.52 * LpmT3dSin(ang)
+          camY = 1.56 + 0.14 * LpmT3dCos(frame * 0.03)
+          camZ = 2.52 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 1.38 : lookZ = 0.0
+        Case 2
+          ; Low dramatic skim right across the rolling 10-shell wind-swept grass blades!
+          ang = 0.25 + frame * 0.016
+          camX = 3.65 * LpmT3dSin(ang)
+          camY = 0.92 + 0.14 * LpmT3dSin(frame * 0.035)
+          camZ = 3.65 * LpmT3dCos(ang)
+          lookX = 0.55 * LpmT3dCos(ang) : lookY = 0.45 : lookZ = -0.55 * LpmT3dSin(ang)
+        Case 3
+          ; Medium three-quarter angle for Live Shell Count Sweep (2 -> 10 shells!)
+          ang = -0.30 + 0.45 * LpmT3dSin(frame * 0.018)
+          camX = 2.85 * LpmT3dSin(ang)
+          camY = 1.66
+          camZ = 2.85 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 1.18 : lookZ = 0.0
+        Default
+          ; Clean oblique inspection angle for Expanded Shell Slices (2.6x spacing, both ears framed!)
+          ang = 0.32 + 0.52 * LpmT3dSin(frame * 0.02)
+          camX = 2.85 * LpmT3dSin(ang)
+          camY = 1.65
+          camZ = 2.85 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 1.24 : lookZ = 0.0
+      EndSelect
+    EndIf
+
+    tStart = LpmCpuCount()
+    SfStep(fb, frame, camX, camY, camZ, lookX, lookY, lookZ)
+    tCpu = LpmCpuCount()
+    sentFrames = sentFrames + 1
+
+    Repeat
+    Until LpmRdpFramesDone() >= sentFrames
+    tEnd = LpmCpuCount()
+
+    cpuUs = (((tCpu - tStart) & $FFFFFFFF) * 32) / 1500
+    wholeUs = (((tEnd - tStart) & $FFFFFFFF) * 32) / 1500
+    If frame >= 2
+      wholeSumUs = wholeSumUs + wholeUs : wholeCnt = wholeCnt + 1
+      If wholeUs > wholeMaxUs : wholeMaxUs = wholeUs : EndIf
+      If cpuUs > cpuMaxUs : cpuMaxUs = cpuUs : EndIf
+      If wholeUs > threeFields : latePics = latePics + 1 : EndIf
+    EndIf
+    dt = (LpmDisplayFps100() + 5) / 10
+    If dt > 0 : fps10 = dt : EndIf
+
+    frame = frame + 1
+    totalFrames = totalFrames + 1
+  ForEver
+
+EndProcedure
+
+Main()

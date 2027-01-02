@@ -1,0 +1,10 @@
+; ======================================================================
+;  sf_ids.pmi - shared RSP segment & command IDs for ShellFur
+; ======================================================================
+;  lpm_t3d uses segments 4-9, 11 and 13 (skinning omitted).
+;  Free segment 1 hosts SfExtrude: real-time 8-vertex RSP shell extrusion,
+;  quadratic gravity/wind bending, and Half-Lambert + AO + Fresnel rim lighting.
+; ======================================================================
+#SF_CMD_STAMP = 32
+#SF_SEG_SHELL = 1
+#SF_CMD_SHELL = 33

@@ -1,0 +1,2 @@
+; shellfur.n64 - PureMetal tech demo: real-time 10-shell grass and 3D plush fur (sf_main.n64): the cartridge
+XIncludeFile "sf_main.n64"

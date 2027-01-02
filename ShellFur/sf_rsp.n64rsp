@@ -1,0 +1,221 @@
+; ======================================================================
+;  sf_rsp.n64rsp - Real-Time Shell Texturing RSP Vector Kernel (SfExtrude)
+; ======================================================================
+;  Implements Lengyel (2001) / Acerola real-time shell extrusion + bending +
+;  Half-Lambert squared + AO + backlit Fresnel rim lighting at 8 vertices/vector.
+;
+;  RspqArg(0) = restPhys     (nGroups x 96 B: [X0[8], Y0[8], Z0[8], NX[8], NY[8], NZ[8]])
+;  RspqArg(1) = dstVertsPhys (LPMM v4 mesh + 80: nGroups x 192 B; writes XYZ@+0, RGB@+96)
+;  RspqArg(2) = uboPhys      (576 B = 64 B UBO + 512 B 256-entry Q15 cos LUT):
+;    +0  ($v20): [extrudeLen, bendX, bendY, bendZ, waveAmpX, waveAmpZ, waveDipY, wavePhase]
+;    +16 ($v21): [Lx, Ly, Lz, waveOn, Vx, Vy, Vz, wavePhase2]
+;    +32 ($v22): [baseR, baseG, baseB, waveShimmer, sunR, sunG, sunB, 0]
+;    +48 ($v23): [rimR, rimG, rimB, nGroups, 0, 255, 16384, 32767]
+;    +64..+575 : 256 x s16 Q15 cosine table
+;
+;  Scratch layout (fp = global_rspq_scratch):
+;    +0..+575   : UBO + cos LUT
+;    +576..+671 : 96 B incoming rest group
+;    +672..+687 : 16 B per-vertex sinusoidal wind wave[8] (Q15)
+;    +688..+735 : 48 B outgoing X, Y, Z
+;    +736..+783 : 48 B outgoing R, G, B
+;    +800..+835 : saved ra, s0..s7
+; ======================================================================
+#RSP_SEGMENT_SfExtrude = #SF_SEG_SHELL
+ProcedureNaked SfExtrude()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    addiu fp, zero, global_rspq_scratch
+    sw ra, 800(fp)
+    sw s0, 804(fp)
+    sw s1, 808(fp)
+    sw s2, 812(fp)
+    sw s3, 816(fp)
+    sw s4, 820(fp)
+    sw s5, 824(fp)
+    sw s6, 828(fp)
+    sw s7, 832(fp)
+
+    ; DMA in 576 B (64 B UBO + 512 B Q15 cos LUT)
+    addu k0, fp, zero
+    lw k1, global_rspqarg+8(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 575
+
+    lqv $v20[0], 0(fp)                       ; [extrudeLen, bendX, bendY, bendZ, waveAmpX, waveAmpZ, waveDipY, wavePhase]
+    lqv $v21[0], 16(fp)                      ; [Lx, Ly, Lz, waveOn, Vx, Vy, Vz, wavePhase2]
+    lqv $v22[0], 32(fp)                      ; [baseR, baseG, baseB, waveShimmer, sunR, sunG, sunB, 0]
+    lqv $v23[0], 48(fp)                      ; [rimR, rimG, rimB, nGroups, 0, 255, 16384, 32767]
+    vxor $v29, $v29, $v29                    ; [0..0]
+
+    lw s0, global_rspqarg+0(zero)            ; restPhys
+    lw s1, global_rspqarg+4(zero)            ; dstVertsPhys
+    lh s2, 54(fp)                            ; nGroups
+    lh s3, 22(fp)                            ; waveOn (0 = uniform bend/droop, 1 = travelling meadow wave)
+    lh s4, 14(fp)                            ; wavePhase  (0..255)
+    lh s5, 30(fp)                            ; wavePhase2 (0..255)
+    addiu s6, fp, 64                         ; cos LUT base
+    blez s2, sfe_done
+    nop
+
+sfe_gloop:
+    ; DMA in 96 B rest group: X0, Y0, Z0, NX, NY, NZ
+    addiu k0, fp, 576
+    addu k1, s0, zero
+    jal rspqk_dma_in
+    addiu v0, zero, 95
+
+    lqv $v0[0], 576(fp)                      ; X0[8]
+    lqv $v1[0], 592(fp)                      ; Y0[8]
+    lqv $v2[0], 608(fp)                      ; Z0[8]
+    lqv $v3[0], 624(fp)                      ; NX[8] (Q15)
+    lqv $v4[0], 640(fp)                      ; NY[8] (Q15)
+    lqv $v5[0], 656(fp)                      ; NZ[8] (Q15)
+
+    ; Compute spatially varying 2-octave wind wave[8] (Q15) if waveOn != 0, else 0
+    beq s3, zero, sfe_nowave
+    nop
+    addiu t0, fp, 576                        ; X0 ptr
+    addiu t1, fp, 672                        ; wave out ptr
+    addiu t2, zero, 8
+sfe_wloop:
+    lh t3, 0(t0)                             ; X0 (512 = 1 m)
+    lh a0, 32(t0)                            ; Z0 (512 = 1 m)
+    ; Primary travelling gust: phase1 = ((X0 >> 3) + (Z0 >> 4) + wavePhase) & 255
+    sra a1, t3, 3
+    sra a2, a0, 4
+    addu a1, a1, a2
+    addu a1, a1, s4
+    andi a1, a1, 255
+    sll a1, a1, 1
+    addu a1, s6, a1
+    lh a3, 0(a1)                             ; cos1 (Q15)
+    ; Secondary cross-ripple: phase2 = ((X0 >> 4) - (Z0 >> 3) + wavePhase2) & 255
+    sra a1, t3, 4
+    sra a2, a0, 3
+    subu a1, a1, a2
+    addu a1, a1, s5
+    andi a1, a1, 255
+    sll a1, a1, 1
+    addu a1, s6, a1
+    lh t8, 0(a1)                             ; cos2 (Q15)
+    sra t8, t8, 1                            ; 0.5 * cos2
+    addu a3, a3, t8
+    sra a3, a3, 1                            ; blended wind wave in [-24576..+24576]
+    sh a3, 0(t1)
+    addiu t0, t0, 2
+    addiu t1, t1, 2
+    addiu t2, t2, -1
+    bne t2, zero, sfe_wloop
+    nop
+    b sfe_wave_ok
+    lqv $v14[0], 672(fp)                     ; (slot) wave[8]
+sfe_nowave:
+    vxor $v14, $v14, $v14                    ; wave = 0
+sfe_wave_ok:
+
+    ; ---- 1. Shell Extrusion along N + Quadratic h^2 Bend/Gravity + Travelling Wind Wave ----
+    ; abs(wave) = max(wave, -wave) for physical downward blade arc during gusts
+    vsub $v15, $v29, $v14
+    vge  $v15, $v14, $v15                    ; |wave| >= 0
+
+    vmulf $v6, $v3, $v20[0]                  ; NX * extrudeLen
+    vmacf $v6, $v14, $v20[4]                 ; + wave * waveAmpX
+    vadd  $v6, $v6, $v20[1]                  ; + bendX
+    vadd  $v6, $v6, $v0                      ; X = X0 + dX
+
+    vmulf $v7, $v4, $v20[0]                  ; NY * extrudeLen
+    vadd  $v7, $v7, $v20[2]                  ; + bendY (gravity droop or steady wind dip)
+    vmulf $v16, $v15, $v20[6]                ; |wave| * waveDipY
+    vsub  $v7, $v7, $v16                     ; - blade-arc Y dip
+    vadd  $v7, $v7, $v1                      ; Y = Y0 + dY
+
+    vmulf $v8, $v5, $v20[0]                  ; NZ * extrudeLen
+    vmacf $v8, $v14, $v20[5]                 ; + wave * waveAmpZ
+    vadd  $v8, $v8, $v20[3]                  ; + bendZ
+    vadd  $v8, $v8, $v2                      ; Z = Z0 + dZ
+
+    ; ---- 2. Squared Half-Lambert Lighting + Cubic Backlit Fresnel Rim + Wind Crest Shimmer ----
+    ; ndotl = N . L (Q15: [-32768..+32767])
+    vmulf $v9, $v3, $v21[0]
+    vmacf $v9, $v4, $v21[1]
+    vmacf $v9, $v5, $v21[2]
+    ; Half-Lambert: hl = (ndotl * 0.5 + 0.5)^2  (soft, lush, velvety shading!)
+    vmulf $v9, $v9, $v23[6]                  ; ndotl * 0.5
+    vadd  $v9, $v9, $v23[6]                  ; + 0.5 (16384) -> [0..32767]
+    vge   $v9, $v9, $v29
+    vmulf $v9, $v9, $v9                      ; hl^2 in [0..32767]
+
+    ; Backlit Fresnel Rim: rim = (1 - max(0, N . V))^3
+    vmulf $v10, $v3, $v21[4]
+    vmacf $v10, $v4, $v21[5]
+    vmacf $v10, $v5, $v21[6]
+    vge   $v10, $v10, $v29                   ; max(0, N.V)
+    vsub  $v10, $v23[7], $v10                ; 1 - N.V
+    vmulf $v11, $v10, $v10                   ; rim^2
+    vmulf $v10, $v11, $v10                   ; rim^3 in [0..32767]
+
+    ; Wind crest shimmer: shim = max(0, wave) * waveShimmer (warm sunlit wave crests!)
+    vge   $v15, $v14, $v29
+    vmulf $v15, $v15, $v22[3]                ; shimmer scalar in [0..waveShimmer]
+
+    ; Combine RGB = clamp(base + hl*sun + rim^3*rimRGB + shimmer, 0..255)
+    vmulf $v16, $v9, $v22[4]                 ; hl * sunR
+    vmacf $v16, $v10, $v23[0]                ; + rim^3 * rimR
+    vadd  $v16, $v16, $v22[0]                ; + baseR
+    vadd  $v16, $v16, $v15                   ; + warm golden wave shimmer
+    vge   $v16, $v16, $v29
+    vlt   $v16, $v16, $v23[5]
+
+    vmulf $v17, $v9, $v22[5]                 ; hl * sunG
+    vmacf $v17, $v10, $v23[1]                ; + rim^3 * rimG
+    vadd  $v17, $v17, $v22[1]                ; + baseG
+    vadd  $v17, $v17, $v15                   ; + sunlit green-gold shimmer
+    vge   $v17, $v17, $v29
+    vlt   $v17, $v17, $v23[5]
+
+    vmulf $v18, $v9, $v22[6]                 ; hl * sunB
+    vmacf $v18, $v10, $v23[2]                ; + rim^3 * rimB
+    vadd  $v18, $v18, $v22[2]                ; + baseB
+    vge   $v18, $v18, $v29
+    vlt   $v18, $v18, $v23[5]
+
+    ; Store XYZ (48 B) and RGB (48 B) and DMA out to LPMM v4 group
+    sqv $v6[0],  688(fp)
+    sqv $v7[0],  704(fp)
+    sqv $v8[0],  720(fp)
+    sqv $v16[0], 736(fp)
+    sqv $v17[0], 752(fp)
+    sqv $v18[0], 768(fp)
+
+    addiu k0, fp, 688
+    addu k1, s1, zero
+    jal rspqk_dma_out
+    addiu v0, zero, 47
+
+    addiu k0, fp, 736
+    addiu k1, s1, 96
+    jal rspqk_dma_out
+    addiu v0, zero, 47
+
+    addiu s0, s0, 96
+    addiu s1, s1, 192
+    addiu s2, s2, -1
+    bne s2, zero, sfe_gloop
+    nop
+
+sfe_done:
+    lw ra, 800(fp)
+    lw s0, 804(fp)
+    lw s1, 808(fp)
+    lw s2, 812(fp)
+    lw s3, 816(fp)
+    lw s4, 820(fp)
+    lw s5, 824(fp)
+    lw s6, 828(fp)
+    lw s7, 832(fp)
+    jr ra
+    nop
+  EndASM
+EndProcedure
