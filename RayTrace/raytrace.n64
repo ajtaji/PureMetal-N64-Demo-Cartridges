@@ -1,0 +1,2 @@
+; raytrace.n64 - PureMetal tech demo: full-screen multi-bounce RSP ray tracing (rt_main.n64): the cartridge
+XIncludeFile "rt_main.n64"

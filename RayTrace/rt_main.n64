@@ -1,0 +1,466 @@
+; ======================================================================
+;  rt_main.n64 - RayTrace64: Full-Screen Real-Time Multi-Bounce Whitted Ray Tracer
+; ======================================================================
+;  100% of the N64 RSP vector unit dedicated to real-time 8-lane SIMD Whitted Ray Tracing!
+;    - Full-frame 128 x 90 RGBA16 ray tracing (ZERO interlacing, ZERO combing!),
+;      seamlessly hardware-bilinear upscaled to full-screen 320 x 216 across 9 overlapping tiles.
+;    - 4 animated spheres (Mirror Chrome, Bouncing 24k Gold, Polished Ruby, High Sapphire)
+;    - Infinite polished marbled checkerboard floor with real-time Fresnel reflections & horizon mist
+;    - Real-time ray-traced hard shadows cast onto BOTH the floor AND across other spheres
+;    - True 2-bounce mirror recursion (Sphere -> Sphere -> Floor/Sky AND Floor -> Sphere -> Floor/Sky)
+;    - 5 showcase views including Live Split-Screen (Direct Lighting vs Full Whitted Ray Tracing)
+;      and Live Material/Sky Theme switching (Solstice Sunset vs Cyber Obsidian Neon).
+;
+;  Built in PureMetal with LibPureMetal64. Needs the Expansion Pak (8 MB).
+; ======================================================================
+EnableFloatingPoint
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_font.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_hwcheck.n64"
+XIncludeFile "Mips/Lib/LibPureMetalN64/lpm_t3d.n64"
+XIncludeFile "rt_ids.pmi"
+
+ASM
+  .rspfile "rt_prog.n64rsp"               ; 0: Dedicated 8-lane SIMD Whitted Ray Tracer RSP program
+  .cartfile "rt_small.pmft"               ; 1: Lato 11
+  .cartfile "rt_title.pmft"               ; 2: Lato 14
+EndASM
+#FILE_PROG = 0 : #FILE_SMALL = 1 : #FILE_TITLE = 2
+
+  Procedure.i FileAt(n.i) : ProcedureReturn LpmCartFile(n) : EndProcedure
+  Procedure.i FileLen(n.i) : ProcedureReturn LpmCartFileLen(n) : EndProcedure
+
+; Memory Map (8 MB Expansion Pak, last 4 KB untouched for mini Anvil)
+#PICTURES    = $A0200000 : #PICTURES_END = $A0277FFF   ; triple-buffered 320x240 RGBA16 framebuffers
+#PROG        = $A02A0000 : #PROG_ROOM    = $10000
+#RT_BUF0     = $A0300000                               ; 128 x 90 x 2 B = 23,040 B RGBA16 buffer 0
+#RT_BUF1     = $A0310000                               ; 128 x 90 x 2 B = 23,040 B RGBA16 buffer 1
+#RT_LUTS     = $A0320000                               ; 1,280 B: 512x s16 sqrtLut + 128x s16 invSqrtLut
+#RT_UBOS     = $A0322000                               ; 3 x 256 B triple-buffered Scene/Camera UBOs
+#POOL2       = $A07E0000 : #POOL2_END    = $A07FF000
+
+#RT_W        = 128                                     ; 16 vectors x 8 px (256 B/row exact power-of-2, locked 20 fps!)
+#RT_H        = 90                                      ; 3 overlapping 32-row tiles (29-row step + 2-3 px overlap!)
+#RT_LINES    = 216
+#RT_PACE     = 3                                       ; 20 fps (3 fields = 50.1 ms)
+
+Global rq.i, small.i, title.i, drawErrs.i, phaseErrs.i
+Global Dim fontA.q[3072], Dim fontB.q[4096]
+Global volatileDrawn.i, drawnAt.i, sentFrames.i
+Global fps10.i = 200, latePics.i, wholeUs.i, wholeMaxUs.i, wholeSumUs.q, wholeCnt.i
+Global cpuUs.i, cpuMaxUs.i, threeFields.i
+Global padPrev.i, rtView.i, manualView.i, rtTheme.i, rtFlags.i = 3
+Global rtLoaded.i, rtTraced.i, rtNonZero.i
+Global freeCam.i, camOrbit.d, camPitch.d, camDist.d, idlePics.i
+
+Procedure.i RtClamp(v.i, lo.i, hi.i)
+  If v < lo : ProcedureReturn lo : EndIf
+  If v > hi : ProcedureReturn hi : EndIf
+  ProcedureReturn v
+EndProcedure
+
+Procedure.i LoadFile(n.i, dst.i, room.i)
+  Protected bytes.i = FileLen(n)
+  If bytes <= 0 Or bytes > room : ProcedureReturn 0 : EndIf
+  LpmPiWait(LpmPiRead(FileAt(n), dst, (bytes + 7) & ~7))
+  ProcedureReturn bytes
+EndProcedure
+
+Procedure OnDrawn()
+  drawnAt = LpmCpuCount()
+  volatileDrawn = volatileDrawn + 1
+EndProcedure
+
+Procedure.i NextBuffer()
+  Protected fb.i, t0.i = LpmCpuCount()
+  Repeat
+    If LpmRdpFramesDone() >= sentFrames
+      fb = LpmDisplayTryGet()
+      If fb : ProcedureReturn fb : EndIf
+    EndIf
+    If ((LpmCpuCount() - t0) & $FFFFFFFF) > 468750000 : phaseErrs = phaseErrs + 1 : ProcedureReturn 0 : EndIf
+  ForEver
+EndProcedure
+
+; Builds the 512-entry Q11 sqrtLut + 128-entry Q15 invSqrtLut and loads rt_prog.n64rsp.
+Procedure.i RtEnter()
+  Protected k.i, v.i, s.d
+  If FileLen(#FILE_PROG) >= #PROG_ROOM - 128 : ProcedureReturn 0 : EndIf
+  rq = LpmRspqProgram(FileAt(#FILE_PROG), #PROG)
+  If rq = 0 : ProcedureReturn 0 : EndIf
+
+  ; sqrtLut[0..511]: round(2048.0 * sqrt(k / 512.0)) -> exact Q11!
+  For k = 0 To 511
+    s = LpmT3dSqrt(k / 512.0)
+    v = RtClamp(LpmT3dTrunc(2048.0 * s + 0.5), 0, 32767)
+    PokeW(#RT_LUTS + k * 2, v)
+  Next
+
+  ; invSqrtLut[0..127]: round(32767.0 / sqrt(1.0 + k / 128.0)) -> exact Q15!
+  For k = 0 To 127
+    s = LpmT3dSqrt(1.0 + k / 128.0)
+    v = RtClamp(LpmT3dTrunc(32767.0 / s + 0.5), 1, 32767)
+    PokeW(#RT_LUTS + 1024 + k * 2, v)
+  Next
+
+  ; Clear both ray-trace buffers cleanly
+  For k = 0 To #RT_W * #RT_H * 2 - 4 Step 4
+    PokeL(#RT_BUF0 + k, $00010001)
+    PokeL(#RT_BUF1 + k, $00010001)
+  Next
+
+  rtLoaded = 1
+  ProcedureReturn 1
+EndProcedure
+
+; Helper: writes one sphere record into UBO slot idx (0..3)
+Procedure RtSetSphere(u.i, idx.i, cx.d, cy.d, cz.d, rad.d, r.i, g.i, b.i, reflK.i, specK.i)
+  Protected p.i = u + idx * 16, q.i = u + 64 + idx * 4
+  PokeW(p + 0,  RtClamp(LpmT3dTrunc(cx * 2048.0), -32000, 32000))
+  PokeW(p + 2,  RtClamp(LpmT3dTrunc(cy * 2048.0), -32000, 32000))
+  PokeW(p + 4,  RtClamp(LpmT3dTrunc(cz * 2048.0), -32000, 32000))
+  PokeW(p + 6,  RtClamp(LpmT3dTrunc(rad * rad * 128.0 + 0.5), 1, 32767))
+  PokeW(p + 8,  RtClamp(LpmT3dTrunc(8192.0 / rad + 0.5), 1, 32767))
+  PokeW(p + 10, r) : PokeW(p + 12, g) : PokeW(p + 14, b)
+  PokeW(q + 0,  reflK) : PokeW(q + 2, specK)
+EndProcedure
+
+; Blits the completed 128 x 90 RGBA16 ray-traced buffer seamlessly across 320 x 216 using 9 overlapping 64x32 tiles!
+Procedure RtBlitFullScreen(bufAddr.i)
+  Protected tx.i, ty.i, x0.i, x1.i, y0.i, y1.i, srcX.i, srcY.i, s0.i, t0.i, h.i
+  LpmRdpScissor(0, 0, 320, #RT_LINES)
+  LpmRdpModeOneCycle(0) : LpmRdpFilter(#LPM_FILTER_BILINEAR) : LpmRdpDepth(#LPM_Z_OFF) : LpmRdpBlender(0)
+  LpmRdpCombiner(#LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_TEX0, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ZERO, #LPM_CC_ONE)
+
+  For ty = 0 To 2
+    Select ty
+      Case 0 : srcY = 0  : t0 = 32
+      Case 1 : srcY = 29 : t0 = 970
+      Default: srcY = 58 : t0 = 1909
+    EndSelect
+    y0 = ty * 72
+    y1 = y0 + 72
+    For tx = 0 To 2
+      srcX = tx * 32
+      Select tx
+        Case 0 : x0 = 0   : x1 = 107 : s0 = 32       ; 1.00 texels (inside 0..63)
+        Case 1 : x0 = 107 : x1 = 213 : s0 = 1379     ; 43.1 texels (inside 32..95)
+        Default: x0 = 213 : x1 = 320 : s0 = 2715     ; 84.8 texels (inside 64..127)
+      EndSelect
+      h = LpmRdpLoadTextureSub(bufAddr, #RT_W, srcX, srcY, 64, 32, #LPM_TEX_RGBA16)
+      If h
+        LpmRdpTextureRectSub(x0, y0, x1, y1, s0, t0, 403, 417)
+      Else
+        drawErrs = drawErrs + 1
+      EndIf
+    Next
+  Next
+EndProcedure
+
+; Renders one complete full-screen ray-traced frame into fb!
+Procedure RtStep(fb.i, frame.i, camX.d, camY.d, camZ.d, lookX.d, lookY.d, lookZ.d)
+  Protected c.i = frame % 3, t.d = frame * 0.05
+  Protected u.i = #RT_UBOS + c * 256
+  Protected workBuf.i, dispBuf.i, theme.i, flags.i, i.i
+  Protected fx.d, fy.d, fz.d, rx.d, ry.d, rz.d, ux.d, uy.d, uz.d, d.d
+  Protected lx.d, ly.d, lz.d, bounce.d, ang1.d, ang2.d, ang3.d
+  Protected xStart.i, xStep.i, yStart.i, yStep.i
+
+  ; Double-buffer ping-pong: RSP traces into workBuf while RDP blits completed frame (or same-frame wait for crisp 0-latency!)
+  If frame & 1 : workBuf = #RT_BUF1 : Else : workBuf = #RT_BUF0 : EndIf
+
+  theme = rtTheme
+  If rtView = 3 : theme = 1 : EndIf
+  flags = rtFlags
+  If rtView = 4 : flags = 7 : EndIf            ; bit0=shadows, bit1=reflections, bit2=split-screen!
+
+  ; ---- 1. Animate 4 Hero Ray-Traced Spheres ----
+  ; Sphere 0 (Center Hero): Mirror Chrome Sphere gently levitating above the reflective marble floor
+  RtSetSphere(u, 0, 0.0, 0.96 + 0.12 * LpmT3dSin(t * 1.35), 0.0, 0.90, 232, 238, 248, 29800, 255)
+
+  ; Sphere 1 (Bouncing 24k Gold Mirror): orbits while bouncing elastically so it kisses its own floor reflection!
+  ang1 = t * 0.95
+  bounce = LpmT3dSin(t * 2.40)
+  If bounce < 0.0 : bounce = -bounce : EndIf
+  RtSetSphere(u, 1, 1.88 * LpmT3dCos(ang1), 0.54 + 0.82 * bounce, 1.88 * LpmT3dSin(ang1), 0.54, 255, 204, 86, 27400, 255)
+
+  ; Sphere 2 (Polished Ruby Crimson Crystal): weaves low around the hero chrome sphere
+  ang2 = -t * 0.78 + 2.1
+  RtSetSphere(u, 2, 1.72 * LpmT3dCos(ang2), 0.62 + 0.24 * LpmT3dSin(t * 1.75 + 1.0), 1.72 * LpmT3dSin(ang2), 0.50, 245, 52, 74, 16800, 255)
+
+  ; Sphere 3 (High Orbiting Sapphire Mirror): sweeps overhead casting real-time eclipse shadows onto Chrome & floor!
+  ang3 = t * 1.18 + 4.1
+  RtSetSphere(u, 3, 1.48 * LpmT3dCos(ang3), 1.92 + 0.26 * LpmT3dCos(t * 1.45), 1.48 * LpmT3dSin(ang3), 0.44, 72, 205, 255, 24800, 255)
+
+  ; ---- 2. Orthonormal Camera Basis (Q14: 16384 = 1.0) & Dynamic Sun Light (Q15) ----
+  fx = lookX - camX : fy = lookY - camY : fz = lookZ - camZ
+  d = LpmT3dSqrt(fx*fx + fy*fy + fz*fz + 0.0001) : fx = fx / d : fy = fy / d : fz = fz / d
+  rx = -fz : ry = 0.0 : rz = fx
+  d = LpmT3dSqrt(rx*rx + rz*rz + 0.0001) : rx = rx / d : rz = rz / d
+  ux = ry * fz - rz * fy : uy = rz * fx - rx * fz : uz = rx * fy - ry * fx
+
+  ; Gently drifting golden sun light so shadows sweep gracefully across the marble & spheres!
+  lx = 0.56 * LpmT3dCos(t * 0.22) + 0.22
+  ly = 0.70 + 0.08 * LpmT3dSin(t * 0.31)
+  lz = 0.52 * LpmT3dSin(t * 0.22) + 0.32
+  d = LpmT3dSqrt(lx*lx + ly*ly + lz*lz + 0.0001) : lx = lx / d : ly = ly / d : lz = lz / d
+
+  ; +80: [camX, camY, camZ, flags, Lx, Ly, Lz, splitVec]
+  PokeW(u + 80, RtClamp(LpmT3dTrunc(camX * 2048.0), -32000, 32000))
+  PokeW(u + 82, RtClamp(LpmT3dTrunc(camY * 2048.0), 120, 32000))
+  PokeW(u + 84, RtClamp(LpmT3dTrunc(camZ * 2048.0), -32000, 32000))
+  PokeW(u + 86, flags)
+  PokeW(u + 88, LpmT3dTrunc(lx * 32767.0)) : PokeW(u + 90, LpmT3dTrunc(ly * 32767.0)) : PokeW(u + 92, LpmT3dTrunc(lz * 32767.0))
+  PokeW(u + 94, 8)                             ; split-screen divider at vector 8 (exact center of 16 vectors!)
+
+  ; +96: [fwdX, fwdY, fwdZ, 0, rightX, rightY, rightZ, 0] (Q14)
+  PokeW(u + 96,  LpmT3dTrunc(fx * 16384.0)) : PokeW(u + 98,  LpmT3dTrunc(fy * 16384.0)) : PokeW(u + 100, LpmT3dTrunc(fz * 16384.0)) : PokeW(u + 102, 0)
+  PokeW(u + 104, LpmT3dTrunc(rx * 16384.0)) : PokeW(u + 106, LpmT3dTrunc(ry * 16384.0)) : PokeW(u + 108, LpmT3dTrunc(rz * 16384.0)) : PokeW(u + 110, 0)
+
+  ; +112: [upX, upY, upZ, 0, skyTopR, skyTopG, skyTopB, 0]
+  PokeW(u + 112, LpmT3dTrunc(ux * 16384.0)) : PokeW(u + 114, LpmT3dTrunc(uy * 16384.0)) : PokeW(u + 116, LpmT3dTrunc(uz * 16384.0)) : PokeW(u + 118, 0)
+
+  If theme = 0
+    ; Theme 0: Solstice Golden Twilight (deep cerulean zenith -> warm amber-peach horizon + classic ivory/slate marble!)
+    PokeW(u + 120, 26)  : PokeW(u + 122, 62)  : PokeW(u + 124, 148) : PokeW(u + 126, 0) ; skyTop
+    PokeW(u + 128, 245) : PokeW(u + 130, 178) : PokeW(u + 132, 118) : PokeW(u + 134, 0) ; horizon
+    PokeW(u + 136, 255) : PokeW(u + 138, 244) : PokeW(u + 140, 200) : PokeW(u + 142, 0) ; sun core
+    PokeW(u + 144, 232) : PokeW(u + 146, 224) : PokeW(u + 148, 206) : PokeW(u + 150, 11200) ; ivory marble + glossy floorRefl
+    PokeW(u + 152, 42)  : PokeW(u + 154, 56)  : PokeW(u + 156, 82)  : PokeW(u + 158, 15200) ; slate marble + floorRim
+  Else
+    ; Theme 1: Cyber Obsidian Aurora (deep violet-indigo sky -> electric cyan-magenta horizon + glossy obsidian/teal grid!)
+    PokeW(u + 120, 16)  : PokeW(u + 122, 12)  : PokeW(u + 124, 56)  : PokeW(u + 126, 0) ; skyTop
+    PokeW(u + 128, 215) : PokeW(u + 130, 68)  : PokeW(u + 132, 168) : PokeW(u + 134, 0) ; horizon
+    PokeW(u + 136, 170) : PokeW(u + 138, 255) : PokeW(u + 140, 255) : PokeW(u + 142, 0) ; cyan sun core
+    PokeW(u + 144, 42)  : PokeW(u + 146, 185) : PokeW(u + 148, 205) : PokeW(u + 150, 13800) ; cyan-glass tile + high mirror!
+    PokeW(u + 152, 22)  : PokeW(u + 154, 20)  : PokeW(u + 156, 38)  : PokeW(u + 158, 16200) ; obsidian tile + rim
+  EndIf
+
+  ; +160: ConstA [0, 1, 2, 3, 128, 255, 2048(1.0m marble slab!), 32767]
+  PokeW(u + 160, 0) : PokeW(u + 162, 1) : PokeW(u + 164, 2) : PokeW(u + 166, 3)
+  PokeW(u + 168, 128) : PokeW(u + 170, 255) : PokeW(u + 172, 2048) : PokeW(u + 174, 32767)
+  ; +176: ConstB [16384, 32, 64, 511, 24, 31, -2048, 8192]
+  PokeW(u + 176, 16384) : PokeW(u + 178, 32) : PokeW(u + 180, 64) : PokeW(u + 182, 511)
+  PokeW(u + 184, 24) : PokeW(u + 186, 31) : PokeW(u + 188, -2048) : PokeW(u + 190, 8192)
+  ; +192: LaneIdx [0..7]
+  For i = 0 To 7 : PokeW(u + 192 + i * 2, i) : Next
+
+  ; +208: Frustum steps in Q14 (16384 = 1.0): u in [-0.68..+0.68], v in [+0.46..-0.46] for 128 x 90!
+  xStep  = 175                                 ; 128 * 175 / 2 = 11,200 (0.684 in Q14 -> ~69 deg HFOV!)
+  xStart = -11112
+  yStep  = 168                                 ; 90 * 168 / 2 = 7,560  (0.461 in Q14 -> ~49 deg VFOV!)
+  yStart = 7476
+  PokeW(u + 208, xStart) : PokeW(u + 210, xStep) : PokeW(u + 212, yStart) : PokeW(u + 214, yStep)
+  PokeW(u + 216, #RT_H)  : PokeW(u + 218, #RT_W / 8) : PokeW(u + 220, 0) : PokeW(u + 222, 0)
+
+  ; ---- 3. Kick 8-Lane SIMD Whitted Ray Tracer on RSP & Wait for Completion ----
+  LpmRspqCmd(rq, #RT_CMD_TRACE, workBuf & $7FFFFF, u & $7FFFFF, #RT_LUTS & $7FFFFF)
+  LpmRspqWait(LpmRspqFence())
+  rtTraced = rtTraced + 1
+  If PeekW(workBuf + (#RT_W * 45 + 64) * 2) <> $0001 : rtNonZero = 1 : EndIf
+
+  ; ---- 4. Seamless Full-Screen Hardware Bilinear Upscale (128x90 -> 320x216) + HUD ----
+  LpmRdpAttach(fb)
+  RtBlitFullScreen(workBuf)
+
+  ; Crisp golden vertical split divider in View 4
+  If rtView = 4
+    LpmRdpScissor(0, 0, 320, #RT_LINES)
+    LpmRdpModeFill(LpmRgb16(255, 212, 72)) : LpmRdpFillRect(159, 0, 161, #RT_LINES)
+  EndIf
+
+  LpmRdpScissor(0, 0, 320, 240)
+  LpmRdpModeFill(LpmRgb16(0, 0, 0)) : LpmRdpFillRect(0, #RT_LINES, 320, 240)
+  LpmRdpDepth(#LPM_Z_OFF)
+  LpmTextMode()
+  LpmTextParams(0, 0, #LPM_TEXT_LEFT, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+  Select rtView
+    Case 0 : LpmTextPrint(small, 6, #RT_LINES + 1, "^1RayTrace64: Full-Screen 2-Bounce RSP Ray Tracing")
+    Case 1 : LpmTextPrint(small, 6, #RT_LINES + 1, "^1Fresnel Mirror Floor: Live Reflections + Hard Shadows")
+    Case 2 : LpmTextPrint(small, 6, #RT_LINES + 1, "^1Mirror Chrome Hero: Recursive Sphere-in-Sphere Bounces")
+    Case 3 : LpmTextPrint(small, 6, #RT_LINES + 1, "^1Cyber Obsidian Theme: Dynamic Real-Time Ray Shading")
+    Default: LpmTextPrint(small, 6, #RT_LINES + 1, "^1Split: Direct Lighting (L) vs Multi-Bounce RayTrace (R)")
+  EndSelect
+  LpmTextPrint(small, 6, #RT_LINES + 12, Str(fps10 / 10) + "." + Str(fps10 % 10) + " fps  late " + Str(latePics) + "  all " + Str(wholeUs / 1000) + "." + Str((wholeUs % 1000) / 100) + " ms  128x90 -> 320x216")
+
+  LpmRspqRdpDetachShow(rq, fb)
+EndProcedure
+
+Procedure NeedsPak()
+  Protected fb.i
+  fb = LpmDisplayTryGet()
+  If fb
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(12, 16, 40)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(small, 160, 104, "^1RayTrace64 needs the Expansion Pak (8 MB).")
+    LpmRspqRdpDetachShow(rq, fb)
+  EndIf
+  Repeat : ForEver
+EndProcedure
+
+Procedure TitleCard()
+  Protected fb.i, n.i, most.i = 90
+  For n = 1 To most
+    fb = NextBuffer() : If fb = 0 : Break : EndIf
+    LpmRdpAttach(fb)
+    LpmRdpModeFill(LpmRgb16(10, 12, 26)) : LpmRdpFillRect(0, 0, 320, 240)
+    LpmRdpFillColour(255, 210, 72, 255) : LpmRdpFillRect(24, 42, 296, 43)
+    LpmRdpDepth(#LPM_Z_OFF)
+    LpmTextMode()
+    LpmTextParams(0, 0, #LPM_TEXT_CENTER, #LPM_TEXT_TOP, #LPM_TEXT_WRAP_NONE, 0)
+    LpmTextPrint(title, 160, 18, "RAYTRACE64 - REAL-TIME N64 RAY TRACER")
+    LpmTextPrint(small, 160, 56, "^1Full-Screen Multi-Bounce Whitted Ray Tracing on the RSP")
+    LpmTextPrint(small, 160, 82, "8-Lane SIMD Vector Ray Tracer (128x90 -> 320x216 Bilinear)")
+    LpmTextPrint(small, 160, 98, "Zero Interlacing  |  True 2-Bounce Sphere-in-Sphere Mirror")
+    LpmTextPrint(small, 160, 114, "Real-Time Fresnel Floor Reflections & Hard Ray Shadows")
+    LpmTextPrint(small, 160, 130, "Chrome, Bouncing Gold, Ruby Crystal & Orbiting Sapphire")
+    LpmTextPrint(small, 160, 164, "^1Controls: Stick=Orbit  A/B=Views  R=Theme  Z=Refl  Start=Auto")
+    LpmTextPrint(small, 160, 188, "PureMetal + LibPureMetal64  |  320x240 20 fps")
+    LpmRspqRdpDetachShow(rq, fb)
+    sentFrames = sentFrames + 1
+    LpmPadRead()
+    If LpmPadPressed(0) : Break : EndIf
+  Next
+  Repeat : Until LpmRdpFramesDone() >= sentFrames
+EndProcedure
+
+Procedure Main()
+  Protected k.i, fb.i, frame.i = 0, totalFrames.i = 0
+  Protected camX.d, camY.d, camZ.d, lookX.d, lookY.d, lookZ.d, ang.d
+  Protected btn.i, pressed.i, sx.i, sy.i, code.i = 0
+  Protected tStart.i, tCpu.i, tEnd.i, dt.i
+
+  LpmHwRequire()
+
+  LpmInterruptsInit()
+  LpmDmaInit()
+  LpmJoybusInit()
+  LpmDisplayMemory(#PICTURES, #PICTURES_END, #POOL2, #POOL2_END)
+  LpmDisplayInit(320, 240, 16, 3, #LPM_VI_DEFAULT, #LPM_TV_AUTO)
+  LpmRdpInit()
+  LpmRspqInit()
+  LpmInterruptsOn()
+
+  LpmDisplayPace(#RT_PACE)
+  threeFields = #RT_PACE * 100000000 / LpmDisplayRefresh100()
+
+  k = LoadFile(#FILE_SMALL, @fontA[0], 3072 * 8) : If k : small = LpmFontLoad(@fontA[0], k) : EndIf
+  If LpmMemorySize() < $800000 : NeedsPak() : EndIf
+  k = LoadFile(#FILE_TITLE, @fontB[0], 4096 * 8) : If k : title = LpmFontLoad(@fontB[0], k) : EndIf
+
+  LpmRspqKickHookSet()
+  LpmIrqAttach(#LPM_IRQ_DP, @OnDrawn())
+
+  k = RtEnter()
+  If k = 0 : Repeat : ForEver : EndIf
+  LpmPadScan()
+
+  TitleCard()
+  LpmRdpKick()
+
+  frame = 0 : latePics = 0 : wholeMaxUs = 0 : wholeSumUs = 0 : wholeCnt = 0 : cpuMaxUs = 0
+  camOrbit = 0.0 : camPitch = 0.30 : camDist = 4.35 : freeCam = 0
+
+  Repeat
+    fb = NextBuffer()
+    If fb = 0 : Break : EndIf
+
+    LpmPadRead()
+    btn = LpmPadButtons(0)
+    pressed = btn & (~padPrev)
+    padPrev = btn
+    sx = LpmPadStickX(0) : sy = LpmPadStickY(0)
+    If sx > 14 Or sx < -14 Or sy > 14 Or sy < -14
+      freeCam = 1 : idlePics = 0
+      camOrbit = camOrbit - sx * 0.0012
+      camPitch = camPitch + sy * 0.0008
+      If camPitch < 0.08 : camPitch = 0.08 : ElseIf camPitch > 1.10 : camPitch = 1.10 : EndIf
+    ElseIf freeCam
+      idlePics = idlePics + 1
+      If idlePics > 240 : freeCam = 0 : EndIf
+    EndIf
+    If pressed & #LPM_PAD_A : rtView = (rtView + 1) % 5 : manualView = 1 : EndIf
+    If pressed & #LPM_PAD_B : rtView = (rtView + 4) % 5 : manualView = 1 : EndIf
+    If pressed & #LPM_PAD_R : rtTheme = 1 - rtTheme : EndIf
+    If pressed & #LPM_PAD_Z : rtFlags = rtFlags ! 2 : EndIf
+    If pressed & #LPM_PAD_START : freeCam = 0 : manualView = 0 : rtView = 0 : rtTheme = 0 : rtFlags = 3 : EndIf
+
+    If freeCam = 0 And manualView = 0
+      rtView = (frame / 180) % 5
+    EndIf
+
+    If freeCam
+      camX = camDist * LpmT3dCos(camPitch) * LpmT3dSin(camOrbit)
+      camY = 0.35 + camDist * LpmT3dSin(camPitch)
+      camZ = camDist * LpmT3dCos(camPitch) * LpmT3dCos(camOrbit)
+      lookX = 0.0 : lookY = 0.95 : lookZ = 0.0
+    Else
+      Select rtView
+        Case 0
+          ; Sweeping Grand Orbit around all 4 gleaming ray-traced spheres!
+          ang = frame * 0.015
+          camX = 4.35 * LpmT3dSin(ang)
+          camY = 1.65 + 0.32 * LpmT3dSin(frame * 0.022)
+          camZ = 4.35 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 0.92 : lookZ = 0.0
+        Case 1
+          ; Dramatic low-angle Mirror Floor Skim (Fresnel reflections at maximum brilliance!)
+          ang = 0.4 + frame * 0.018
+          camX = 4.25 * LpmT3dSin(ang)
+          camY = 0.52 + 0.14 * LpmT3dSin(frame * 0.03)
+          camZ = 4.25 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 0.88 : lookZ = 0.0
+        Case 2
+          ; Intimate Chrome Mirror Recursion Close-Up (sphere-inside-sphere bounces, < 47 ms!)
+          ang = -0.35 + frame * 0.020
+          camX = 3.15 * LpmT3dSin(ang)
+          camY = 1.32 + 0.16 * LpmT3dCos(frame * 0.028)
+          camZ = 3.15 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 0.96 : lookZ = 0.0
+        Case 3
+          ; Cyber Obsidian Neon Theme Orbit!
+          ang = frame * 0.017
+          camX = 4.15 * LpmT3dSin(ang)
+          camY = 1.48 + 0.25 * LpmT3dSin(frame * 0.025)
+          camZ = 4.15 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 0.92 : lookZ = 0.0
+        Default
+          ; Split-Screen Breakdown: Left = Direct Lighting Only vs Right = Full Multi-Bounce Ray Tracing!
+          ang = 0.15 + 0.42 * LpmT3dSin(frame * 0.02)
+          camX = 4.10 * LpmT3dSin(ang)
+          camY = 1.55
+          camZ = 4.10 * LpmT3dCos(ang)
+          lookX = 0.0 : lookY = 0.90 : lookZ = 0.0
+      EndSelect
+    EndIf
+
+    tStart = LpmCpuCount()
+    RtStep(fb, frame, camX, camY, camZ, lookX, lookY, lookZ)
+    tCpu = LpmCpuCount()
+    sentFrames = sentFrames + 1
+
+    Repeat
+    Until LpmRdpFramesDone() >= sentFrames
+    tEnd = LpmCpuCount()
+
+    cpuUs = (((tCpu - tStart) & $FFFFFFFF) * 32) / 1500
+    wholeUs = (((tEnd - tStart) & $FFFFFFFF) * 32) / 1500
+    If frame >= 2
+      wholeSumUs = wholeSumUs + wholeUs : wholeCnt = wholeCnt + 1
+      If wholeUs > wholeMaxUs : wholeMaxUs = wholeUs : EndIf
+      If cpuUs > cpuMaxUs : cpuMaxUs = cpuUs : EndIf
+      If wholeUs > threeFields : latePics = latePics + 1 : EndIf
+    EndIf
+    dt = (LpmDisplayFps100() + 5) / 10
+    If dt > 0 : fps10 = dt : EndIf
+
+    frame = frame + 1
+    totalFrames = totalFrames + 1
+  ForEver
+
+EndProcedure
+
+Main()

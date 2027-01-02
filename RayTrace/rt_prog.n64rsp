@@ -1,0 +1,45 @@
+; ======================================================================
+;  rt_prog.n64rsp - Dedicated Full-Screen Multi-Bounce Ray Tracer RSP Program
+; ======================================================================
+;  No lpm_t3d included: 3,072 bytes of IMEM (768 instructions) and 2,560 bytes
+;  of scratch DMEM are dedicated 100% to our 8-lane SIMD Whitted Ray Tracer!
+; ======================================================================
+#RSP_SEGMENT_BASE = 952
+XIncludeFile "rt_ids.pmi"
+XIncludeFile "Mips/Lib/LibPureMetalN64/rspq_program.n64rsp"
+#LPM_SEG_PROGRAM = (1 << #RT_SEG_TRACE)
+XIncludeFile "rt_rsp.n64rsp"
+
+ProcedureNaked RspqCommand()
+  ASM
+    addiu t1, a0, -32
+    sltiu t0, t1, 16
+    beq t0, zero, rt_back
+    andi t0, t1, 15                          ; (delay slot)
+    beq t0, zero, rt_stamp
+    nop
+    addiu sp, sp, -16
+    sw ra, 0(sp)
+    jal rspqsegment
+    addu a0, t0, zero                        ; (delay slot)
+    lw ra, 0(sp)
+    beq a0, zero, rt_back
+    addiu sp, sp, 16                         ; (delay slot)
+    j rttrace                                ; active segment at IMEM 1024
+    nop
+rt_stamp:
+    lw k1, global_rspqarg+0(zero)
+    mfc0 a0, $12                             ; DPC_CLOCK
+    mfc0 a1, $9                              ; DPC_END
+    sw a0, global_rspqarg+0(zero)
+    sw a1, global_rspqarg+4(zero)
+    addiu k0, zero, global_rspqarg+0
+    j rspqk_dma_out
+    addiu v0, zero, 7                        ; (delay slot)
+rt_back:
+    jr ra
+    nop
+  EndASM
+EndProcedure
+
+LpmRspqKernel()

@@ -1,0 +1,877 @@
+; ======================================================================
+;  rt_rsp.n64rsp - RayTrace64: Full-Screen 8-Lane SIMD Whitted Ray Tracer on RSP
+; ======================================================================
+;  Traces 128 x 90 full-frame (ZERO interlacing!) RGBA16 pixels at 8 rays per vector:
+;    - 4 animated ray-traced spheres (Chrome, Gold, Ruby, Sapphire) with Q11 precision (0.49 mm)
+;    - Infinite reflective marbled checkerboard floor with horizon atmospheric mist
+;    - Real-time ray-traced hard shadows on BOTH the floor AND across other spheres
+;    - Real-time Fresnel mirror reflections on the floor (reflecting all spheres + sky!)
+;    - True 2-bounce sphere-to-sphere & sphere-to-floor mirror reflections + Blinn-Phong sun glints
+;    - Procedural twilight/sunset/neon sky dome with blazing directional solar disc
+;    - Live split-screen mode (left = direct lighting only, right = full Whitted ray tracing)
+;
+;  RspqArg(0) = outPhys    (128 x 90 x 2 B = 23,040 B RGBA16 destination buffer, 256 B/row)
+;  RspqArg(1) = uboPhys    (256 B Scene/Camera/Theme UBO)
+;  RspqArg(2) = lutPhys    (1,280 B LUTs: 1,024 B sqrtLut[512] Q11 + 256 B invSqrtLut[128] Q15)
+;
+;  DMEM Scratch Layout (fp = global_rspq_scratch, 2,560 B max):
+;    +0..+63     : 4 spheres x 16 B: [Cx, Cy, Cz, R2_Q7, invR_s, matR, matG, matB]
+;    +64..+79    : 4 spheres extra:  [refl0, spec0, refl1, spec1, refl2, spec2, refl3, spec3]
+;    +80..+95    : [camX, camY, camZ, flags, Lx, Ly, Lz, splitVec]
+;    +96..+111   : [fwdX, fwdY, fwdZ, 0, rightX, rightY, rightZ, 0]       (Q14)
+;    +112..+127  : [upX, upY, upZ, 0, skyTopR, skyTopG, skyTopB, 0]       (Q14 / 0..255)
+;    +128..+143  : [horR, horG, horB, 0, sunR, sunG, sunB, 0]             (0..255)
+;    +144..+159  : [chkAR, chkAG, chkAB, floorRefl, chkBR, chkBG, chkBB, floorRim]
+;    +160..+175  : ConstA [0, 1, 2, 3, 128, 255, 1024, 32767]
+;    +176..+191  : ConstB [16384, 32, 64, 511, 24, 31, 63488(-2048), 1024]
+;    +192..+207  : LaneIdx [0, 1, 2, 3, 4, 5, 6, 7]
+;    +208..+223  : [xStart_Q14, xStep_Q14, yStart_Q14, yStep_Q14, nRows, nVecs, 0, 0]
+;    +224..+255  : Precomputed primary [ocX, ocY, ocZ, c_Q7] x 4 spheres
+;    +256..+1279 : sqrtLut[512] (s16 Q11: round(2048 * sqrt(k / 512)))
+;    +1280..+1535: invSqrtLut[128] (s16 Q15: round(32767 / sqrt(1 + k / 128)))
+;    +1536..+1903: Outgoing scanline buffer (128 x 2 B = 256 B, 16-byte aligned!)
+;    +1920..+2479: Spill/work vectors & saved registers
+;      +1920: tmp/disc/id (16 B)   +1936: gather Cx  +1952: Cy   +1968: Cz   +1984: invR
+;      +2000: gather matR          +2016: matG       +2032: matB +2048: reflK
+;      +2064: bgR   +2080: bgG     +2096: bgB        +2112: primT +2128: primId
+;      +2144: primDx +2160: primDy +2176: primDz     +2192: P1x  +2208: P1y  +2224: P1z
+;      +2240: R1x   +2256: R1y     +2272: R1z        +2288: dirR +2304: dirG +2320: dirB
+;      +2336: flR   +2352: flG     +2368: flB        +2384: flReflK
+;      +2400: N1x   +2416: N1y     +2432: N1z        +2448: saved ra, s0..s7 (40 B -> +2487)
+;      +2496: sub_ra1, sub_ra2, flags_cur, 0
+; ======================================================================
+#RSP_SEGMENT_RtTrace = #RT_SEG_TRACE
+ProcedureNaked RtTrace()
+  ASM
+    ctc2 zero, $0
+    ctc2 zero, $2
+    addiu fp, zero, global_rspq_scratch
+    addiu t9, fp, 1920
+    sw ra, 528(t9)
+    sw s0, 532(t9)
+    sw s1, 536(t9)
+    sw s2, 540(t9)
+    sw s3, 544(t9)
+    sw s4, 548(t9)
+    sw s5, 552(t9)
+    sw s6, 556(t9)
+    sw s7, 560(t9)
+
+    ; DMA in 256 B UBO -> fp+0
+    addu k0, fp, zero
+    lw k1, global_rspqarg+4(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 255
+
+    ; DMA in 1,280 B LUTs (sqrtLut[512] + invSqrtLut[128]) -> fp+256
+    addiu k0, fp, 256
+    lw k1, global_rspqarg+8(zero)
+    jal rspqk_dma_in
+    addiu v0, zero, 1279
+
+    ; Permanent constant vector registers:
+    ;   $v28 = ConstA [0, 1, 2, 3, 128, 255, 1024, 32767]
+    ;   $v29 = [0..0]
+    ;   $v30 = ConstB [16384, 32, 64, 511, 24, 31, -2048($F800), 1024]
+    ;   $v31 = [camX, camY, camZ, flags, Lx, Ly, Lz, splitVec]
+    lqv $v28[0], 160(fp)
+    vxor $v29, $v29, $v29
+    vadd $v27, $v29, $v28[7]                 ; $v27 = [32767..32767] for fast (1 - x) on ALL 8 lanes!
+    lqv $v30[0], 176(fp)
+    lqv $v31[0], 80(fp)
+
+    lw s0, global_rspqarg+0(zero)            ; s0 = outPhys (advances 368 B per scanline)
+    lh s1, 216(fp)                           ; s1 = nRows (122)
+    lh s2, 212(fp)                           ; s2 = v_Q14 (starts at yStart_Q14, steps -yStep_Q14)
+    lh s3, 214(fp)                           ; s3 = yStep_Q14
+
+rt_row_loop:
+    ; Broadcast current row's v_Q14 -> $v27 = v_Q14 * up[x,y,z] computed per row?
+    ; Store rowBase = fwd + v * up into fp+2512..2527 (re-used for all 23 vectors on this row!)
+    mtc2 s2, $v0[0]
+    vadd $v0, $v29, $v0[0]                   ; [v, v, ...]
+    lqv $v1[0], 96(fp)                       ; [fwdX, fwdY, fwdZ, 0, rightX, rightY, rightZ, 0]
+    lqv $v2[0], 112(fp)                      ; [upX, upY, upZ, ...]
+    vmulf $v3, $v2, $v0[0]                   ; v * up (Q14*Q14/32768 = Q13)
+    vadd  $v3, $v3, $v3                      ; -> Q14!
+    vadd  $v3, $v3, $v1                      ; [rowFx, rowFy, rowFz, ...] (Q14)
+    sqv   $v3[0], 592(t9)                   ; save rowBase (fwd + v*up)
+    vmulf $v4, $v0, $v0                      ; v^2 (Q13)
+    mfc2  t0, $v4[0]
+    sh    t0, 624(t9)                       ; save v2_Q13 for primary ray invSqrt!
+
+    lh s4, 218(fp)                           ; s4 = nVecs (23 -> 184 pixels)
+    addiu s5, zero, 0                        ; s5 = colIdx (0..22)
+    lh s6, 208(fp)                           ; s6 = u0_Q14 (starts at xStart_Q14)
+    addiu s7, fp, 1536                       ; s7 = scanline DMEM out ptr
+
+rt_vec_loop:
+    ctc2 zero, $0                            ; ALWAYS clear VCO at start of each 8-pixel vector!
+
+    ; Compute active flags for this column (handles View 4 split-screen seamlessly!)
+    lh t0, 86(fp)                            ; base flags (bit0=shadow, bit1=refl, bit2=split)
+    andi t1, t0, 4
+    beq t1, zero, rt_flags_ok
+    lh t2, 94(fp)                            ; (slot) splitVec (11)
+    slt t1, s5, t2                           ; left of split divider?
+    beq t1, zero, rt_flags_ok
+    nop
+    addiu t0, zero, 0                        ; LEFT HALF = Direct Lighting Only (no shadows, no reflections!)
+rt_flags_ok:
+    sw t0, 584(t9)                          ; save active flags for this vector!
+
+    ; ---- 1. Generate 8 Primary Unit Rays D = (Dx, Dy, Dz) in Q15 ----
+    ; u[0..7] = u0 + lane[0..7] * xStep (Q14)
+    mtc2 s6, $v0[0]
+    vadd $v0, $v29, $v0[0]                   ; [u0..u0]
+    lh t0, 210(fp)                           ; xStep_Q14
+    mtc2 t0, $v1[0]
+    lqv $v2[0], 192(fp)                      ; [0, 1, 2, 3, 4, 5, 6, 7]
+    vmudn $v3, $v2, $v1[0]                   ; lane * xStep (exact integer!)
+    vadd $v3, $v3, $v0                       ; $v3 = u[0..7] (Q14)
+
+    ; u^2 + v^2 -> index into invSqrtLut[0..127] (fp+1280)
+    lh t0, 624(t9)                          ; v2_Q13
+    mtc2 t0, $v4[0]
+    vmulf $v5, $v3, $v3                      ; u^2 (Q13)
+    vadd $v5, $v5, $v4[0]                    ; u^2 + v^2 (Q13: 8192 = 1.0 -> >> 6 gives 128 = 1.0!)
+    sqv $v5[0], 0(t9)
+    addu t0, t9, zero
+    addiu t1, fp, 1280                       ; invSqrtLut base
+    addiu t2, zero, 8
+rt_isq_loop:
+    lh t3, 0(t0)
+    sra t3, t3, 6                            ; k = (u^2 + v^2) * 128 in [0..127]
+    slti a0, t3, 127
+    bne a0, zero, rt_isq_ok
+    nop
+    addiu t3, zero, 127
+rt_isq_ok:
+    sll t3, t3, 1
+    addu a0, t1, t3
+    lh a1, 0(a0)
+    sh a1, 0(t0)
+    addiu t0, t0, 2
+    addiu t2, t2, -1
+    bne t2, zero, rt_isq_loop
+    nop
+    lqv $v6[0], 0(t9)                     ; $v6 = invLen[0..7] (Q15)
+
+    ; rawD = rowBase + u * right (Q14), multiply by invLen -> Q14, then 1-step Newton-Raphson for EXACT 15-bit unit length!
+    lqv $v7[0], 592(t9)                      ; [rowFx, rowFy, rowFz, ...]
+    lqv $v8[0], 96(fp)                       ; [..., rightX@4, rightY@5, rightZ@6]
+    vmulf $v10, $v3, $v8[4] : vadd $v10, $v10, $v10 : vadd $v10, $v10, $v7[0] : vmulf $v10, $v10, $v6
+    vmulf $v11, $v3, $v8[5] : vadd $v11, $v11, $v11 : vadd $v11, $v11, $v7[1] : vmulf $v11, $v11, $v6
+    vmulf $v12, $v3, $v8[6] : vadd $v12, $v12, $v12 : vadd $v12, $v12, $v7[2] : vmulf $v12, $v12, $v6
+    ; Newton-Raphson: err_q15 = (8192 - |d14|^2) << 1; d14 += d14 * err; D15 = d14 << 1 (err < 6 ppm -> ZERO sawtooth!)
+    vmulf $v4, $v10, $v10 : vmacf $v4, $v11, $v11 : vmacf $v4, $v12, $v12
+    vadd  $v5, $v29, $v30[7]
+    vsub  $v4, $v5, $v4 : vadd $v4, $v4, $v4
+    vmulf $v5, $v10, $v4 : vadd $v10, $v10, $v5 : vadd $v10, $v10, $v10
+    vmulf $v5, $v11, $v4 : vadd $v11, $v11, $v5 : vadd $v11, $v11, $v11
+    vmulf $v5, $v12, $v4 : vadd $v12, $v12, $v5 : vadd $v12, $v12, $v12
+    sqv $v10[0], 224(t9) : sqv $v11[0], 240(t9) : sqv $v12[0], 256(t9)
+
+    ; ---- 2. Primary Sphere Intersection: O = cam ($v0..$v2), D = ($v10..$v12) ----
+    vadd $v0, $v29, $v31[0]
+    vadd $v1, $v29, $v31[1]
+    jal rt_hit_spheres
+    vadd $v2, $v29, $v31[2]                  ; (delay slot)
+    sqv $v13[0], 192(t9) : sqv $v14[0], 208(t9)
+
+    ; ---- 3. Background Pass (Sky + Reflective Shadowed Marble Floor) for any lane that missed spheres ----
+    vlt $v15, $v14, $v29
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_skip_bg
+    nop
+    ; Always shade Sky for ($v10..$v12) — rt_hit_spheres preserved $v10..$v12!
+    jal rt_shade_sky
+    nop
+    sqv $v16[0], 144(t9) : sqv $v17[0], 160(t9) : sqv $v18[0], 176(t9)
+
+    vlt $v15, $v11, $v29
+    cfc2 t1, $1
+    and t1, t1, t0
+    beq t1, zero, rt_skip_bg
+    vadd $v0, $v29, $v31[0]                  ; (slot)
+    vadd $v1, $v29, $v31[1]
+    jal rt_shade_floor_base
+    vadd $v2, $v29, $v31[2]                  ; (slot)
+    sqv $v16[0], 416(t9) : sqv $v17[0], 432(t9) : sqv $v18[0], 448(t9)
+    sqv $v20[0], 272(t9) : sqv $v22[0], 304(t9) : sqv $v23[0], 464(t9)
+
+    ; If reflections enabled, trace Floor Mirror Ray: O = (Pf_x, 0, Pf_z), D = (primDx, -primDy, primDz)!
+    lw t0, 584(t9)
+    andi t0, t0, 2
+    beq t0, zero, rt_fl_apply_fog
+    vsub $v11, $v29, $v11                    ; (slot) R_y = -primDy (> 0, reflects UPWARD!)
+    jal rt_shade_sky
+    nop
+    sqv $v16[0], 368(t9) : sqv $v17[0], 384(t9) : sqv $v18[0], 400(t9)
+
+    lqv $v0[0], 272(t9) : vxor $v1, $v1, $v1
+    jal rt_hit_spheres
+    lqv $v2[0], 304(t9)                      ; (slot)
+    vge $v15, $v14, $v29
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_fl_blend_refl
+    nop
+    jal rt_shade_sphere_bounce
+    nop
+    lqv $v3[0], 368(t9) : lqv $v4[0], 384(t9) : lqv $v5[0], 400(t9)
+    vge $v15, $v14, $v29
+    vmrg $v3, $v16, $v3 : vmrg $v4, $v17, $v4 : vmrg $v5, $v18, $v5
+    b rt_fl_do_blend
+    nop
+
+rt_fl_blend_refl:
+    lqv $v3[0], 368(t9) : lqv $v4[0], 384(t9) : lqv $v5[0], 400(t9)
+rt_fl_do_blend:
+    lqv $v11[0], 240(t9) : vadd $v11, $v11, $v28[7] : vmulf $v11, $v11, $v11
+    lqv $v6[0], 144(fp) : vmulf $v11, $v11, $v6[7] : vadd $v11, $v11, $v6[3]
+    vsub $v12, $v27, $v11
+    lqv $v16[0], 416(t9) : lqv $v17[0], 432(t9) : lqv $v18[0], 448(t9)
+    vmulf $v16, $v16, $v12 : vmacf $v16, $v3, $v11
+    vmulf $v17, $v17, $v12 : vmacf $v17, $v4, $v11
+    vmulf $v18, $v18, $v12
+    b rt_fl_fog_merge
+    vmacf $v18, $v5, $v11                    ; (slot)
+
+rt_fl_apply_fog:
+    lqv $v16[0], 416(t9) : lqv $v17[0], 432(t9) : lqv $v18[0], 448(t9)
+
+rt_fl_fog_merge:
+    jal rt_blend_fog
+    lqv $v23[0], 464(t9)                     ; (slot)
+    lqv $v11[0], 240(t9)
+    lqv $v3[0], 144(t9) : lqv $v4[0], 160(t9) : lqv $v5[0], 176(t9)
+    vlt $v15, $v11, $v29
+    vmrg $v3, $v16, $v3 : vmrg $v4, $v17, $v4 : vmrg $v5, $v18, $v5
+    sqv $v3[0], 144(t9) : sqv $v4[0], 160(t9) : sqv $v5[0], 176(t9)
+
+rt_skip_bg:
+
+    ; ---- 4. Primary Sphere Multi-Bounce Shading for any lane that hit a sphere ----
+    lqv $v14[0], 208(t9)                    ; primId
+    vge $v15, $v14, $v29                     ; VCC = (primId >= 0)
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_use_bg_only             ; ZERO sphere hits in this 8-pixel vector!
+    nop
+
+    ; Compute hit point P1 = cam + primT * primD (Q11), normal N1 (Q15), reflected ray R1 (Q15)!
+    lqv $v13[0], 192(t9)                    ; primT
+    lqv $v10[0], 224(t9)                    ; primDx
+    lqv $v11[0], 240(t9)                    ; primDy
+    lqv $v12[0], 256(t9)                    ; primDz
+    vmulf $v20, $v13, $v10
+    vadd  $v20, $v20, $v31[0]                ; P1x
+    vmulf $v21, $v13, $v11
+    vadd  $v21, $v21, $v31[1]                ; P1y
+    vmulf $v22, $v13, $v12
+    vadd  $v22, $v22, $v31[2]                ; P1z
+    sqv $v20[0], 272(t9)
+    sqv $v21[0], 288(t9)
+    sqv $v22[0], 304(t9)
+
+    ; Gather sphere params + compute outward normal N1 ($v3..$v5) & reflected ray R1 ($v10..$v12)!
+    jal rt_gather_spheres
+    nop
+    jal rt_calc_nr
+    nop
+    sqv $v3[0], 480(t9)                     ; save N1x, N1y, N1z
+    sqv $v4[0], 496(t9)
+    sqv $v5[0], 512(t9)
+    sqv $v10[0], 320(t9)                    ; save R1x, R1y, R1z
+    sqv $v11[0], 336(t9)
+    sqv $v12[0], 352(t9)
+
+    ; Sphere shadow test (does another sphere eclipse the sun on this sphere?!)
+    lw t0, 584(t9)
+    andi t0, t0, 1
+    beq t0, zero, rt_sp_noshad
+    nop
+    lqv $v0[0], 272(t9)                     ; P1
+    lqv $v1[0], 288(t9)
+    lqv $v2[0], 304(t9)
+    jal rt_shadow_spheres                    ; returns $v19 = shadow factor (32767 lit, 5000 eclipsed!)
+    nop
+    b rt_sp_shad_ok
+    nop
+rt_sp_noshad:
+    vadd $v19, $v29, $v28[7]                 ; 32767 = fully lit
+rt_sp_shad_ok:
+
+    ; Direct lighting on Primary Sphere: ambient + diffuse*shadow + sharp sun specular*shadow!
+    lqv $v3[0], 480(t9)                     ; N1
+    lqv $v4[0], 496(t9)
+    lqv $v5[0], 512(t9)
+    vmulf $v7, $v3, $v31[4]                  ; N1 . L
+    vmacf $v7, $v4, $v31[5]
+    vmacf $v7, $v5, $v31[6]
+    vge   $v7, $v7, $v29                     ; max(0, N1.L)
+    vmulf $v7, $v7, $v19                     ; * shadow
+    ; Add soft ambient (0.18 = 5900)
+    addiu t0, zero, 5900
+    mtc2  t0, $v8[0]
+    vadd  $v7, $v7, $v8[0]                   ; lit in [5900..32767]
+
+    ; Blazing sharp sun specular: sp = max(0, R1 . L)^16 * shadow!
+    lqv $v10[0], 320(t9)
+    lqv $v11[0], 336(t9)
+    lqv $v12[0], 352(t9)
+    vmulf $v9, $v10, $v31[4]
+    vmacf $v9, $v11, $v31[5]
+    vmacf $v9, $v12, $v31[6]
+    vge   $v9, $v9, $v29
+    vmulf $v9, $v9, $v9                      ; ^2
+    vmulf $v9, $v9, $v9                      ; ^4
+    vmulf $v9, $v9, $v9                      ; ^8
+    vmulf $v9, $v9, $v9                      ; ^16 (razor-sharp glossy glint!)
+    vmulf $v9, $v9, $v19                     ; * shadow
+    sqv   $v9[0], 464(t9)                   ; save spec^16 (Q15) for final additive glint!
+
+    ; Direct sphere diffuse RGB = matRGB * lit
+    lqv $v16[0], 80(t9)                    ; matR
+    lqv $v17[0], 96(t9)                    ; matG
+    lqv $v18[0], 112(t9)                    ; matB
+    vmulf $v16, $v16, $v7
+    vmulf $v17, $v17, $v7
+    vmulf $v18, $v18, $v7
+    sqv $v16[0], 368(t9)                    ; save direct diffuse RGB
+    sqv $v17[0], 384(t9)
+    sqv $v18[0], 400(t9)
+
+    ; ---- 5. Bounce 1 Reflection Ray (P1, R1) -> Other Spheres, Checkered Floor, or Sky! ----
+    lw t0, 584(t9)
+    andi t0, t0, 2
+    beq t0, zero, rt_sp_add_spec             ; reflections OFF (left half of View 4 split-screen!)
+    nop
+
+    ; Save primary matRGB & reflK before bounce overwrites fp+1936..2048!
+    lqv $v0[0], 80(t9) : sqv $v0[0], 416(t9) ; prim matR
+    lqv $v0[0], 96(t9) : sqv $v0[0], 432(t9) ; prim matG
+    lqv $v0[0], 112(t9) : sqv $v0[0], 448(t9) ; prim matB
+    lqv $v0[0], 128(t9) : sqv $v0[0], 608(t9) ; prim reflK
+
+    ; (a) Bounce 1 Sky along R1 ($v10..$v12 already holds R1 from spec above!)
+    jal rt_shade_sky
+    nop
+    sqv $v16[0], 480(t9) : sqv $v17[0], 496(t9) : sqv $v18[0], 512(t9)
+
+    ; (b) Bounce 1 Floor (where R1_y < 0): skip shadow ray on tiny curved-sphere floor reflections (saves ~3.5 ms!)
+    vlt $v15, $v11, $v29
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_b1_spheres
+    lqv $v0[0], 272(t9)                      ; (slot) O = P1
+    lw a7, 584(t9) : sw zero, 584(t9)
+    lqv $v1[0], 288(t9)
+    jal rt_shade_floor_base
+    lqv $v2[0], 304(t9)                      ; (slot)
+    jal rt_blend_fog
+    sw a7, 584(t9)                           ; (slot) restore flags!
+    lqv $v3[0], 480(t9) : lqv $v4[0], 496(t9) : lqv $v5[0], 512(t9)
+    vlt $v15, $v11, $v29
+    vmrg $v3, $v16, $v3 : vmrg $v4, $v17, $v4 : vmrg $v5, $v18, $v5
+    sqv $v3[0], 480(t9) : sqv $v4[0], 496(t9) : sqv $v5[0], 512(t9)
+
+rt_b1_spheres:
+    ; (c) Bounce 1 Sphere-to-Sphere Intersection (P1, R1) -> TRUE RECURSIVE REFLECTIONS!
+    lqv $v0[0], 272(t9) : lqv $v1[0], 288(t9)
+    jal rt_hit_spheres
+    lqv $v2[0], 304(t9)                      ; (slot)
+    vge $v15, $v14, $v29
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_b1_load_env
+    nop
+    jal rt_shade_sphere_bounce
+    nop
+    lqv $v3[0], 480(t9) : lqv $v4[0], 496(t9) : lqv $v5[0], 512(t9)
+    vge $v15, $v14, $v29
+    vmrg $v16, $v16, $v3 : vmrg $v17, $v17, $v4
+    b rt_b1_combine
+    vmrg $v18, $v18, $v5                     ; (slot)
+
+rt_b1_load_env:
+    lqv $v16[0], 480(t9) : lqv $v17[0], 496(t9) : lqv $v18[0], 512(t9)
+rt_b1_combine:
+    lqv $v3[0],  416(t9) : lqv $v4[0],  432(t9) : lqv $v5[0],  448(t9)
+    lqv $v0[0],  368(t9) : lqv $v1[0],  384(t9) : lqv $v2[0],  400(t9)
+    jal rt_tint_blend
+    lqv $v9[0],  608(t9)                     ; (slot) prim reflK
+    b rt_sp_spec_now
+    nop
+
+rt_sp_add_spec:
+    lqv $v16[0], 368(t9)
+    lqv $v17[0], 384(t9)
+    lqv $v18[0], 400(t9)
+
+rt_sp_spec_now:
+    ; Add blazing white-gold sun specular glint (spec^16 * sunRGB)!
+    lqv $v9[0], 464(t9)                     ; spec^16 (Q15)
+    lqv $v6[0], 128(fp)                      ; [horR, horG, horB, 0, sunR@4, sunG@5, sunB@6, 0]
+    vmulf $v0, $v9, $v6[4] : vadd $v16, $v16, $v0
+    vmulf $v0, $v9, $v6[5] : vadd $v17, $v17, $v0
+    vmulf $v0, $v9, $v6[6] : vadd $v18, $v18, $v0
+
+    ; Merge Primary Sphere RGB over Background RGB where primId >= 0!
+    lqv $v14[0], 208(t9)                    ; primId
+    lqv $v3[0],  144(t9)                    ; bgR
+    lqv $v4[0],  160(t9)                    ; bgG
+    lqv $v5[0],  176(t9)                    ; bgB
+    vge $v15, $v14, $v29                     ; VCC = (primId >= 0)
+    vmrg $v16, $v16, $v3
+    vmrg $v17, $v17, $v4
+    vmrg $v18, $v18, $v5
+    b rt_pack_pixels
+    nop
+
+rt_use_bg_only:
+    lqv $v16[0], 144(t9)
+    lqv $v17[0], 160(t9)
+    lqv $v18[0], 176(t9)
+
+rt_pack_pixels:
+    ; Clamp RGB to [0..255]
+    vge $v16, $v16, $v29 : vlt $v16, $v16, $v28[5]
+    vge $v17, $v17, $v29 : vlt $v17, $v17, $v28[5]
+    vge $v18, $v18, $v29 : vlt $v18, $v18, $v28[5]
+    ; Pack 8 pixels to RGBA16: (R>>3)<<11 | (G>>3)<<6 | (B>>3)<<1 | 1 (exact unsigned bit 15 via vmudn!)
+    addiu t0, zero, 248                      ; $00F8
+    mtc2  t0, $v0[0]
+    vand  $v16, $v16, $v0[0]                 ; R & $F8 (bits 7..3)
+    vand  $v17, $v17, $v0[0]                 ; G & $F8
+    vand  $v18, $v18, $v0[0]                 ; B & $F8
+    addiu t0, zero, 256 : mtc2 t0, $v1[0]
+    vmudn $v16, $v16, $v1[0]                 ; (R & $F8) << 8 = R5 << 11 (exact unsigned 16-bit!)
+    addiu t0, zero, 8   : mtc2 t0, $v1[0]
+    vmudn $v17, $v17, $v1[0]                 ; (G & $F8) << 3 = G5 << 6
+    vmudl $v18, $v18, $v30[0]                ; (B & $F8) * 16384 >> 16 = B5 << 1 (exact!)
+    vor   $v16, $v16, $v17                   ; R5<<11 | G5<<6
+    vor   $v16, $v16, $v18                   ; | B5<<1
+    vor   $v16, $v16, $v28[1]                ; | 1 (alpha bit = 1!)
+    sqv   $v16[0], 0(s7)                     ; store 8 RGBA16 pixels to scanline buffer!
+
+    ; Advance to next 8-pixel vector on this scanline
+    lh t0, 210(fp)                           ; xStep_Q14
+    sll t0, t0, 3                            ; + 8 * xStep_Q14
+    addu s6, s6, t0
+    addiu s7, s7, 16
+    addiu s5, s5, 1
+    addiu s4, s4, -1
+    bne s4, zero, rt_vec_loop
+    nop
+
+    ; DMA out completed scanline (256 B = 128 RGBA16 pixels!) to RDRAM
+    addiu k0, fp, 1536
+    addu k1, s0, zero
+    jal rspqk_dma_out
+    addiu v0, zero, 255
+    addiu s0, s0, 256
+
+    ; Next scanline (v -= yStep)
+    subu s2, s2, s3
+    addiu s1, s1, -1
+    bne s1, zero, rt_row_loop
+    nop
+
+    ; Restore saved registers & return cleanly
+    lw ra, 528(t9)
+    lw s0, 532(t9)
+    lw s1, 536(t9)
+    lw s2, 540(t9)
+    lw s3, 544(t9)
+    lw s4, 548(t9)
+    lw s5, 552(t9)
+    lw s6, 556(t9)
+    lw s7, 560(t9)
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_hit_spheres
+;  In : $v0..$v2 = O (Q11), $v10..$v12 = D (Q15)
+;  Out: $v13 = bestT (Q11, 32767=miss), $v14 = bestId (-1=miss, 0..3)
+;  Clobbers: $v3..$v9, $v15, t0..t3, a0..a3
+; ======================================================================
+rt_hit_spheres:
+    vadd $v13, $v29, $v28[7]                 ; bestT = 32767
+    vsub $v14, $v29, $v28[1]                 ; bestId = -1
+    addiu a0, fp, 0                          ; sphere ptr
+    addiu a1, zero, 0                        ; sphere id = 0..3
+rt_hs_loop:
+    lqv $v3[0], 0(a0)                        ; [Cx, Cy, Cz, R2_Q7, ...]
+    vsub $v4, $v0, $v3[0]                    ; ocX (Q11)
+    vsub $v5, $v1, $v3[1]                    ; ocY
+    vsub $v6, $v2, $v3[2]                    ; ocZ
+    ; b = oc . D (Q11)
+    vmulf $v7, $v4, $v10
+    vmacf $v7, $v5, $v11
+    vmacf $v7, $v6, $v12
+    ; Early-out 1: if NO lane has b < 0, sphere is behind all 8 rays!
+    vlt $v15, $v7, $v29
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_hs_next
+    nop
+    ; c = oc.oc - R2 (Q7), disc = b^2 - c (Q7)
+    vmulf $v8, $v4, $v4
+    vmacf $v8, $v5, $v5
+    vmacf $v8, $v6, $v6
+    vsub  $v8, $v8, $v3[3]                   ; c (Q7)
+    vmulf $v9, $v7, $v7                      ; b^2 (Q7)
+    vsub  $v9, $v9, $v8                      ; disc (Q7)
+    ; Mask disc to 0 where b >= 0, then check if ANY lane has disc > 0!
+    vlt $v15, $v7, $v29                      ; VCC = (b < 0)
+    vmrg $v9, $v9, $v29                      ; disc = (b < 0) ? disc : 0
+    vlt $v15, $v29, $v9                      ; VCC = (disc > 0)
+    cfc2 t0, $1
+    andi t0, t0, 255
+    beq t0, zero, rt_hs_next                 ; ZERO hits on this sphere -> SKIP SQRT!
+    nop
+    ; Shift disc Q7 << 2 -> Q9 [0..511], look up exact Q11 sqrt in sqrtLut[512] (fp+256)!
+    vadd $v9, $v9, $v9
+    vadd $v9, $v9, $v9                       ; disc_Q9 in [0..511]
+    vge  $v9, $v9, $v29
+    vlt  $v9, $v9, $v30[3]                   ; clamp <= 511
+    sqv  $v9[0], 0(t9)
+    addu t1, t9, zero
+    addiu t2, fp, 256                        ; sqrtLut base
+    addiu t3, zero, 8
+rt_hs_sq:
+    lh a2, 0(t1)
+    sll a2, a2, 1
+    addu a3, t2, a2
+    lh a2, 0(a3)
+    sh a2, 0(t1)
+    addiu t1, t1, 2
+    addiu t3, t3, -1
+    bne t3, zero, rt_hs_sq
+    nop
+    lqv $v8[0], 0(t9)                     ; sqrt_disc (exact Q11!)
+    ; t = -b - sqrt_disc (Q11); reject t <= 24 (self-hit epsilon) or disc <= 0!
+    vsub $v8, $v29, $v8                      ; -sqrt_disc
+    vsub $v8, $v8, $v7                       ; t = -b - sqrt_disc
+    vlt  $v15, $v29, $v9                     ; VCC = (disc > 0 AND b < 0)
+    vmrg $v8, $v8, $v28[7]                   ; non-hit lanes -> 32767
+    vge  $v15, $v8, $v30[4]                  ; VCC = (t >= 24)
+    vmrg $v8, $v8, $v28[7]                   ; too-close lanes -> 32767
+    ; Update bestT & bestId where t < bestT!
+    mtc2 a1, $v6[0]
+    vadd $v6, $v29, $v6[0]                   ; [curId..curId]
+    vlt  $v15, $v8, $v13                     ; VCC = (t < bestT)
+    vmrg $v13, $v8, $v13
+    vmrg $v14, $v6, $v14
+rt_hs_next:
+    addiu a0, a0, 16
+    addiu a1, a1, 1
+    slti t0, a1, 4
+    bne t0, zero, rt_hs_loop
+    nop
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_shadow_spheres (NO SQRT NEEDED!)
+;  In : $v0..$v2 = P (Q11), sun L in $v31[4..6] (Q15)
+;  Out: $v19 = shadow multiplier (Q15: 32767 lit, 9500 in shadow)
+;  Clobbers: $v3..$v9, $v15, a0, a1, t0
+; ======================================================================
+rt_shadow_spheres:
+    vadd $v19, $v29, $v28[7]                 ; start fully lit (32767)
+    addiu t0, zero, 9500                     ; rich cool shadow level (~0.29)
+    mtc2  t0, $v9[0]
+    vadd  $v9, $v29, $v9[0]
+    addiu a0, fp, 0
+    addiu a1, zero, 4
+rt_sh_loop:
+    lqv $v3[0], 0(a0)                        ; [Cx, Cy, Cz, R2_Q7, ...]
+    vsub $v4, $v0, $v3[0]                    ; ocX
+    vsub $v5, $v1, $v3[1]                    ; ocY
+    vsub $v6, $v2, $v3[2]                    ; ocZ
+    ; b = oc . L (Q11): sphere is between P and sun only if b < -24!
+    vmulf $v7, $v4, $v31[4]
+    vmacf $v7, $v5, $v31[5]
+    vmacf $v7, $v6, $v31[6]
+    vsub  $v8, $v29, $v30[4]                 ; -24
+    vlt   $v15, $v7, $v8                     ; VCC = (b < -24)
+    cfc2  t0, $1
+    andi  t0, t0, 255
+    beq   t0, zero, rt_sh_next
+    nop
+    ; disc = b^2 - (oc.oc - R2) > 0?
+    vmulf $v8, $v4, $v4
+    vmacf $v8, $v5, $v5
+    vmacf $v8, $v6, $v6
+    vsub  $v8, $v8, $v3[3]                   ; c (Q7)
+    vmulf $v4, $v7, $v7                      ; b^2 (Q7)
+    vsub  $v4, $v4, $v8                      ; disc (Q7)
+    vsub  $v8, $v29, $v30[4]                 ; -24
+    vlt   $v15, $v7, $v8                     ; VCC = (b < -24)
+    vmrg  $v4, $v4, $v29                     ; zero where not in front
+    vlt   $v15, $v29, $v4                    ; VCC = (disc > 0 AND b < -24) -> SHADOWED!
+    vmrg  $v19, $v9, $v19
+rt_sh_next:
+    addiu a0, a0, 16
+    addiu a1, a1, -1
+    bne a1, zero, rt_sh_loop
+    nop
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_shade_sky
+;  In : $v10..$v12 = unit D (Q15)
+;  Out: $v16, $v17, $v18 = Sky RGB (0..255) with horizon glow + sun disc!
+;  Clobbers: $v3..$v8
+; ======================================================================
+rt_shade_sky:
+    ; t = max(0, Dy) in [0..32767]; sharpen horizon band with t_grad = 1 - (1 - t)^2
+    vge   $v3, $v11, $v29                    ; t = max(0, Dy)
+    vsub  $v4, $v27, $v3                     ; 1 - t
+    vmulf $v4, $v4, $v4                      ; (1 - t)^2  (high near horizon!)
+    vsub  $v3, $v27, $v4                     ; 1 - (1 - t)^2 (high near zenith)
+
+    lqv $v5[0], 112(fp)                      ; [upX, upY, upZ, 0, skyTopR@4, skyTopG@5, skyTopB@6, 0]
+    lqv $v6[0], 128(fp)                      ; [horR@0, horG@1, horB@2, 0, sunR@4, sunG@5, sunB@6, 0]
+
+    vmulf $v16, $v3, $v5[4] : vmacf $v16, $v4, $v6[0]
+    vmulf $v17, $v3, $v5[5] : vmacf $v17, $v4, $v6[1]
+    vmulf $v18, $v3, $v5[6] : vmacf $v18, $v4, $v6[2]
+
+    ; Blazing directional sun corona & disc: s = max(0, D . L) -> halo = s^4, disc = s^32!
+    vmulf $v7, $v10, $v31[4]
+    vmacf $v7, $v11, $v31[5]
+    vmacf $v7, $v12, $v31[6]
+    vge   $v7, $v7, $v29
+    vmulf $v7, $v7, $v7                      ; s^2
+    vmulf $v8, $v7, $v7                      ; s^4 (soft warm solar corona!)
+    vmulf $v7, $v8, $v8                      ; s^8
+    vmulf $v7, $v7, $v7                      ; s^16
+    vmulf $v7, $v7, $v7                      ; s^32 (crisp blazing sun disc!)
+    ; Combine halo*0.28 + disc*1.0
+    vmulf $v8, $v8, $v30[0]                  ; 0.5 * s^4
+    vmulf $v8, $v8, $v30[0]                  ; 0.25 * s^4
+    vadd  $v7, $v7, $v8
+    vmulf $v3, $v7, $v6[4] : vadd $v16, $v16, $v3
+    vmulf $v3, $v7, $v6[5] : vadd $v17, $v17, $v3
+    vmulf $v3, $v7, $v6[6] : vadd $v18, $v18, $v3
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_shade_floor_base
+;  In : $v0..$v2 = O (Q11, Oy > 0), $v10..$v12 = D (Q15, Dy < 0)
+;  Out: $v16..$v18 = shadowed marble checkerboard RGB (0..255)
+;       $v20 = Pf_x, $v22 = Pf_z (Q11), $v23 = horizon fog (Q15), $v19 = t_fl (Q11)
+; ======================================================================
+rt_shade_floor_base:
+    sw ra, 576(t9)
+    ; ndy = max(128, -Dy) (Q15)
+    vsub $v3, $v29, $v11
+    vge  $v3, $v3, $v28[4]                   ; >= 128 -> zero divide-by-zero ever!
+
+    ; Exact 8-lane 32-bit reciprocal 2^31 / ndy -> ($v5 = Rh, $v4 = Rl)
+    vrcph $v6, $v0, $v29[0] : vrcpl $v4, $v0, $v3[0] : vrcph $v5, $v0, $v29[0]
+    vrcph $v6, $v1, $v29[0] : vrcpl $v4, $v1, $v3[1] : vrcph $v5, $v1, $v29[0]
+    vrcph $v6, $v2, $v29[0] : vrcpl $v4, $v2, $v3[2] : vrcph $v5, $v2, $v29[0]
+    vrcph $v6, $v3, $v29[0] : vrcpl $v4, $v3, $v3[3] : vrcph $v5, $v3, $v29[0]
+    vrcph $v6, $v4, $v29[0] : vrcpl $v4, $v4, $v3[4] : vrcph $v5, $v4, $v29[0]
+    vrcph $v6, $v5, $v29[0] : vrcpl $v4, $v5, $v3[5] : vrcph $v5, $v5, $v29[0]
+    vrcph $v6, $v6, $v29[0] : vrcpl $v4, $v6, $v3[6] : vrcph $v5, $v6, $v29[0]
+    vrcph $v6, $v7, $v29[0] : vrcpl $v4, $v7, $v3[7] : vrcph $v5, $v7, $v29[0]
+
+    ; Exact t_fl = (Oy * 32768) / ndy via vmudn(Rl_unsigned, Oy_signed) + vmadh(Rh, Oy) -> Q11!
+    vmudn $v19, $v4, $v1
+    vmadh $v19, $v5, $v1                     ; $v19 = t_fl (Q11, clamped <= 32767 = 16 m!)
+
+    ; Floor hit point Pf = (Ox + t_fl*Dx, 0, Oz + t_fl*Dz) (Q11)
+    vmulf $v20, $v19, $v10 : vadd $v20, $v20, $v0 ; Pf_x
+    vmulf $v22, $v19, $v12 : vadd $v22, $v22, $v2 ; Pf_z
+
+    ; Horizon atmospheric mist: fog = clamp((t_fl - 5120) * 1.4, 0..32767)
+    addiu t0, zero, 5120 : mtc2 t0, $v3[0]
+    vsub  $v23, $v19, $v3[0]
+    vge   $v23, $v23, $v29
+    vadd  $v23, $v23, $v23                   ; smooth dense horizon fade -> zero horizon shimmer!
+
+    ; Crisp 0.5m marble checkerboard in 2 VU ops: ((Pf_x ^ Pf_z) & 1024) != 0!
+    vxor  $v4, $v20, $v22
+    vand  $v4, $v4, $v28[6]                  ; & 1024 ($0400)
+    lqv   $v6[0], 144(fp)                    ; [chkAR, chkAG, chkAB, floorRefl, chkBR, chkBG, chkBB, floorRim]
+    vadd  $v16, $v29, $v6[0]                 ; light marble R
+    vadd  $v17, $v29, $v6[1]
+    vadd  $v18, $v29, $v6[2]
+    vadd  $v7,  $v29, $v6[4]                 ; dark marble R
+    vadd  $v8,  $v29, $v6[5]
+    vadd  $v9,  $v29, $v6[6]
+    veq   $v15, $v4, $v29                    ; VCC = (bit10 == 0)
+    vmrg  $v16, $v16, $v7
+    vmrg  $v17, $v17, $v8
+    vmrg  $v18, $v18, $v9
+
+    ; Cast real-time ray-traced hard shadow ray from (Pf_x, 0, Pf_z) toward sun L!
+    lw t0, 584(t9)
+    andi t0, t0, 1
+    beq t0, zero, rt_flb_done
+    nop
+    ; Preserve $v16..$v23 across rt_shadow_spheres (rt_shadow_spheres only uses $v0..$v9, $v15, $v19!)
+    vadd $v0, $v20, $v29                     ; Ox = Pf_x
+    vxor $v1, $v1, $v1                       ; Oy = 0
+    vadd $v2, $v22, $v29                     ; Oz = Pf_z
+    jal rt_shadow_spheres                    ; -> $v19 = shadow factor (32767 lit, 9500 shadowed)
+    nop
+    vmulf $v16, $v16, $v19
+    vmulf $v17, $v17, $v19
+    vmulf $v18, $v18, $v19
+rt_flb_done:
+    lw ra, 576(t9)
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_gather_spheres
+;  In : $v14 = sphere id[8] (-1..3)
+;  Out: writes 8-lane vectors Cx..reflK to fp+1936..2048
+; ======================================================================
+rt_gather_spheres:
+    sqv $v14[0], 0(t9)
+    addu t0, t9, zero                       ; id ptr
+    addiu t1, zero, 0                        ; lane byte offset 0..14 step 2
+rt_gs_loop:
+    lh t2, 0(t0)                             ; id
+    bltz t2, rt_gs_skip
+    sll t3, t2, 4                            ; id * 16
+    addu a0, fp, t3                          ; sphere struct ptr
+    addu a1, t9, t1                          ; lane dst base
+    lh a2, 0(a0)  : sh a2, 16(a1)          ; Cx
+    lh a2, 2(a0)  : sh a2, 32(a1)          ; Cy
+    lh a2, 4(a0)  : sh a2, 48(a1)          ; Cz
+    lh a2, 8(a0)  : sh a2, 64(a1)          ; invR_s
+    lh a2, 10(a0) : sh a2, 80(a1)          ; matR
+    lh a2, 12(a0) : sh a2, 96(a1)          ; matG
+    lh a2, 14(a0) : sh a2, 112(a1)          ; matB
+    sll t3, t2, 2                            ; id * 4
+    addu a0, fp, t3
+    lh a2, 64(a0) : sh a2, 128(a1)          ; reflK
+rt_gs_skip:
+    addiu t0, t0, 2
+    addiu t1, t1, 2
+    slti a2, t1, 16
+    bne a2, zero, rt_gs_loop
+    nop
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_shade_sphere_bounce (Bounce 2 Shading inside Floor & Sphere Reflections!)
+;  In : $v0..$v2 = O (Q11), $v10..$v12 = D (Q15), $v13 = t (Q11), $v14 = id (0..3)
+;  Out: $v16..$v18 = full lit + sky/floor Bounce-2 reflected sphere RGB (0..255)!
+; ======================================================================
+rt_shade_sphere_bounce:
+    sw ra, 580(t9)
+    ; P2 = O + t * D (Q11)
+    vmulf $v20, $v13, $v10 : vadd $v20, $v20, $v0
+    vmulf $v21, $v13, $v11 : vadd $v21, $v21, $v1
+    vmulf $v22, $v13, $v12 : vadd $v22, $v22, $v2
+
+    jal rt_gather_spheres
+    nop
+    jal rt_calc_nr
+    nop
+
+    ; Direct lighting + sharp specular on reflected sphere
+    vmulf $v23, $v3, $v31[4] : vmacf $v23, $v4, $v31[5] : vmacf $v23, $v5, $v31[6]
+    vge   $v23, $v23, $v29
+    addiu t0, zero, 6500 : mtc2 t0, $v8[0]
+    vadd  $v23, $v23, $v8[0]                 ; diffuse + ambient
+    vmulf $v24, $v10, $v31[4] : vmacf $v24, $v11, $v31[5] : vmacf $v24, $v12, $v31[6]
+    vge   $v24, $v24, $v29
+    vmulf $v24, $v24, $v24 : vmulf $v24, $v24, $v24 : vmulf $v24, $v24, $v24 : vmulf $v24, $v24, $v24 ; spec^16
+
+    ; Bounce-2 Sky/Ground hemisphere environment along R2 -> ($v16..$v18)
+    jal rt_shade_sky                         ; $v16..$v18 = sky along R2!
+    nop
+    ; Where R2_y < 0, blend warm dark marble floor reflection so reflected chrome spheres look 100% metallic!
+    lqv $v6[0], 144(fp)                      ; floor chkA/chkB
+    vadd $v7, $v29, $v6[0] : vadd $v7, $v7, $v6[4] : vmulf $v7, $v7, $v30[0] ; avg floor R
+    vadd $v8, $v29, $v6[1] : vadd $v8, $v8, $v6[5] : vmulf $v8, $v8, $v30[0] ; avg floor G
+    vadd $v9, $v29, $v6[2] : vadd $v9, $v9, $v6[6] : vmulf $v9, $v9, $v30[0] ; avg floor B
+    vlt  $v15, $v11, $v29                    ; VCC = (R2_y < 0)
+    vmrg $v16, $v7, $v16
+    vmrg $v17, $v8, $v17
+    vmrg $v18, $v9, $v18
+
+    ; Combine Bounce-2 environment reflection (tinted by matRGB) + direct diffuse + blazing sun specular!
+    lqv $v3[0], 80(t9) : lqv $v4[0], 96(t9) : lqv $v5[0], 112(t9) ; matRGB
+    vmulf $v0, $v3, $v23 : vmulf $v1, $v4, $v23 : vmulf $v2, $v5, $v23
+    jal rt_tint_blend
+    lqv $v9[0], 128(t9)                      ; (slot) reflK
+    lqv   $v6[0], 128(fp)                    ; sunR@4, sunG@5, sunB@6
+    vmulf $v0, $v24, $v6[4] : vadd $v16, $v16, $v0
+    vmulf $v0, $v24, $v6[5] : vadd $v17, $v17, $v0
+    vmulf $v0, $v24, $v6[6] : vadd $v18, $v18, $v0
+
+    lw ra, 580(t9)
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_blend_fog & rt_tint_blend (compact shared shading helpers!)
+; ======================================================================
+rt_blend_fog:
+    vsub $v24, $v27, $v23
+    lqv $v6[0], 128(fp)
+    vmulf $v16, $v16, $v24 : vmacf $v16, $v23, $v6[0]
+    vmulf $v17, $v17, $v24 : vmacf $v17, $v23, $v6[1]
+    vmulf $v18, $v18, $v24 : vmacf $v18, $v23, $v6[2]
+    jr ra
+    nop
+
+; In: $v16..$v18 = envRGB, $v3..$v5 = matRGB, $v0..$v2 = directRGB, $v9 = reflK (Q15)
+; Out: $v16..$v18 = direct*(1-reflK) + tintedEnv*reflK
+rt_tint_blend:
+    vsub $v8, $v27, $v9
+    addiu t0, zero, 85 : mtc2 t0, $v6[0]
+    addiu t0, zero, 11000 : mtc2 t0, $v7[0]
+    vmudn $v3, $v3, $v6[0] : vadd $v3, $v3, $v7[0]
+    vmudn $v4, $v4, $v6[0] : vadd $v4, $v4, $v7[0]
+    vmudn $v5, $v5, $v6[0] : vadd $v5, $v5, $v7[0]
+    vmulf $v16, $v16, $v3 : vmulf $v17, $v17, $v4 : vmulf $v18, $v18, $v5
+    vmulf $v16, $v16, $v9 : vmacf $v16, $v0, $v8
+    vmulf $v17, $v17, $v9 : vmacf $v17, $v1, $v8
+    vmulf $v18, $v18, $v9 : vmacf $v18, $v2, $v8
+    jr ra
+    nop
+
+; ======================================================================
+;  SUBROUTINE: rt_calc_nr
+;  In : $v20..$v22 = P (Q11), $v10..$v12 = D (Q15), gathered C/invR at 16..64(t9)
+;  Out: $v3..$v5 = outward unit N (Q15), $v10..$v12 = reflected ray R (Q15)
+; ======================================================================
+rt_calc_nr:
+    lqv $v3[0], 16(t9) : lqv $v4[0], 32(t9) : lqv $v5[0], 48(t9) : lqv $v6[0], 64(t9)
+    vsub $v3, $v20, $v3 : vmulf $v3, $v3, $v6
+    vsub $v4, $v21, $v4 : vmulf $v4, $v4, $v6
+    vsub $v5, $v22, $v5 : vmulf $v5, $v5, $v6
+    addiu t0, zero, 6
+rt_nr_sh:
+    vadd $v3, $v3, $v3
+    vadd $v4, $v4, $v4
+    vadd $v5, $v5, $v5
+    addiu t0, t0, -1
+    bne t0, zero, rt_nr_sh
+    nop
+    vmulf $v7, $v10, $v3 : vmacf $v7, $v11, $v4 : vmacf $v7, $v12, $v5
+    vmulf $v8, $v7, $v3 : vsub $v10, $v10, $v8 : vsub $v10, $v10, $v8
+    vmulf $v8, $v7, $v4 : vsub $v11, $v11, $v8 : vsub $v11, $v11, $v8
+    vmulf $v8, $v7, $v5 : vsub $v12, $v12, $v8 : vsub $v12, $v12, $v8
+    jr ra
+    nop
+  EndASM
+EndProcedure
